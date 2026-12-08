@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -38,12 +38,10 @@ use crate::upstream::{
 
 pub type CcrStore = CompressionStore;
 
-/// Request body cap for every route. Without it, axum's `Bytes` extractor
-/// rejects bodies over 2 MiB with 413, which long Claude Code contexts and
-/// base64 images exceed. 128 MiB covers the Anthropic Messages API's request
-/// limit (128 MB since 2026-10-28), so the proxy never rejects a body the
-/// provider would accept.
+/// Request body cap for provider, passthrough, and compression routes.
 const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Request body cap for control routes.
+const CONTROL_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Constructor configuration for embedders. The CLI may still construct
 /// `ProxyState` directly; keep every `ProxyState` field additive-free for that
@@ -162,17 +160,29 @@ pub type SharedState = Arc<ProxyState>;
 
 /// Build the full router.
 pub fn build_router(state: SharedState) -> Router {
-    Router::new()
+    build_router_with_body_limits(state, CONTROL_MAX_BODY_BYTES, MAX_BODY_BYTES)
+}
+
+/// Build the full router with separate control and forwarding body limits.
+pub fn build_router_with_body_limits(
+    state: SharedState,
+    control_max_body_bytes: usize,
+    max_body_bytes: usize,
+) -> Router {
+    let control_routes = Router::new()
         .route("/livez", get(livez))
         .route("/readyz", get(readyz))
         .route("/health", get(livez))
         .route("/favicon.ico", get(favicon))
         .route("/stats", get(stats))
         .route("/metrics", get(metrics_endpoint))
-        .route("/v1/compress", post(compress_endpoint))
         .route("/v1/retrieve/stats", get(retrieve_stats))
         .route("/v1/retrieve", post(retrieve_post))
         .route("/v1/retrieve/{hash}", get(retrieve_get))
+        .layer(DefaultBodyLimit::max(control_max_body_bytes));
+
+    Router::new()
+        .route("/v1/compress", post(compress_endpoint))
         .route("/v1/messages", post(anthropic_handler))
         .route("/anthropic/v1/messages", post(anthropic_handler))
         .route("/v1/chat/completions", post(openai_handler))
@@ -199,7 +209,8 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route("/p/{project}/{*rest}", any(project_passthrough))
         .fallback(any(passthrough))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .merge(control_routes)
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -1027,9 +1038,14 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
         Err(resp) => return *resp,
     };
     let headers = header_vec(req.headers());
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
+    // The extractor applies the route's limit and detects LengthLimitError
+    // inside Axum's body error wrappers before selecting the rejection status.
+    let body = match Bytes::from_request(req, &state).await {
         Ok(b) => b,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "body read failed"),
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+        }
+        Err(err) => return error_response(err.status(), "body read failed"),
     };
     match state
         .upstream

@@ -5,6 +5,8 @@
 //! store, and re-serializes. Everything here is fail-open: any error returns
 //! the body untouched.
 
+use std::collections::HashMap;
+
 use headroom_core::content::{detect_content_type, ContentType};
 use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_core::transforms::diff_compressor::DiffCompressor;
@@ -146,75 +148,69 @@ pub fn compress_request_body(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
 ) -> Result<CompressOutcome, CompressError> {
-    let messages = match body.get("messages") {
-        Some(Value::Array(m)) => m.clone(),
+    let original_messages = match body.get("messages") {
+        Some(Value::Array(m)) => m,
         _ => {
             return Ok(CompressOutcome::Unchanged {
                 reason: "no messages",
             })
         }
     };
-    if messages.is_empty() {
+    if original_messages.is_empty() {
         return Ok(CompressOutcome::Unchanged {
             reason: "empty messages",
         });
     }
 
     let counter = EstimatingTokenCounter::default();
-    let query = extract_user_query(&messages, format);
-    let tool_names = collect_tool_names(&messages, format);
-    let tool_commands = collect_tool_commands(&messages, format);
+    let query = extract_user_query(original_messages, format);
+    let tool_names = collect_tool_names(original_messages, format);
+    let tool_commands = collect_tool_commands(original_messages, format);
 
-    let mut messages = messages;
+    let mut messages = original_messages.clone();
     let mut summary = CompressionSummary::default();
     let freeze = config.frozen_message_count.min(messages.len());
     let protect_from = messages.len().saturating_sub(config.protect_recent);
 
     let mut changed = false;
-    for message in messages.iter_mut().take(protect_from).skip(freeze) {
-        let (role, is_tool_output) = message_shape(message, format);
+    for (message, original) in messages
+        .iter_mut()
+        .zip(original_messages)
+        .take(protect_from)
+        .skip(freeze)
+    {
         // Only tool outputs are compressed on the request path (M1).
-        if !is_tool_output {
-            let _ = role;
+        if !is_tool_output(message, format) {
             continue;
         }
-        let tool_name = message_tool_name(message, &tool_names, format).unwrap_or_default();
-        if EXCLUDE_TOOLS
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(&tool_name))
-            || config.protect_all_tool_results
-            || config
-                .protect_tool_results
-                .iter()
-                .any(|t| t == "*" || t.eq_ignore_ascii_case(&tool_name))
-        {
-            continue;
-        }
-        if tool_name.eq_ignore_ascii_case("bash") {
-            if let Some(id) = message_tool_id(message, format) {
-                if tool_commands
-                    .get(id)
-                    .map(|cmd| headroom_core::content::is_protected_tool_command(cmd))
-                    .unwrap_or(false)
-                {
+        let compressed = match format {
+            WireFormat::Anthropic => compress_anthropic_message(
+                message,
+                &query,
+                &tool_names,
+                &tool_commands,
+                config,
+                store,
+                &mut summary,
+            )?,
+            WireFormat::OpenAi => {
+                let tool_id = message.get("tool_call_id").and_then(Value::as_str);
+                let tool_name = tool_id.and_then(|id| tool_names.get(id));
+                if is_tool_protected(
+                    tool_name.map_or("", String::as_str),
+                    tool_id,
+                    &tool_commands,
+                    config,
+                ) {
                     continue;
                 }
-            }
-        }
-        let before = counter.count_message(message) as i64;
-        let compressed = match format {
-            WireFormat::Anthropic => {
-                compress_anthropic_message(message, &query, config, store, &mut summary)?
-            }
-            WireFormat::OpenAi => {
                 compress_openai_tool_message(message, &query, config, store, &mut summary)?
             }
         };
         if compressed {
             changed = true;
-            let after = counter.count_message(message) as i64;
-            summary.tokens_before += before;
-            summary.tokens_after += after;
+            summary.tokens_before += counter.count_message(original) as i64;
+            summary.tokens_after += counter.count_message(message) as i64;
         }
     }
 
@@ -238,10 +234,32 @@ pub fn compress_request_body(
     })
 }
 
-/// Anthropic: compress the text inside tool_result content blocks.
+fn is_tool_protected(
+    tool_name: &str,
+    tool_id: Option<&str>,
+    tool_commands: &HashMap<String, String>,
+    config: &RequestCompressConfig,
+) -> bool {
+    config.protect_all_tool_results
+        || EXCLUDE_TOOLS
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(tool_name))
+        || config
+            .protect_tool_results
+            .iter()
+            .any(|t| t == "*" || t.eq_ignore_ascii_case(tool_name))
+        || (tool_name.eq_ignore_ascii_case("bash")
+            && tool_id
+                .and_then(|id| tool_commands.get(id))
+                .is_some_and(|command| headroom_core::content::is_protected_tool_command(command)))
+}
+
+/// Anthropic: compress the text inside unprotected tool_result content blocks.
 fn compress_anthropic_message(
     message: &mut Value,
     query: &str,
+    tool_names: &HashMap<String, String>,
+    tool_commands: &HashMap<String, String>,
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
     summary: &mut CompressionSummary,
@@ -256,6 +274,16 @@ fn compress_anthropic_message(
         }
         // Error results stay verbatim (protect_error_outputs).
         if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let tool_id = block.get("tool_use_id").and_then(Value::as_str);
+        let tool_name = tool_id.and_then(|id| tool_names.get(id));
+        if is_tool_protected(
+            tool_name.map_or("", String::as_str),
+            tool_id,
+            tool_commands,
+            config,
+        ) {
             continue;
         }
         match block.get_mut("content") {
@@ -321,7 +349,8 @@ pub(crate) fn compress_text_in_place(
         return Ok(false);
     }
     let counter = EstimatingTokenCounter::default();
-    if counter.count_text(&original) < config.min_tokens_to_compress {
+    let original_tokens = counter.count_text(&original);
+    if original_tokens < config.min_tokens_to_compress {
         return Ok(false);
     }
     // Error-looking output stays verbatim up to the protection cap.
@@ -398,31 +427,34 @@ pub(crate) fn compress_text_in_place(
         | ContentType::StructuredConfig
         | ContentType::SourceCode => return Ok(false),
         ContentType::PlainText => {
-            // Lossy like Kompress, so follow its contract: stash the original
-            // and append the word-count retrieval marker, or pass through when
-            // the marked text is not smaller.
+            // Only emit a retrieval marker after the original is saved.
+            let Some(store) = store else {
+                return Ok(false);
+            };
             let r = TextCrusher::default().compress(&original, query, None);
             let hash = headroom_core::ccr::ccr_hash(&original);
-            let marked = r.compressed.clone()
-                + &headroom_core::ccr::kompress_words_marker(
-                    original.split_whitespace().count(),
-                    r.compressed.split_whitespace().count(),
-                    original.matches('\n').count() + 1,
-                    &hash,
-                );
-            if marked.len() >= original.len() {
+            let marker = headroom_core::ccr::kompress_words_marker(
+                original.split_whitespace().count(),
+                r.compressed.split_whitespace().count(),
+                original.matches('\n').count() + 1,
+                &hash,
+            );
+            if r.compressed.len() + marker.len() >= original.len() {
                 return Ok(false);
             }
-            stash(
-                store,
-                &hash,
+            let Ok(stored_hash) = store.store_original(
                 &original,
                 &r.compressed,
-                "text_crusher",
-                summary,
-            )?;
+                original_tokens as i64,
+                counter.count_text(&r.compressed) as i64,
+                None,
+                Some("text_crusher"),
+            ) else {
+                return Ok(false);
+            };
+            summary.ccr_hashes.push(stored_hash);
             summary.strategies.push("text_crusher".into());
-            marked
+            r.compressed + &marker
         }
     };
 
@@ -603,11 +635,8 @@ pub(crate) fn extract_user_query(messages: &[Value], format: WireFormat) -> Stri
 }
 
 /// tool_use_id / tool_call_id -> tool name, from assistant messages.
-fn collect_tool_names(
-    messages: &[Value],
-    format: WireFormat,
-) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
+fn collect_tool_names(messages: &[Value], format: WireFormat) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     for msg in messages {
         match format {
             WireFormat::Anthropic => {
@@ -656,11 +685,8 @@ fn collect_tool_names(
     map
 }
 
-fn collect_tool_commands(
-    messages: &[Value],
-    format: WireFormat,
-) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
+fn collect_tool_commands(messages: &[Value], format: WireFormat) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     for msg in messages {
         match format {
             WireFormat::Anthropic => {
@@ -703,61 +729,18 @@ fn collect_tool_commands(
     map
 }
 
-fn message_tool_id(msg: &Value, format: WireFormat) -> Option<&str> {
-    match format {
-        WireFormat::Anthropic => msg
-            .get("content")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter(|b| b.get("type") == Some(&json!("tool_result")))
-            .find_map(|b| b.get("tool_use_id").and_then(Value::as_str)),
-        WireFormat::OpenAi => msg.get("tool_call_id").and_then(Value::as_str),
-    }
-}
-
-fn message_shape(msg: &Value, format: WireFormat) -> (String, bool) {
-    let role = msg
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+fn is_tool_output(msg: &Value, format: WireFormat) -> bool {
     match format {
         WireFormat::Anthropic => {
-            let is_tool = msg
-                .get("content")
+            msg.get("content")
                 .and_then(Value::as_array)
-                .map(|blocks| {
+                .is_some_and(|blocks| {
                     blocks
                         .iter()
-                        .any(|b| b.get("type") == Some(&json!("tool_result")))
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
                 })
-                .unwrap_or(false);
-            (role, is_tool)
         }
-        WireFormat::OpenAi => {
-            let is_tool = role == "tool";
-            (role, is_tool)
-        }
-    }
-}
-
-fn message_tool_name(
-    msg: &Value,
-    names: &std::collections::HashMap<String, String>,
-    format: WireFormat,
-) -> Option<String> {
-    match format {
-        WireFormat::Anthropic => msg
-            .get("content")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter(|b| b.get("type") == Some(&json!("tool_result")))
-            .find_map(|b| b.get("tool_use_id").and_then(Value::as_str))
-            .and_then(|id| names.get(id).cloned()),
-        WireFormat::OpenAi => msg
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .and_then(|id| names.get(id).cloned()),
+        WireFormat::OpenAi => msg.get("role").and_then(Value::as_str) == Some("tool"),
     }
 }
 
@@ -882,14 +865,7 @@ mod tests {
     #[test]
     fn openai_tool_message_shape() {
         let msg = json!({"role": "tool", "tool_call_id": "call_1", "content": "x"});
-        let (_, is_tool) = message_shape(&msg, WireFormat::OpenAi);
-        assert!(is_tool);
-        let mut names = std::collections::HashMap::new();
-        names.insert("call_1".to_string(), "Bash".to_string());
-        assert_eq!(
-            message_tool_name(&msg, &names, WireFormat::OpenAi).as_deref(),
-            Some("Bash")
-        );
+        assert!(is_tool_output(&msg, WireFormat::OpenAi));
     }
 
     #[test]
@@ -1064,6 +1040,55 @@ mod tests {
     }
 
     #[test]
+    fn parallel_anthropic_tool_results_respect_each_tools_protection() {
+        let rows: Vec<Value> = (0..80)
+            .map(|i| json!({"id": i, "name": "same shape", "value": i * 2}))
+            .collect();
+        let text = serde_json::to_string_pretty(&rows).unwrap();
+        for (tool, input, protected_index) in [
+            ("WebFetch", json!({}), 1),
+            ("WebFetch", json!({}), 0),
+            ("Bash", json!({"command": "sed -n '1,120p' report.txt"}), 1),
+            (
+                "Bash",
+                json!({"command": "git cat-file -p HEAD:report.txt"}),
+                1,
+            ),
+        ] {
+            let mut body = compressible_anthropic_tool_body(&text);
+            body["messages"][1]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "tool_use", "id": "tu_2", "name": tool, "input": input}));
+            let protected_block =
+                json!({"type": "tool_result", "tool_use_id": "tu_2", "content": text});
+            body["messages"][2]["content"]
+                .as_array_mut()
+                .unwrap()
+                .insert(protected_index, protected_block.clone());
+
+            let out = compress_request_body(
+                &body,
+                WireFormat::Anthropic,
+                &compression_test_config(),
+                None,
+            )
+            .unwrap();
+            let CompressOutcome::Compressed { body, .. } = out else {
+                panic!("expected custom tool compression with {tool} at index {protected_index}");
+            };
+            let blocks = body["messages"][2]["content"].as_array().unwrap();
+            assert!(
+                blocks[protected_index] == protected_block,
+                "rewrote the {tool} result at index {protected_index}"
+            );
+            let custom = &blocks[1 - protected_index];
+            assert_eq!(custom["tool_use_id"], "tu_1");
+            assert!(custom["content"].as_str().unwrap().len() < text.len());
+        }
+    }
+
+    #[test]
     fn multibyte_cjk_at_error_probe_boundary_does_not_panic() {
         let cjk = "あ".repeat(1000);
         assert!(cjk.len() > 2000);
@@ -1137,8 +1162,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plain_text_crush_marks_and_stashes_original() {
+    fn compressible_prose() -> String {
         let prose: String = (0..40)
             .map(|i| {
                 format!(
@@ -1148,6 +1172,12 @@ mod tests {
             })
             .collect();
         assert_eq!(detect_content_type(&prose), ContentType::PlainText);
+        prose
+    }
+
+    #[test]
+    fn plain_text_crush_marks_and_stashes_original() {
+        let prose = compressible_prose();
         let body = compressible_anthropic_tool_body(&prose);
         let store = CompressionStore::open_memory().unwrap();
         let out = compress_request_body(
@@ -1179,5 +1209,61 @@ mod tests {
             }
             other => panic!("text marker did not resolve: {other:?}"),
         }
+    }
+
+    fn assert_plain_text_fails_open(prose: &str, store: Option<&CompressionStore>) {
+        let config = compression_test_config();
+        let body = compressible_anthropic_tool_body(prose);
+        let out = compress_request_body(&body, WireFormat::Anthropic, &config, store).unwrap();
+        assert!(matches!(out, CompressOutcome::Unchanged { .. }));
+
+        let mut text = prose.to_owned();
+        let mut summary = CompressionSummary::default();
+        assert!(!compress_text_in_place(&mut text, "", &config, store, &mut summary).unwrap());
+        assert_eq!(text, prose);
+        assert!(summary.ccr_hashes.is_empty());
+    }
+
+    #[test]
+    fn plain_text_fails_open_when_store_is_absent() {
+        assert_plain_text_fails_open(&compressible_prose(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_text_fails_open_when_store_write_fails() {
+        struct TempDirectory(std::path::PathBuf);
+        impl Drop for TempDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("headroom-ccr-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = TempDirectory(dir.canonicalize().unwrap());
+
+        // The dotfile VFS uses a rollback journal. Block journal creation
+        // after opening the store, regardless of the test process's permissions.
+        let url = url::Url::from_file_path(dir.0.join("ccr.db")).unwrap();
+        // Encode slashes so StoreConfig sees the URI as a single path component.
+        let path = format!("file:{}?vfs=unix-dotfile", url.path().replace('/', "%2F"));
+        let store = CompressionStore::open(&headroom_store::ccr::StoreConfig {
+            path: Some(path.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::create_dir(dir.0.join("ccr.db-journal")).unwrap();
+        let prose = compressible_prose();
+        assert!(matches!(
+            store.store_original(&prose, "preview", 100, 10, None, Some("text_crusher")),
+            Err(StoreError::Sqlite(_))
+        ));
+
+        assert_plain_text_fails_open(&prose, Some(&store));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use headroom_proxy::compress_request::RequestCompressConfig;
-use headroom_proxy::server::{build_router, ProxyState};
+use headroom_proxy::server::{build_router, build_router_with_body_limits, ProxyState};
 use headroom_proxy::upstream::{ForwardOptions, Upstream};
 use headroom_store::ccr::CompressionStore;
 use headroom_store::ledger::SavingsLedger;
@@ -216,14 +216,17 @@ async fn security_favicon_compress_retrieve_and_stats_endpoints() {
         }
         b.body(Body::empty()).unwrap()
     };
-    assert_eq!(
-        app.clone()
-            .oneshot(get("/stats", false, None))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    for path in ["/stats", "/v1/messages", "/v1/other", "/p/example/v1/other"] {
+        assert_eq!(
+            app.clone()
+                .oneshot(get(path, false, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
     assert_eq!(
         app.clone()
             .oneshot(get("/livez", false, None))
@@ -541,8 +544,71 @@ async fn anthropic_messages_accepts_bodies_over_axum_default_2mib() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].len() > 3 * 1024 * 1024, "full body forwarded");
+    let (_, forwarded_body) = seen[0].split_once("\r\n\r\n").unwrap();
+    let forwarded: serde_json::Value = serde_json::from_str(forwarded_body).unwrap();
+    assert_eq!(forwarded["messages"][0]["content"], text);
+}
+
+#[tokio::test]
+async fn retrieve_endpoint_keeps_2mib_body_limit() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router(test_state("http://127.0.0.1:1"));
+    let resp = app
+        .oneshot(
+            Request::post("/v1/retrieve")
+                .body(Body::from("a".repeat(2 * 1024 * 1024 + 1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn passthrough_returns_413_when_body_exceeds_limit() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response(), json_response()]).await;
+    let app = build_router_with_body_limits(test_state(&format!("http://{addr}")), 512, 1024);
+    for path in ["/v1/other", "/p/example/v1/other"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .body(Body::from(vec![b'a'; 2048]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .body(Body::from(vec![b'a'; 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn passthrough_returns_400_on_body_read_failure() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router(test_state("http://127.0.0.1:1"));
+    let stream =
+        futures_util::stream::iter([Err::<&[u8], _>(std::io::Error::other("body stream failed"))]);
+    let resp = app
+        .oneshot(
+            Request::post("/v1/other")
+                .body(Body::from_stream(stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
