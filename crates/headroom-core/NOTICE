@@ -10,3 +10,7 @@ in https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10
 Their module documentation, test integration and run expansion bounds
 have been adapted for the Rust port. The other code in this crate remains under the repository's MIT
 license. No optional Python or frontend components are included.
+
+tests/fixtures/path_heading_046.json contains only the input and
+python.path_heading fields of the upstream 014 and 057 lossless_reformats
+fixtures (same v0.46.0 revision, Apache-2.0).

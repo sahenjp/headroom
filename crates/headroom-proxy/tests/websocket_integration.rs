@@ -1,0 +1,419 @@
+//! Both sockets are loopback mocks. No external service, real bearer or
+//! user workspace is involved, including on failed proxy handshakes.
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use headroom_proxy::server::{build_router_with_body_limits, ProxyConfig, ProxyState, SharedState};
+use headroom_store::{ccr::CompressionStore, ledger::SavingsLedger};
+use serde_json::{json, Value};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    handshake::server::{Request, Response},
+    protocol::frame::coding::CloseCode,
+    protocol::CloseFrame,
+    Error, Message,
+};
+use tokio_tungstenite::{
+    accept_async, accept_hdr_async, connect_async, MaybeTlsStream, WebSocketStream,
+};
+
+static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Mock {
+    addr: SocketAddr,
+    upstream: TcpListener,
+    state: SharedState,
+    task: tokio::task::JoinHandle<()>,
+    _env: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(self.state.ledger.path());
+        std::env::remove_var("HEADROOM_PROXY_TOKEN");
+        std::env::remove_var("HEADROOM_WS_ORIGINS");
+        std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
+    }
+}
+
+impl Mock {
+    async fn new(limit: usize) -> Self {
+        let env = ENV.lock().await;
+        std::env::set_var("HEADROOM_PROXY_TOKEN", "proxy-only");
+        std::env::set_var("HEADROOM_WS_ORIGINS", "https://allowed.example");
+        std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/vendor/v4", upstream.local_addr().unwrap());
+        let ledger = SavingsLedger::open(std::env::temp_dir().join(format!(
+            "hr-ws-{}-{}.jsonl",
+            std::process::id(),
+            addr.port()
+        )));
+        let state = Arc::new(ProxyState::new_with_shared(
+            ProxyConfig {
+                openai_base: base.clone(),
+                anthropic_base: base,
+                stateless: true,
+                ..Default::default()
+            },
+            Some(Arc::new(CompressionStore::open_memory().unwrap())),
+            Some(Arc::new(ledger)),
+        ));
+        let app = build_router_with_body_limits(Arc::clone(&state), 2048, limit);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            addr,
+            upstream,
+            state,
+            task,
+            _env: env,
+        }
+    }
+
+    fn request(&self, path: &str) -> Request {
+        let mut req = format!("ws://{}{path}", self.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("x-headroom-token", "proxy-only".parse().unwrap());
+        req.headers_mut()
+            .insert("authorization", "Bearer fake-provider".parse().unwrap());
+        req
+    }
+
+    async fn connect(
+        &self,
+        req: Request,
+    ) -> (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        WebSocketStream<TcpStream>,
+    ) {
+        let (client, provider) = tokio::join!(connect_async(req), async {
+            let (stream, _) = self.upstream.accept().await.unwrap();
+            accept_async(stream).await.unwrap()
+        });
+        (client.unwrap().0, provider)
+    }
+}
+
+#[tokio::test]
+async fn websocket_admission_rejects_before_contacting_provider() {
+    let m = Mock::new(65536).await;
+    for (credential, origin, status) in [
+        (None, None, 401),
+        (Some("wrong"), None, 401),
+        (Some("proxy-only"), Some("https://unlisted.example"), 403),
+        (Some("proxy-only"), Some("http://localhost"), 403),
+    ] {
+        let mut req = m.request("/v1/responses");
+        req.headers_mut().remove("x-headroom-token");
+        if let Some(v) = credential {
+            req.headers_mut()
+                .insert("x-headroom-token", v.parse().unwrap());
+        }
+        if let Some(v) = origin {
+            req.headers_mut().insert("origin", v.parse().unwrap());
+        }
+        let err = timeout(WAIT, connect_async(req))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Http(ref r) if r.status()==status),
+            "{err:?}"
+        );
+    }
+    assert!(timeout(Duration::from_millis(50), m.upstream.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite server callback fixes the error type.
+async fn websocket_handshake_frames_and_close_are_end_to_end() {
+    let m = Mock::new(4 << 20).await;
+    timeout(WAIT, async {
+        let mut req = m.request("/p/demo/v1/codex/responses?mode=a%2Bb");
+        for (name, value) in [
+            ("sec-websocket-protocol", "other, responses"),
+            ("origin", "https://allowed.example"),
+            ("openai-beta", "foo, foo"),
+            ("x-headroom-base-url", "http://127.0.0.1:9"),
+            ("x-headroom-secret", "must_not_leave_proxy"),
+            ("x-openai-internal-codex-responses-lite", "true"),
+            ("x-codex-turn-metadata", "private"),
+            ("openai-organization", "test-org"),
+        ] {
+            req.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let key = req.headers()["sec-websocket-key"].clone();
+        let (connected, accepted) = tokio::join!(connect_async(req), async {
+            let (stream, _) = m.upstream.accept().await.unwrap();
+            accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                assert_eq!(req.uri().to_string(), "/vendor/v4/responses?mode=a%2Bb");
+                let h = req.headers();
+                assert_eq!(h["authorization"], "Bearer fake-provider");
+                assert_eq!(h["openai-organization"], "test-org");
+                assert_eq!(h["openai-beta"], "foo, responses_websockets=2026-02-06");
+                assert_eq!(h["sec-websocket-protocol"], "other, responses");
+                assert_ne!(h["sec-websocket-key"], key);
+                assert!(!h.keys().any(|k| k.as_str().starts_with("x-headroom-")));
+                assert!(!h.contains_key("x-codex-turn-metadata"));
+                assert!(!h.contains_key("x-openai-internal-codex-responses-lite"));
+                resp.headers_mut()
+                    .insert("sec-websocket-protocol", "responses".parse().unwrap());
+                resp.headers_mut()
+                    .insert("x-codex-window", "123".parse().unwrap());
+                resp.headers_mut()
+                    .insert("set-cookie", "nope".parse().unwrap());
+                Ok(resp)
+            })
+            .await
+            .unwrap()
+        });
+        let (mut client, response) = connected.unwrap();
+        let mut provider = accepted;
+        assert_eq!(response.headers()["sec-websocket-protocol"], "responses");
+        assert_eq!(response.headers()["x-codex-window"], "123");
+        assert!(!response.headers().contains_key("set-cookie"));
+        for frame in [
+            Message::text("  { \"type\": \"response.cancel\" } "),
+            Message::text("not JSON"),
+            Message::binary(vec![0, 1, 255, 3]),
+            Message::binary(vec![5; 1024 * 1024 + 3]),
+        ] {
+            client.send(frame.clone()).await.unwrap();
+            assert_eq!(provider.next().await.unwrap().unwrap(), frame);
+            provider.send(frame.clone()).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), frame);
+        }
+        client
+            .send(Message::Ping(b"hello".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.next().await.unwrap().unwrap(),
+            Message::Ping(b"hello".to_vec().into())
+        );
+        provider.flush().await.unwrap();
+        assert_eq!(
+            client.next().await.unwrap().unwrap(),
+            Message::Pong(b"hello".to_vec().into())
+        );
+        provider
+            .send(Message::Pong(b"other".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.next().await.unwrap().unwrap(),
+            Message::Pong(b"other".to_vec().into())
+        );
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::Library(4002),
+            reason: "complete".into(),
+        }));
+        provider.send(close.clone()).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), close);
+    })
+    .await
+    .unwrap();
+}
+
+fn turn(tool: &str) -> Value {
+    let rows: Vec<_> = (0..70)
+        .map(|i| json!({"id":i,"name":"abcdefghijklmnop","price":i*3}))
+        .collect();
+    json!({"model":"test","input":[
+        {"type":"function_call","call_id":"id-a","name":tool,"arguments":"{}"},
+        {"type":"function_call_output","call_id":"id-a","output":serde_json::to_string_pretty(&rows).unwrap()},
+        {"type":"message","role":"user","content":"a"},
+        {"type":"message","role":"assistant","content":"b"},
+        {"type":"message","role":"user","content":"c"},
+        {"type":"message","role":"assistant","content":"d"}
+    ]})
+}
+
+#[tokio::test]
+async fn websocket_multi_turn_create_gates_and_passthrough() {
+    let m = Mock::new(131072).await;
+    timeout(WAIT,async {
+        let (mut c,mut p)=m.connect(m.request("/backend-api/codex/responses")).await;
+        let raw = json!({"type":"response.create","response":turn("inventory"),"event_id":"one"});
+        c.send(Message::text(raw.to_string())).await.unwrap();
+        let got:Value=serde_json::from_str(&p.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(got["event_id"],"one");
+        let compact=got["response"]["input"][1]["output"].as_str().unwrap();
+        let decoded=headroom_core::compaction::expand_compacted(compact).unwrap();
+        assert_eq!(decoded.len(),70);
+        let mut second=turn("products");
+        second["type"]=json!("response.create");
+        c.send(Message::text(second.to_string())).await.unwrap();
+        let got:Value=serde_json::from_str(&p.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_ne!(got["input"][1]["output"],second["input"][1]["output"]);
+        assert_eq!(got["type"],"response.create");
+        for v in [json!({"type":"response.create","response":turn("Read")}),
+                  json!({"type":"session.update","response":turn("inventory")}),
+                  json!({"type":"response.create","response":{"previous_response_id":"prev","input":turn("inventory")["input"].as_array().unwrap()[1..].to_vec()}})] {
+            let msg=Message::text(serde_json::to_string_pretty(&v).unwrap());
+            c.send(msg.clone()).await.unwrap();
+            assert_eq!(p.next().await.unwrap().unwrap(),msg);
+        }
+        let close = Message::Close(Some(CloseFrame{code:CloseCode::Normal,reason:"done".into()}));
+        c.send(close.clone()).await.unwrap();
+        assert_eq!(p.next().await.unwrap().unwrap(),close);
+        assert_eq!(m.state.ledger.read_all().len(),2);
+        let mut req=m.request("/v1/responses");
+        req.headers_mut().insert("x-headroom-bypass","true".parse().unwrap());
+        let (mut c,mut p)=m.connect(req).await;
+        let msg=Message::text(serde_json::to_string_pretty(&raw).unwrap());
+        c.send(msg.clone()).await.unwrap();
+        assert_eq!(p.next().await.unwrap().unwrap(),msg);
+        assert_eq!(m.state.ledger.read_all().len(),2);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite server callback fixes the error type.
+async fn websocket_upstream_rejection_does_not_echo_secrets() {
+    let m = Mock::new(16384).await;
+    timeout(WAIT, async {
+        let req = m.request("/v1/responses");
+        let (client, ()) = tokio::join!(connect_async(req), async {
+            let (stream, _) = m.upstream.accept().await.unwrap();
+            let rejected = accept_hdr_async(stream, |req: &Request, _: Response| {
+                assert_eq!(req.headers()["authorization"], "Bearer fake-provider");
+                assert!(!req.headers().contains_key("x-headroom-token"));
+                Err(axum::http::Response::builder()
+                    .status(401)
+                    .header("set-cookie", "private")
+                    .body(Some("sensitive".into()))
+                    .unwrap())
+            })
+            .await;
+            assert!(rejected.is_err());
+        });
+        let Err(Error::Http(response)) = client else {
+            panic!("provider rejection not propagated")
+        };
+        assert_eq!(response.status(), 401);
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert!(
+            !String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                .contains("sensitive")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_limits_apply_to_both_directions() {
+    let m = Mock::new(2048).await;
+    timeout(WAIT, async {
+        for client_first in [true, false] {
+            let (mut c, mut p) = m.connect(m.request("/v1/codex/responses")).await;
+            let large = Message::binary(vec![0; 2049]);
+            let result = if client_first {
+                c.send(large).await.unwrap();
+                p.next().await
+            } else {
+                p.send(large).await.unwrap();
+                c.next().await
+            };
+            assert!(matches!(
+                result,
+                Some(Ok(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    ..
+                }))))
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_never_sends_listener_token_or_missing_provider_auth() {
+    let m = Mock::new(65536).await;
+    for auth in [
+        None,
+        Some("Bearer proxy-only"),
+        Some("Bearer"),
+        Some("Basic invalid"),
+        Some("Bearer too many"),
+    ] {
+        let mut req = m.request("/v1/responses");
+        req.headers_mut().remove("authorization");
+        if let Some(value) = auth {
+            req.headers_mut()
+                .insert("authorization", value.parse().unwrap());
+        }
+        let result = timeout(WAIT, connect_async(req)).await.unwrap();
+        assert!(matches!(result, Err(Error::Http(ref r)) if r.status()==401));
+    }
+    assert!(timeout(Duration::from_millis(50), m.upstream.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn websocket_gateway_flattening_is_opt_in_and_bypass_wins() {
+    let m = Mock::new(65536).await;
+    std::env::set_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE", "yes");
+    let raw = json!({"type":"response.create","response":{"model":"inner","input":"東京"},"model":"outer","event_id":"one"});
+    timeout(WAIT, async {
+        for bypass in [false, true] {
+            let mut req = m.request("/backend-api/responses");
+            if bypass {
+                req.headers_mut().insert("x-headroom-bypass","true".parse().unwrap());
+            }
+            let (mut c, mut p) = m.connect(req).await;
+            c.send(Message::text(raw.to_string())).await.unwrap();
+            let got: Value = serde_json::from_str(&p.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if bypass {
+                assert_eq!(got,raw);
+            } else {
+                assert_eq!(got,json!({"type":"response.create","model":"inner","event_id":"one","input":"東京"}));
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_server_tool_context_is_bounded_and_protected_across_turns() {
+    let m = Mock::new(131072).await;
+    timeout(WAIT, async {
+        let (mut c, mut p) = m.connect(m.request("/v1/responses")).await;
+        let turn = turn("products");
+        let mut results = turn["input"].as_array().unwrap()[1..].to_vec();
+        for (id, name, compress) in [("read", "Read", false), ("plain", "inventory", true)] {
+            let item = json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"});
+            let event = Message::text(json!({"type":"response.output_item.done","item":item}).to_string());
+            p.send(event.clone()).await.unwrap();
+            assert_eq!(c.next().await.unwrap().unwrap(),event);
+            results[0]["call_id"]=json!(id);
+            let raw = json!({"type":"response.create","previous_response_id":"prev","input":results});
+            c.send(Message::text(raw.to_string())).await.unwrap();
+            let got: Value = serde_json::from_str(&p.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(got["input"][0]["output"] != raw["input"][0]["output"],compress);
+        }
+        let calls:Vec<_> = (0..513).map(|i|json!({"call_id":format!("r{i}"),"name":"Read","type":"function_call"})).collect();
+        let terminal = Message::text(json!({"type":"response.completed","response":{"output":calls,"usage":{"input_tokens":18,"input_tokens_details":{"cached_tokens":11},"output_tokens":3}}}).to_string());
+        p.send(terminal.clone()).await.unwrap();
+        assert_eq!(c.next().await.unwrap().unwrap(),terminal);
+        let raw = Message::text(json!({"type":"response.create","previous_response_id":"next","input":results}).to_string());
+        c.send(raw.clone()).await.unwrap();
+        assert_eq!(p.next().await.unwrap().unwrap(),raw);
+        assert_eq!(m.state.metrics.get("headroom_new_input_tokens"),7);
+        assert_eq!(m.state.metrics.get("headroom_output_tokens"),3);
+    }).await.unwrap();
+}

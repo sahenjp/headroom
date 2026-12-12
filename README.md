@@ -38,18 +38,21 @@ Its package version remains independent of the upstream release. See
 
 **headroom-proxy** — axum-based local proxy (default `127.0.0.1:8787`):
 - `POST /v1/messages` (Anthropic), `POST /v1/chat/completions` (OpenAI),
-  `POST /v1/responses` + `/v1/codex/responses` (OpenAI Responses API)
+  `/v1/responses` + `/v1/codex/responses` (OpenAI Responses HTTP and
+  WebSocket), Google Gemini, Cloud Code and configured Bedrock gateways
 - compresses large tool outputs in request bodies; SSE responses stream
-  through untouched (with usage observation); fail-open on any error
+  through untouched (with usage observation); fail-open on compression errors
 - rate limiting (RPM/TPM sliding window), USD budget check (hourly/daily/
   monthly), Prometheus `/metrics`, cache-mode session prefix freezing
 - `GET /livez`, `GET /readyz`, `GET /stats`, `POST /v1/retrieve`,
   `GET /v1/retrieve/{hash}`, catch-all passthrough
 - `POST /v1/compress` (compress an arbitrary request body),
   `GET /v1/retrieve/stats` (store retrieval counters),
-  `GET /favicon.ico` (quiet 200 for browser clients)
+  `GET /favicon.ico` (quiet 204 for browser clients)
 - optional listener auth via `HEADROOM_PROXY_TOKEN` (clients send
-  `Authorization: Bearer <token>`)
+  `x-headroom-token: <token>` alongside their provider authorization,
+  or use the listener bearer alone when no provider bearer is needed).
+  Listener credentials are not forwarded.
 - optional model routing: set `HEADROOM_MODEL_ROUTER_ENABLED` and
   `HEADROOM_MODEL_ROUTES` (a JSON array of ordered rules such as
   `[{"match_model_prefix":"claude-3-5-haiku","target_model":"claude-sonnet-4"}]`,
@@ -113,18 +116,52 @@ require a live proxy, provider credentials, or a global Python installation.
 
 | Area | Covered here | Boundary |
 | --- | --- | --- |
-| CSV-schema ([#5094](https://github.com/headroomlabs-ai/headroom/pull/5094)) | Strict decoder including ordered buckets, nested tables, dictionaries, and JSON wrappers. The encoder and factoring step verify types, number tokens and key order by decoding the actual candidate. All 193 pinned cases match, including 43 exact reversals. | The local encoder emits flat or dotted tables only. It can decline ambiguous keys or conflicting key order instead of emitting every upstream shape. This is JSON-value fidelity, not preservation of whitespace. |
-| Transform safety | Exact repeated lines, reversible grep headings, preservation of numeric counters, multiline quoted YAML and block contents. File reads are not turned into dedup pointers. | These are core helpers. The gateway’s lossless mode is for verified JSON arrays, not every transform. ANSI cleanup is presentation-only. No directory-listing PathHeading or neural Kompress pipeline. |
-| CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty-printed JSON and missing stores. The proxy also checks write failures and eviction within the same request. A failed save does not authorize a replacement pointer. | TTL and normal capacity eviction still apply after the response. No provider-side batch continuation engine. |
-| HTTP proxy | Numeric vendor base versions, alias and project query strings, original encodings on raw fallback, ambiguous JSON passthrough, content-length regeneration and 6to4 override filtering. | Provider-specific routing is limited to the endpoints above. No transparent Bedrock model discovery, Gemini batch adapter or Copilot subscription routing. |
-| OpenAI Responses | HTTP function outputs follow call IDs, configured exclusions, shell-read guards, cached prefix and recent-tail protection. | String outputs only. No Responses WebSocket or Kiro-specific savings attribution. |
-| SSE and accounting | CR / LF / CRLF, fragmented UTF-8 and BOM, compact data fields, distinct Anthropic / OpenAI cache accounting, unchanged forwarded bytes. | One JSON object per data line. Observation skips malformed or over-1-MiB lines without truncating the stream. |
+| CSV-schema ([#5094](https://github.com/headroomlabs-ai/headroom/pull/5094)) | All 193 pinned decoder cases, including 43 exact reversals. Encoder: flat, dotted, nullable, nested `[N+]`, ordered buckets and explicit dictionary factoring. Actual wire candidates must recover types, numeric tokens and key order. | Ambiguous inputs can fall back to the original. Optional factoring declines growth even where Python emits a larger representation. JSON-value fidelity is not whitespace preservation. |
+| Transform safety | Exact line runs, reversible grep and directory headings, counter preservation, multiline YAML. `PathHeading` handles POSIX paths; `fold_listing` can retain backslash metadata. | Core helpers, not blanket proxy rewrites. Gateway lossless mode targets verified JSON arrays. ANSI cleanup is presentation-only. |
+| RemoteKompress | Opt-in `transforms::kompress_wire::KompressRequest` implements the relative `POST /compress` JSON contract, a response cap, recovery read-back and inflation checks with an injected exchange, store and token counter. | No default HTTP client, built-in model, network inference or credential lookup. The host controls egress, deadlines and transport limits. TextCrusher remains the local default. |
+| CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty JSON and missing stores. A failed write or eviction in the same request cannot authorize a new marker. | TTL and normal capacity eviction still apply after delivery. |
+| HTTP proxy | Numeric vendor base versions, raw project escapes and query order, raw content encodings, ambiguous JSON fallback, listener-token separation, body limits and 6to4 override filtering. | No automatic subscription routing. `x-headroom-bypass: true` skips body rewrites; it does not disable access checks. |
+| OpenAI Responses | HTTP and WS support named function, custom tool, local shell and apply-patch results as strings or arrays of text parts. Call IDs, shell reads, retrievals, recent items, frozen prefixes and hosted-search continuations have protection tests. | Targets `input`, not historical user rewrites, arbitrary script output, or full cross-turn dedup. Changed JSON may be reserialized. |
+| WebSocket | Authenticated Responses upgrades, negotiated subprotocol, beta merge, wrapped and bare creates, bounded tool history, terminal usage, text/binary, ping/pong, close and bidirectional message limits. | API bearer only; no arbitrary-path relay, ChatGPT/Copilot credential resolution, injected memory tools, HTTP replay or overlapping-turn accounting. |
+| Google | Gemini `/v1beta` generation, stream, count, model/cache and batch paths, Cloud Code stream aliases, Vertex Google publisher routes. Loopback tests cover raw passthrough, inline batch shortening, auth, SSE and no status retries. | Only older all-text model turns are eligible. Inline batches use lossless mode; no file reads, polling engine, tool injection or translated function results. |
+| Bedrock | Trusted gateway Invoke and InvokeWithResponseStream, original binary output and optional local model metadata. | Not the native AWS SDK backend: no signing, account discovery, Converse, CountTokens, EventStream conversion or automatic `/v1/messages` alias remap. |
+| SSE and accounting | CR/LF/CRLF, fragmented UTF-8/BOM, compact data fields, Anthropic, OpenAI and Google usage. Forwarded bytes stay untouched. | One JSON object per data line. Observation skips malformed or over-1-MiB lines without truncating the stream. |
 | MCP | Local stdio dispatch, mock HTTP transport, protected reads, store-backed compression, and `HEADROOM_MCP_STATS=off` for both tool discovery and calls. | No desktop app installation or client-cache management. |
 | Savings | Built-in Fable and Mythos input estimates follow [the pinned provider table](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/providers/anthropic.py). | Estimates only, not a live tariff or invoice. No LiteLLM registration or full replay-pricing engine. |
 
 Python-only framework integrations (for example ASGI middleware and LangChain
 message adapters), editor extensions and the upstream ML runtime are outside
 this Rust workspace. This table is not a claim of whole-product parity.
+
+### Provider wiring and safety boundaries
+
+- **Responses:** HTTP POST and WebSocket GET at `/v1/responses`,
+  `/v1/codex/responses`, `/backend-api/responses` and
+  `/backend-api/codex/responses`. `/responses` is HTTP-only. Project-prefixed
+  forms are supported. WebSocket requests require a provider
+  `Authorization: Bearer …`, and `x-headroom-token` when the listener is
+  protected. The upstream is always the configured OpenAI base, using TLS
+  except on loopback. No request-supplied host or environment key fallback.
+  Browser origins default to loopback. Configure comma-separated
+  `HEADROOM_WS_ORIGINS` to allow specific origins. Set
+  `HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE=1` only for gateways that
+  need top-level fields. The bypass header takes precedence. The first
+  data frame has a 60 s deadline. Per-connection history holds at most
+  512 producer IDs and protection flags, never their arguments or results.
+- **Google:** Set `GEMINI_TARGET_API_URL`, `CLOUDCODE_TARGET_API_URL`,
+  `ANTIGRAVITY_TARGET_API_URL` and `VERTEX_TARGET_API_URL` separately for
+  private gateways (HTTPS, or loopback HTTP). Otherwise the corresponding
+  Google services are used. Antigravity client hints select the daily
+  endpoint, not the Cloud Code override. `x-goog-api-key` remains a header
+  instead of being copied into a URL.
+- **Bedrock:** `BEDROCK_TARGET_API_URL` must identify a trusted gateway
+  that signs requests after body changes (HTTPS, or loopback HTTP).
+  `/model/{id}/invoke` and `/model/{id}/invoke-with-response-stream` return
+  503 when unconfigured, rather than sending AWS requests to a different
+  provider. For local Anthropic-style model listing, optionally supply
+  `HEADROOM_BEDROCK_PROFILES_JSON` (one or more ListInferenceProfiles
+  pages) or `HEADROOM_BEDROCK_MODEL_MAP` (comma-separated `alias=target`).
+  These are metadata only; no AWS credential chain is consulted.
 
 ### Reproduce the codec check
 
@@ -138,10 +175,14 @@ curl -fsSL "https://raw.githubusercontent.com/headroomlabs-ai/headroom/$ref/test
 cargo run --locked -p headroom-core --example verify_046 -- target/headroom-cases.json
 ```
 
-The adapted verifier and JSON key checks retain [Apache-2.0](crates/headroom-core/LICENSE-APACHE);
+The adapted verifier, JSON key checks and PathHeading fixture excerpts retain [Apache-2.0](crates/headroom-core/LICENSE-APACHE);
 see [NOTICE](crates/headroom-core/NOTICE). The port's own code remains MIT.
 
 ## Build
+
+Rust 1.89 or later is required by the locked dependency graph
+(`rusqlite` 0.41.1 and `zip` 9.8.1). The declared minimum follows that
+graph rather than advertising an unbuildable 1.88 configuration.
 
     cargo build --release
     # binary at target/release/headroom

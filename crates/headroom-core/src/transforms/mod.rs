@@ -8,35 +8,40 @@
 //! The shared scoring primitives used by several transforms (an alphanumeric
 //! tokenizer and a small BM25 implementation) live here.
 
-pub mod diff_compressor;
-pub mod log_compressor;
-pub mod search_compressor;
-pub mod smart_crusher;
-pub mod text_crusher;
 pub mod config_compressor;
 pub mod cross_turn_dedup;
 pub mod dense_line;
+pub mod diff_compressor;
 pub mod error_detection;
 pub mod html;
+pub mod kompress_wire;
+pub mod log_compressor;
 pub mod lossless;
+pub mod path_heading;
 pub mod read_lifecycle;
+pub mod search_compressor;
+pub mod smart_crusher;
 pub mod spreadsheet;
 pub mod tabular;
+pub mod text_crusher;
 
-pub use diff_compressor::{DiffCompressionResult, DiffCompressor, DiffCompressorConfig};
-pub use log_compressor::{LogCompressionResult, LogCompressor, LogCompressorConfig, LogFormat};
-pub use search_compressor::{SearchCompressionResult, SearchCompressor, SearchCompressorConfig};
-pub use smart_crusher::{CrushResult, SmartCrusher, SmartCrusherConfig};
-pub use text_crusher::{TextCrusher, TextCrusherConfig, TextCrusherResult};
 pub use config_compressor::{ConfigCompressor, ConfigResult};
 pub use cross_turn_dedup::dedupe_messages;
-pub use dense_line::{DenseLineConfig, DenseResult, elide_dense_lines};
-pub use error_detection::{KeywordRegistry, is_error_line, score_line};
-pub use html::{HtmlCompressor, HtmlResult, extract_main_content};
+pub use dense_line::{elide_dense_lines, DenseLineConfig, DenseResult};
+pub use diff_compressor::{DiffCompressionResult, DiffCompressor, DiffCompressorConfig};
+pub use error_detection::{is_error_line, score_line, KeywordRegistry};
+pub use html::{extract_main_content, HtmlCompressor, HtmlResult};
+pub use log_compressor::{LogCompressionResult, LogCompressor, LogCompressorConfig, LogFormat};
 pub use lossless::{collapse_log_runs, fold_grep_heading, minify_json, strip_ansi};
-pub use read_lifecycle::{ReadDecision, ReadLifecycleConfig, ReadState, stale_marker, superseded_marker};
+pub use path_heading::{fold_path_heading, path_unheading, PathFold, PathHeading};
+pub use read_lifecycle::{
+    stale_marker, superseded_marker, ReadDecision, ReadLifecycleConfig, ReadState,
+};
+pub use search_compressor::{SearchCompressionResult, SearchCompressor, SearchCompressorConfig};
+pub use smart_crusher::{CrushResult, SmartCrusher, SmartCrusherConfig};
 pub use spreadsheet::{render_sheet, xlsx_to_csv_messages};
-pub use tabular::{TabularCompressor, TabularResult, detect_delimiter, is_tabular};
+pub use tabular::{detect_delimiter, is_tabular, TabularCompressor, TabularResult};
+pub use text_crusher::{TextCrusher, TextCrusherConfig, TextCrusherResult};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

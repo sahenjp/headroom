@@ -25,13 +25,6 @@ const HOP_BY_HOP: &[&str] = &[
     "expect",
 ];
 
-const INTERNAL_CONTROL_HEADERS: &[&str] = &[
-    "x-headroom-base-url",
-    "x-headroom-token",
-    "x-headroom-project",
-    "x-headroom-bypass",
-];
-
 /// A shareable upstream client. rustls only; no automatic decompression so
 /// SSE bytes pass through untouched.
 #[derive(Clone)]
@@ -62,6 +55,10 @@ impl Upstream {
         &self.anthropic_base
     }
 
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
     pub fn openai_base(&self) -> &str {
         &self.openai_base
     }
@@ -87,6 +84,26 @@ impl Upstream {
         .await
     }
 
+    /// A single attempt for non-idempotent provider operations. A validated
+    /// override pins both the destination and its host resolution.
+    pub(crate) async fn forward_once(
+        &self,
+        method: Method,
+        base: &str,
+        path_and_query: &str,
+        headers: &[(String, String)],
+        body: bytes::Bytes,
+        options: ForwardOptions<'_>,
+    ) -> anyhow::Result<Response> {
+        let (url, pinned) = target(base, path_and_query, options.base_override)?;
+        let client = pinned.as_ref().unwrap_or(&self.client);
+        let mut req = client.request(method, url);
+        for (name, value) in sanitized_request_headers(headers, options.strip_content_encoding) {
+            req = req.header(name, value);
+        }
+        Ok(req.body(body).send().await?)
+    }
+
     /// Forward with an optional validated per-request base URL. When the
     /// request body was decoded/re-serialized JSON, `strip_content_encoding`
     /// must be true because the inbound content-coding no longer describes the
@@ -104,17 +121,7 @@ impl Upstream {
             Api::Anthropic => &self.anthropic_base,
             Api::OpenAi => &self.openai_base,
         };
-        let mut pinned_client = None;
-        let base = match options.base_override {
-            Some(validated) => {
-                if let Some(pin) = validated.dns_pin() {
-                    pinned_client = Some(client_with_dns_pin(pin)?);
-                }
-                validated.as_str().to_string()
-            }
-            None => configured.clone(),
-        };
-        let url = join_base_and_path(&base, path_and_query);
+        let (url, pinned_client) = target(configured, path_and_query, options.base_override)?;
         let headers = sanitized_request_headers(headers, options.strip_content_encoding);
         let client = pinned_client.as_ref().unwrap_or(&self.client);
         let mut transport_retried = false;
@@ -165,6 +172,21 @@ impl Upstream {
             }
         }
     }
+}
+
+fn target(
+    base: &str,
+    path: &str,
+    validated: Option<&ValidatedUpstreamBaseUrl>,
+) -> anyhow::Result<(String, Option<Client>)> {
+    let pin = validated
+        .and_then(ValidatedUpstreamBaseUrl::dns_pin)
+        .map(client_with_dns_pin)
+        .transpose()?;
+    let target = validated
+        .map(ValidatedUpstreamBaseUrl::as_str)
+        .unwrap_or(base);
+    Ok((join_base_and_path(target, path), pin))
 }
 
 fn env_u32(name: &str, default: u32) -> u32 {
@@ -256,9 +278,7 @@ pub fn sanitized_request_headers(
         .iter()
         .filter(|(name, _)| {
             !is_hop_by_hop(name, &dynamic)
-                && !INTERNAL_CONTROL_HEADERS
-                    .iter()
-                    .any(|h| name.eq_ignore_ascii_case(h))
+                && !name.to_ascii_lowercase().starts_with("x-headroom-")
                 && !(strip_content_encoding && name.eq_ignore_ascii_case("content-encoding"))
         })
         .cloned()

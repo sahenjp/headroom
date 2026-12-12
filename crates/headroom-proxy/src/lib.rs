@@ -1,5 +1,6 @@
 //! headroom-proxy: local LLM optimization proxy.
 
+pub mod bedrock;
 pub mod budget;
 pub mod compress_request;
 pub mod metrics;
@@ -11,4 +12,6 @@ pub mod session;
 pub mod streaming;
 pub mod upstream;
 
-pub use server::{run, serve, serve_listener, serve_listener_with_shutdown, ProxyConfig, ProxyState, SharedState};
+pub use server::{
+    run, serve, serve_listener, serve_listener_with_shutdown, ProxyConfig, ProxyState, SharedState,
+};

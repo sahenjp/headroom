@@ -1,11 +1,10 @@
 //! OpenAI Responses API (/v1/responses) request compression.
 //!
 //! The Responses API body has `input` as either a string (user prompt;
-//! untouched) or an array of items. Only `function_call_output` items with
-//! a large `output` string are compressed — mirroring the chat-completions
-//! tool-message handling via the same content-type routing.
+//! untouched) or an array. Route only recognized tool-output slots through
+//! the shared compressor. Never reinterpret arbitrary nested JSON as text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_store::ccr::CompressionStore;
@@ -16,8 +15,114 @@ use crate::compress_request::{
     RequestCompressConfig,
 };
 
-/// Compress a Responses API request body. Fail-open: any error returns
-/// `Unchanged`.
+// Match the bare tool as well as the two MCP wrapper forms accepted by
+// v0.46.0. Resolve the producer, never look for tool names in result text.
+fn protected_name(name: &str, config: &RequestCompressConfig) -> bool {
+    let no_commands = HashMap::new();
+    let protected = |n: &str| is_tool_protected(n, None, &no_commands, config);
+    if protected(name) {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "headroom_headroom_retrieve" | "headroom__headroom_retrieve"
+    ) {
+        return true;
+    }
+    for (prefix, sep, other) in [("mcp__", "__", "_"), ("mcp_", "_", "__")] {
+        if let Some((server, tool)) = name.strip_prefix(prefix).and_then(|s| s.split_once(sep)) {
+            return protected(tool) || protected(&format!("mcp{other}{server}{other}{tool}"));
+        }
+    }
+    false
+}
+
+fn read_command(cmd: &str) -> bool {
+    headroom_core::content::is_protected_tool_command(cmd)
+        // The native shell also sends numbered reads and shell-wrapped argv.
+        || cmd.split(|c: char| c.is_whitespace() || ";|&()'\"".contains(c))
+            .any(|word| matches!(word.rsplit('/').next(), Some("nl" | "cat" | "head" | "tail" | "less" | "more")))
+}
+
+fn read_arguments(args: &Value) -> bool {
+    ["command", "cmd"].iter().any(|key| match args.get(*key) {
+        Some(Value::String(cmd)) => read_command(cmd),
+        Some(Value::Array(argv)) => {
+            let words: Option<Vec<_>> = argv.iter().map(Value::as_str).collect();
+            words.is_none_or(|words| {
+                read_command(&words.join(" ")) || words.into_iter().any(read_command)
+            })
+        }
+        _ => false,
+    })
+}
+
+// Codex code mode can run several commands in a single custom call. We
+// never evaluate the script. Only a literal JSON command can rule out a
+// read; unparsed JavaScript expressions retain the entire output verbatim.
+fn protected_script(script: &str) -> bool {
+    if script.contains("headroom_retrieve") || script.contains("caveman_retrieve") {
+        return true;
+    }
+    script.split("exec_command").skip(1).any(|tail| {
+        let Some(raw) = tail.trim_start().strip_prefix('(') else {
+            return true;
+        };
+        let mut args = serde_json::Deserializer::from_str(raw).into_iter::<Value>();
+        let Some(Ok(value)) = args.next() else {
+            return true;
+        };
+        !raw[args.byte_offset()..].trim_start().starts_with(')')
+            || !headroom_core::compaction::parses_faithfully(&raw[..args.byte_offset()])
+            || !value["cmd"].is_string()
+            || read_arguments(&value)
+    })
+}
+
+/// Shared with the WS continuation tracker. Only remember a protected
+/// call's ID; its input and result must not outlive the frame.
+pub(crate) fn is_protected_call(call: &Value, config: &RequestCompressConfig) -> bool {
+    let kind = call["type"].as_str().unwrap_or_default();
+    let args = match kind {
+        "function_call" => &call["arguments"],
+        "local_shell_call" => &call["action"],
+        "custom_tool_call" => &call["input"],
+        "apply_patch_call" => &Value::Null,
+        _ => return false,
+    };
+    let name = call["name"].as_str().unwrap_or_default();
+    if protected_name(name, config) {
+        return true;
+    }
+    // A deferred Hermes batch may mix retrievals and normal tool results.
+    // Never rewrite an opaque wrapper's single combined output.
+    if name.eq_ignore_ascii_case("tool_call") {
+        return true;
+    }
+    let wrapper =
+        kind == "custom_tool_call" || matches!(name, "exec" | "functions.exec" | "execute");
+    let parsed = args
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    if parsed.is_some()
+        && args
+            .as_str()
+            .is_some_and(|s| !headroom_core::compaction::parses_faithfully(s))
+    {
+        return true;
+    }
+    let args = parsed.as_ref().unwrap_or(args);
+    read_arguments(args)
+        || (wrapper
+            && (args.as_str().is_some_and(protected_script)
+                || args.as_object().is_some_and(|obj| {
+                    obj.values().filter_map(Value::as_str).any(protected_script)
+                })))
+}
+
+/// Compress only live Responses output slots. On error the caller
+/// forwards the untouched request.
 pub fn compress_responses_body(
     body: &Value,
     config: &RequestCompressConfig,
@@ -34,71 +139,77 @@ pub fn compress_responses_body(
         });
     }
 
-    if config.protect_all_tool_results {
+    if config.protect_all_tool_results || config.protect_tool_results.iter().any(|t| t == "*") {
         return Ok(CompressOutcome::Unchanged {
             reason: "all tool results protected",
         });
     }
-    // Calls and results can be interleaved or arrive in different orders;
-    // correlate by call_id, not by proximity or tool name. Index calls in the
-    // frozen prefix as well: a new result can belong to an earlier call.
-    let mut names = HashMap::new();
-    let mut commands = HashMap::new();
-    for call in items {
-        if call["type"] != "function_call" {
-            continue;
-        }
-        let Some(id) = call.get("call_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(name) = call.get("name").and_then(Value::as_str) {
-            names.insert(id, name);
-        }
-        let arguments = &call["arguments"];
-        let parsed = arguments
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
-        let args = parsed.as_ref().unwrap_or(arguments);
-        if let Some(cmd) = args
-            .get("command")
-            .or_else(|| args.get("cmd"))
-            .and_then(Value::as_str)
-        {
-            commands.insert(id.to_owned(), cmd.to_owned());
-        }
-    }
-    let counter = EstimatingTokenCounter::default();
-    let mut items = items.clone();
-    let mut summary = CompressionSummary::default();
     let protect_from = items.len().saturating_sub(config.protect_recent);
-
+    if protect_from <= config.frozen_message_count {
+        return Ok(CompressOutcome::Unchanged {
+            reason: "no live input",
+        });
+    }
+    // Scan the entire history first, even when a producer is frozen or
+    // comes after its output. A duplicate ID never cancels a protection.
+    let protected: HashSet<&str> = items
+        .iter()
+        .filter_map(|call| {
+            let id = call["call_id"].as_str()?;
+            (!id.is_empty() && is_protected_call(call, config)).then_some(id)
+        })
+        .collect();
+    let counter = EstimatingTokenCounter::default();
+    let mut summary = CompressionSummary::default();
     let mut changed = false;
-    for item in items
-        .iter_mut()
-        .take(protect_from)
-        .skip(config.frozen_message_count)
-    {
-        if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+    let mut compress_slot = |text: &mut String| -> Result<(), CompressError> {
+        if text.len() >= config.min_chars_for_block_compression {
+            let before = counter.count_text(text) as i64;
+            if compress_text_in_place(text, "", config, store, &mut summary)? {
+                changed = true;
+                summary.tokens_before += before;
+                summary.tokens_after += counter.count_text(text) as i64;
+            }
+        }
+        Ok(())
+    };
+
+    let mut rewritten = body.clone();
+    let updated = rewritten["input"].as_array_mut().expect("validated array");
+    for item in &mut updated[config.frozen_message_count..protect_from] {
+        if !matches!(
+            item["type"].as_str(),
+            Some(
+                "function_call_output"
+                    | "custom_tool_call_output"
+                    | "local_shell_call_output"
+                    | "apply_patch_call_output"
+            )
+        ) || item["call_id"]
+            .as_str()
+            .is_some_and(|id| protected.contains(id))
+            || item["name"]
+                .as_str()
+                .is_some_and(|name| protected_name(name, config))
+            || item["is_error"] == true
+            || item["status"].as_str().is_some_and(|s| s != "completed")
+        {
             continue;
         }
-        let id = item.get("call_id").and_then(Value::as_str);
-        let name = id
-            .and_then(|key| names.get(key).copied())
-            .or_else(|| item.get("name").and_then(Value::as_str))
-            .unwrap_or_default();
-        if is_tool_protected(name, id, &commands, config) {
-            continue;
-        }
-        let Some(Value::String(output)) = item.get_mut("output") else {
-            continue;
-        };
-        let before = counter.count_text(output) as i64;
-        // Reuse the shared in-place compressor (gates + routing + CCR).
-        if compress_text_in_place(output, "", config, store, &mut summary)? {
-            changed = true;
-            let after = counter.count_text(output) as i64;
-            summary.tokens_before += before;
-            summary.tokens_after += after;
+        match item.get_mut("output") {
+            Some(Value::String(text)) => compress_slot(text)?,
+            Some(Value::Array(parts)) => {
+                // Never flatten the array: annotations, images, files,
+                // refusal blocks and unknown parts must keep their positions.
+                for part in parts {
+                    if matches!(part["type"].as_str(), Some("input_text" | "output_text")) {
+                        if let Some(Value::String(text)) = part.get_mut("text") {
+                            compress_slot(text)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -117,51 +228,54 @@ pub fn compress_responses_body(
             reason: "inflation guard",
         });
     }
-    let mut rewritten = body.clone();
-    rewritten["input"] = Value::Array(items);
     Ok(CompressOutcome::Compressed {
         body: rewritten,
         summary,
     })
 }
 
-/// Drop historical `web_search_call` items when this request declares no
-/// web_search tool (#4202). Returns Some only when input changed.
-pub fn strip_orphaned_web_search_calls(body: &Value) -> Option<Value> {
-    let has_web_search_tool = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|tools| {
-            tools.iter().any(|tool| {
-                tool.get("type")
-                    .and_then(Value::as_str)
-                    .map(|t| t.starts_with("web_search"))
-                    .unwrap_or(false)
-                    || tool
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(|t| t.starts_with("web_search"))
-                        .unwrap_or(false)
-            })
+fn declares_web_search(container: &Value) -> bool {
+    container["tools"].as_array().is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            tool["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("web_search"))
         })
-        .unwrap_or(false);
-    if has_web_search_tool {
-        return None;
-    }
-    let Some(Value::Array(items)) = body.get("input") else {
-        return None;
-    };
-    let before = items.len();
-    let kept: Vec<Value> = items
-        .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) != Some("web_search_call"))
-        .cloned()
-        .collect();
-    if kept.len() == before {
+    })
+}
+
+fn history_drop_enabled(setting: Option<&str>) -> bool {
+    !matches!(
+        setting
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Drop only orphaned hosted search actions (#4202). Tool declarations
+/// may live on the server (a continuation) or in a Codex carrier item;
+/// a function merely *named* web_search is not the hosted tool.
+pub fn strip_orphaned_web_search_calls(body: &Value) -> Option<Value> {
+    let items = body.get("input")?.as_array()?;
+    if !items.iter().any(|item| item["type"] == "web_search_call")
+        || body
+            .get("previous_response_id")
+            .is_some_and(|id| !id.is_null() && id != "")
+        || declares_web_search(body)
+        || items
+            .iter()
+            .any(|item| item["type"] == "additional_tools" && declares_web_search(item))
+        || !history_drop_enabled(std::env::var("HEADROOM_WEB_SEARCH_HISTORY").ok().as_deref())
+    {
         return None;
     }
     let mut rewritten = body.clone();
-    rewritten["input"] = Value::Array(kept);
+    rewritten["input"]
+        .as_array_mut()?
+        .retain(|item| item["type"] != "web_search_call");
     Some(rewritten)
 }
 
@@ -169,6 +283,16 @@ pub fn strip_orphaned_web_search_calls(body: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_kill_switch_accepts_the_upstream_false_spellings() {
+        for value in ["0", "false", " No ", "OFF"] {
+            assert!(!history_drop_enabled(Some(value)));
+        }
+        for value in [None, Some(""), Some("on")] {
+            assert!(history_drop_enabled(value));
+        }
+    }
 
     fn big_log() -> String {
         (0..300)

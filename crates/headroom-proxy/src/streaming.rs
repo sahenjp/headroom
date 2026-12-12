@@ -88,6 +88,17 @@ impl SseAccumulator {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
             return;
         };
+        // Native Gemini snapshots are cumulative. Cloud Code adds one
+        // response envelope; never sum intermediate frames or subtract
+        // cache reads more than once.
+        if let Some(google) = gemini_usage(&v) {
+            self.usage.input_tokens = self.usage.input_tokens.max(google.input_tokens);
+            self.usage.cache_read_input_tokens = self
+                .usage
+                .cache_read_input_tokens
+                .max(google.cache_read_input_tokens);
+            self.usage.output_tokens = self.usage.output_tokens.max(google.output_tokens);
+        }
         // Anthropic: message_start carries usage.input_tokens (+cache).
         if v["type"] == "message_start" {
             let u = &v["message"]["usage"];
@@ -164,9 +175,59 @@ impl SseAccumulator {
     }
 }
 
+// See headroom/proxy/token_counting.py::gemini_output_tokens at af9f752.
+// Some models return thoughts inside candidates; others bill them separately.
+pub(crate) fn gemini_usage(v: &serde_json::Value) -> Option<SseUsage> {
+    let usage = v
+        .get("usageMetadata")
+        .or_else(|| v.get("response")?.get("usageMetadata"))?
+        .as_object()?;
+    let count = |name: &str| {
+        usage
+            .get(name)
+            .and_then(|n| n.as_i64().or_else(|| n.as_str()?.parse().ok()))
+            .unwrap_or_default()
+            .max(0)
+    };
+    let prompt = count("promptTokenCount");
+    let candidates = count("candidatesTokenCount");
+    let output = if prompt.saturating_add(candidates) == count("totalTokenCount") {
+        candidates
+    } else {
+        candidates.saturating_add(count("thoughtsTokenCount"))
+    };
+    Some(SseUsage {
+        input_tokens: prompt,
+        output_tokens: output,
+        cache_read_input_tokens: count("cachedContentTokenCount"),
+        cache_creation_input_tokens: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_usage_tracks_cumulative_snapshots_and_inclusive_thoughts() {
+        let mut acc = SseAccumulator::new();
+        acc.feed("data:{\"usageMetadata\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":6,\"candidatesTokenCount\":1}}\r\n");
+        acc.feed("data: {\"usageMeta");
+        acc.feed("data\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":6,\"candidatesTokenCount\":8,\"thoughtsTokenCount\":4,\"totalTokenCount\":28}}");
+        let (usage, fresh) = acc.finish_with_new_input();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, fresh),
+            (20, 8, 14)
+        );
+    }
+
+    #[test]
+    fn gemini_cloudcode_usage_handles_nulls_and_separate_thoughts() {
+        let mut acc = SseAccumulator::new();
+        acc.feed("data:{\"response\":{\"usageMetadata\":{\"promptTokenCount\":\"20\",\"cachedContentTokenCount\":null,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":3,\"totalTokenCount\":27}}}\n");
+        let (usage, fresh) = acc.finish_with_new_input();
+        assert_eq!((usage.output_tokens, fresh), (7, 20));
+    }
 
     const ANTHROPIC_STREAM: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":11}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\ndata: [DONE]\n\n";
 

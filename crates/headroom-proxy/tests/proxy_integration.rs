@@ -699,3 +699,45 @@ async fn release_046_lossless_gateway_never_strips_fallback_data() {
             .unwrap();
     assert_eq!(result["messages"], body["messages"]);
 }
+
+#[tokio::test]
+async fn release_046_listener_auth_never_reaches_upstream_or_alters_bypass() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_PROXY_TOKEN", "local-secret");
+    let (addr, seen) =
+        spawn_sequence(vec![json_response(), json_response(), json_response()]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let body = r#"{  "input": [{"type":"web_search_call","id":"orphan"}] }"#;
+    for (index, (path, expected)) in [
+        ("/responses", "/v1/responses"),
+        ("/p/project/backend-api/codex/responses", "/v1/responses"),
+        ("/p/project/misc/a%2Fb%3Fx", "/misc/a%2Fb%3Fx"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("{path}?mode=a%2Bb"))
+            .header("x-headroom-bypass", "true");
+        if index == 0 {
+            req = req.header("authorization", "Bearer local-secret");
+        } else {
+            req = req
+                .header("authorization", "Bearer mock-vendor")
+                .header("x-headroom-token", "local-secret");
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let captured = seen.lock().unwrap();
+        assert!(captured[index].starts_with(&format!("POST {expected}?mode=a%2Bb ")));
+        assert!(captured[index].ends_with(body));
+        assert!(!captured[index].contains("local-secret"));
+        assert!(!captured[index].to_ascii_lowercase().contains("x-headroom-"));
+        assert_eq!(captured[index].contains("Bearer mock-vendor"), index != 0);
+    }
+}

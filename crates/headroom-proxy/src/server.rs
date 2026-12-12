@@ -16,6 +16,11 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
+
+#[path = "gemini_compat.rs"]
+mod gemini_compat;
+#[path = "websocket.rs"]
+mod websocket;
 use headroom_store::ccr::{CompressionStore, StoreConfig};
 use headroom_store::ledger::{aggregate, SavingsEvent, SavingsLedger};
 use headroom_store::retrieve::RetrieveOutcome;
@@ -187,8 +192,23 @@ pub fn build_router_with_body_limits(
         .route("/anthropic/v1/messages", post(anthropic_handler))
         .route("/v1/chat/completions", post(openai_handler))
         .route("/chat/completions", post(openai_handler))
-        .route("/v1/responses", post(responses_handler))
-        .route("/v1/codex/responses", post(responses_handler))
+        .route(
+            "/v1/responses",
+            post(responses_handler).get(websocket::upgrade),
+        )
+        .route(
+            "/v1/codex/responses",
+            post(responses_handler).get(websocket::upgrade),
+        )
+        .route(
+            "/backend-api/responses",
+            post(responses_handler).get(websocket::upgrade),
+        )
+        .route(
+            "/backend-api/codex/responses",
+            post(responses_handler).get(websocket::upgrade),
+        )
+        .route("/responses", post(responses_handler))
         .route("/p/{project}/v1/messages", post(anthropic_project_handler))
         .route(
             "/p/{project}/anthropic/v1/messages",
@@ -202,15 +222,28 @@ pub fn build_router_with_body_limits(
             "/p/{project}/chat/completions",
             post(openai_project_handler),
         )
-        .route("/p/{project}/v1/responses", post(responses_project_handler))
+        .route(
+            "/p/{project}/v1/responses",
+            post(responses_project_handler).get(websocket::upgrade),
+        )
         .route(
             "/p/{project}/v1/codex/responses",
-            post(responses_project_handler),
+            post(responses_project_handler).get(websocket::upgrade),
         )
+        .route(
+            "/p/{project}/backend-api/responses",
+            post(responses_project_handler).get(websocket::upgrade),
+        )
+        .route(
+            "/p/{project}/backend-api/codex/responses",
+            post(responses_project_handler).get(websocket::upgrade),
+        )
+        .route("/p/{project}/responses", post(responses_project_handler))
         .route("/p/{project}/{*rest}", any(project_passthrough))
         .fallback(any(passthrough))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .merge(control_routes)
+        .layer(axum::Extension(websocket::Limits(max_body_bytes)))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -219,21 +252,53 @@ async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn security_middleware(req: Request, next: Next) -> Response {
+async fn security_middleware(mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if path != "/livez" && path != "/readyz" {
-        if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
-            if !origin_allowed(origin) {
+        let headers = req.headers();
+        if let Some(origin) = headers.get("origin") {
+            let ws = headers
+                .get("upgrade")
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+            let allowed = origin.to_str().is_ok_and(|origin| {
+                if ws {
+                    websocket::origin_allowed(origin)
+                } else {
+                    origin_allowed(origin)
+                }
+            });
+            if !allowed || headers.get_all("origin").iter().count() != 1 {
                 return error_response(StatusCode::FORBIDDEN, "browser origin forbidden");
             }
         }
         if let Some(token) = configured_proxy_token() {
-            if !valid_proxy_token(req.headers(), &token) {
+            if !valid_proxy_token(headers, &token)
+                || headers.get_all("authorization").iter().count() > 1
+                || headers.get_all("x-headroom-token").iter().count() > 1
+            {
                 return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
             }
+            // Never relay the listener credential to a provider. A separate
+            // provider bearer remains intact when x-headroom-token was used.
+            if proxy_bearer(headers, &token) {
+                req.headers_mut().remove("authorization");
+            }
         }
+        req.headers_mut().remove("x-headroom-token");
     }
     next.run(req).await
+}
+
+fn bypass(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-headroom-bypass")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 fn configured_proxy_token() -> Option<String> {
@@ -258,6 +323,10 @@ fn valid_proxy_token(headers: &HeaderMap, expected: &str) -> bool {
             return true;
         }
     }
+    proxy_bearer(headers, expected)
+}
+
+fn proxy_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -268,7 +337,7 @@ fn valid_proxy_token(headers: &HeaderMap, expected: &str) -> bool {
     let Some(token) = parts.next() else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("bearer") && token_eq(token, expected)
+    scheme.eq_ignore_ascii_case("bearer") && parts.next().is_none() && token_eq(token, expected)
 }
 
 fn origin_allowed(origin: &str) -> bool {
@@ -698,6 +767,9 @@ async fn handle_provider_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if bypass(&headers) {
+        return forward_raw(&state, headers, body, api, path, base_override).await;
+    }
     let Some(mut parsed) = parse_provider_body(&body) else {
         return forward_raw(&state, headers, body, api, path, base_override).await;
     };
@@ -805,6 +877,22 @@ async fn handle_provider_request(
     }
 }
 
+fn responses_config(state: &SharedState, parsed: &Value) -> RequestCompressConfig {
+    let mut config = state.config.clone();
+    if state.cache_mode {
+        if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+            let instructions = parsed["instructions"].as_str().unwrap_or_default();
+            let key = format!("responses:{}", headroom_core::ccr::ccr_hash(instructions));
+            let frozen = state
+                .sessions
+                .resolve_with_messages(&key, items, now_ms(), 600_000);
+            config.frozen_message_count =
+                config.frozen_message_count.max(frozen.freeze_message_count);
+        }
+    }
+    config
+}
+
 async fn handle_responses_request(
     state: SharedState,
     headers: HeaderMap,
@@ -826,6 +914,9 @@ async fn handle_responses_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    if bypass(&headers) {
+        return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
+    }
     let Some(mut parsed) = parse_provider_body(&body) else {
         return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     };
@@ -842,18 +933,7 @@ async fn handle_responses_request(
     } else {
         body.to_vec()
     };
-    let mut config = state.config.clone();
-    if state.cache_mode {
-        if let Some(items) = parsed.get("input").and_then(Value::as_array) {
-            let instructions = parsed["instructions"].as_str().unwrap_or_default();
-            let key = format!("responses:{}", headroom_core::ccr::ccr_hash(instructions));
-            let frozen = state
-                .sessions
-                .resolve_with_messages(&key, items, now_ms(), 600_000);
-            config.frozen_message_count =
-                config.frozen_message_count.max(frozen.freeze_message_count);
-        }
-    }
+    let config = responses_config(&state, &parsed);
     let (forward_body, summary) =
         match crate::responses::compress_responses_body(&parsed, &config, state.store.as_ref()) {
             Ok(CompressOutcome::Compressed { body, summary }) => {
@@ -893,7 +973,7 @@ async fn handle_responses_request(
     }
 }
 
-fn build_upstream_response(
+pub(crate) fn build_upstream_response(
     state: SharedState,
     resp: reqwest::Response,
     summary: Option<CompressionSummary>,
@@ -1039,17 +1119,18 @@ fn header_vec(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn project_passthrough(
-    State(state): State<SharedState>,
-    Path((_project, rest)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    let query = req
+async fn project_passthrough(State(state): State<SharedState>, req: Request) -> Response {
+    // Path extractors decode %2F and %3F. Remove just the routing prefix
+    // from the raw URI so model IDs and signed query encodings survive.
+    let Some((_, rest)) = req
         .uri()
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let path = format!("/{rest}{query}");
+        .path()
+        .strip_prefix("/p/")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return error_response(StatusCode::BAD_REQUEST, "missing project path");
+    };
+    let path = provider_path(&format!("/{rest}"), req.uri());
     passthrough_inner(state, req, path).await
 }
 
@@ -1063,7 +1144,20 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 }
 
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
-    let api = select_api(&path_query);
+    if let Some(route) = crate::bedrock::route(req.method(), &path_query, req.headers()) {
+        return route.handle(state, req).await;
+    }
+    if let Some(route) = gemini_compat::route(req.method(), &path_query) {
+        return gemini_compat::forward(state, req, &path_query, route).await;
+    }
+    let api = if (path_query.split('?').next() == Some("/v1/models")
+        || path_query.starts_with("/v1/models/"))
+        && crate::bedrock::anthropic_auth(req.headers())
+    {
+        Api::Anthropic
+    } else {
+        select_api(&path_query)
+    };
     let method = req.method().clone();
     let base_override = match base_override_from_headers(req.headers()).await {
         Ok(v) => v,

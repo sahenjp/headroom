@@ -11,14 +11,16 @@
 //!
 //! ```text
 //! [N]{name:type,name:type?,...} [__dict:K] [__dropped:k]
+//! [N+]{name:table,...}           (CSV-quoted embedded tables)
+//! __buckets:field               (followed by __order: and __key: tables)
 //! @col=["v1","v2",...]          (K value-factor legend lines)
 //! cell,cell,...                 (N CSV rows, newline-terminated)
 //! ```
 //!
 //! Column declarations split on the FINAL ':' so dotted names
 //! ('meta.owner', from one-level flattening of uniform nested objects)
-//! survive. The encoder writes int, float, bool, string, json, null. The
-//! strict decoder also reads nested table cells and rejects unknown tags;
+//! survive. The encoder writes int, float, bool, string, json, null and table.
+//! The strict decoder reads nested table cells and rejects unknown tags;
 //! the legacy header inspector remains permissive. A trailing ? marks nullability.
 //!
 //! Cell-encoding contract (encoder and decoder round-trip):
@@ -39,6 +41,7 @@
 //! marker ([contains_removal_marker]): a CCR pointer or dropped-row count
 //! means the text alone cannot reconstruct the original.
 
+mod structural;
 mod unique_keys;
 pub mod verify;
 pub use unique_keys::parses_faithfully;
@@ -67,6 +70,8 @@ pub enum ColType {
     String,
     /// Nested object / array / mixed-type column.
     Json,
+    /// An embedded csv-schema render, distinguished by the [N+] header.
+    Table,
     /// Column that only ever holds null.
     Null,
 }
@@ -81,6 +86,7 @@ impl ColType {
             "bool" => ColType::Bool,
             "string" => ColType::String,
             "json" => ColType::Json,
+            "table" => ColType::Table,
             "null" => ColType::Null,
             _ => ColType::String,
         }
@@ -94,6 +100,7 @@ impl ColType {
             ColType::Bool => "bool",
             ColType::String => "string",
             ColType::Json => "json",
+            ColType::Table => "table",
             ColType::Null => "null",
         }
     }
@@ -168,7 +175,7 @@ fn peel(text: &str) -> Cow<'_, str> {
 /// True if 'text' looks like a '[N]{schema}' densified block.
 ///
 /// Structural check, not a heuristic: the first non-empty line must open with
-/// '[<digits>]{' and the brace section must close on that line. Accepts a
+/// '[<digits>]{', '[<digits>+]{' (with a closing brace), or '__buckets:'. Accepts a
 /// JSON-string-wrapped block.
 pub fn is_compacted(text: &str) -> bool {
     if text.is_empty() {
@@ -176,6 +183,9 @@ pub fn is_compacted(text: &str) -> bool {
     }
     let peeled = peel(text);
     let first = peeled.trim_start().split('\n').next().unwrap_or("");
+    if first.starts_with("__buckets:") {
+        return true;
+    }
     if !first.starts_with('[') {
         return false;
     }
@@ -186,7 +196,8 @@ pub fn is_compacted(text: &str) -> bool {
     if rbracket < 2 {
         return false;
     }
-    let digits = &first[1..rbracket];
+    let count = &first[1..rbracket];
+    let digits = count.strip_suffix('+').unwrap_or(count);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -213,8 +224,13 @@ pub fn parse_header(line: &str) -> Option<(Vec<Column>, usize, usize)> {
     }
     let rb = line.find(']')?;
     let open_brace = line[rb..].find('{')? + rb;
-    let close_brace = line[open_brace..].find('}')? + open_brace;
-    let declared_rows = line[1..rb].parse::<usize>().ok()?;
+    let close_brace = line[open_brace..].rfind('}')? + open_brace;
+    let count = &line[1..rb];
+    let declared_rows = count
+        .strip_suffix('+')
+        .unwrap_or(count)
+        .parse::<usize>()
+        .ok()?;
     let body = &line[open_brace + 1..close_brace];
     let cols: Vec<Column> = if body.is_empty() {
         Vec::new()
@@ -358,10 +374,10 @@ fn scalar_kind(value: &Value) -> Option<ScalarKind> {
     match value {
         Value::Null => None,
         Value::Bool(_) => Some(ScalarKind::Bool),
-        Value::Number(n) => Some(if n.is_f64() {
-            ScalarKind::Float
-        } else {
+        Value::Number(n) => Some(if n.is_i64() || n.is_u64() {
             ScalarKind::Int
+        } else {
+            ScalarKind::Float
         }),
         Value::String(_) => Some(ScalarKind::Str),
         Value::Object(_) | Value::Array(_) => Some(ScalarKind::Json),
@@ -404,58 +420,36 @@ fn make_column(name: String, vals: &[Option<&Value>]) -> Column {
     }
 }
 
-/// True when a top-level key should be flattened into dotted columns: the
-/// key is present in every row, every value is a non-empty object, all rows
-/// share the same inner key set, and it has at most 6 inner keys.
-fn should_flatten(top: &[Option<&Value>]) -> bool {
-    let mut first_keys: Option<Vec<&String>> = None;
-    for value in top {
-        let obj = match value {
-            Some(Value::Object(obj)) if !obj.is_empty() => obj,
-            _ => return false,
-        };
-        match &first_keys {
-            None => first_keys = Some(obj.keys().collect()),
-            Some(keys) => {
-                if obj.len() != keys.len() || !keys.iter().all(|k| obj.contains_key(*k)) {
-                    return false;
-                }
-            }
-        }
+/// Flatten only objects with identical, ordered keys. Missing cells
+/// remain missing; nulls and empty objects must stay explicit.
+fn flatten_keys<'a>(top: &[Option<&'a Value>]) -> Option<&'a Map<String, Value>> {
+    let mut present = top.iter().flatten();
+    let first = present.next()?.as_object()?;
+    if !(1..=MAX_FLATTEN_INNER_KEYS).contains(&first.len()) {
+        return None;
     }
-    matches!(&first_keys, Some(keys) if (1..=MAX_FLATTEN_INNER_KEYS).contains(&keys.len()))
+    present
+        .all(|value| {
+            value
+                .as_object()
+                .is_some_and(|obj| obj.keys().eq(first.keys()))
+        })
+        .then_some(first)
 }
 
-/// Infer the column list from the rows: ordered union of keys, with uniform
-/// one-level nested objects flattened into dotted columns.
-fn infer_columns(rows: &[&Map<String, Value>]) -> Vec<Column> {
-    let mut names: Vec<String> = Vec::new();
-    for row in rows {
-        for key in row.keys() {
-            if !names.iter().any(|n| n == key) {
-                names.push(key.clone());
-            }
-        }
-    }
-    let mut cols: Vec<Column> = Vec::new();
+/// Infer columns in the shared row order. Uniform object columns can
+/// flatten one level; nested arrays are considered by the table writer.
+fn infer_columns(rows: &[&Map<String, Value>], names: Vec<String>) -> Vec<Column> {
+    let mut cols = Vec::new();
     for name in names {
-        let top: Vec<Option<&Value>> = rows.iter().map(|row| row.get(&name)).collect();
-        if should_flatten(&top) {
-            let first_inner = top[0]
-                .unwrap()
-                .as_object()
-                .expect("checked by should_flatten");
-            for inner_key in first_inner.keys() {
-                let dotted = format!("{}.{}", name, inner_key);
-                let inner: Vec<Option<&Value>> = rows
+        let top: Vec<_> = rows.iter().map(|row| row.get(&name)).collect();
+        if let Some(inner) = flatten_keys(&top) {
+            for key in inner.keys() {
+                let values: Vec<_> = top
                     .iter()
-                    .map(|row| {
-                        row.get(&name)
-                            .and_then(Value::as_object)
-                            .and_then(|obj| obj.get(inner_key))
-                    })
+                    .map(|v| v.and_then(|item| item.get(key)))
                     .collect();
-                cols.push(make_column(dotted, &inner));
+                cols.push(make_column(format!("{name}.{key}"), &values));
             }
         } else {
             cols.push(make_column(name, &top));
@@ -485,6 +479,16 @@ fn value_json(value: &Value) -> String {
     serde_json::to_string(value).expect("serde_json values are always serializable")
 }
 
+/// A json cell can hold plain text. Only strings that might be read
+/// as a JSON literal need a second (JSON) layer of quoting.
+fn looks_like_json_literal(value: &str) -> bool {
+    let text = value.trim_matches([' ', '\t', '\n', '\r']);
+    matches!(
+        text.as_bytes().first(),
+        Some(b'[' | b'{' | b'"' | b'-' | b'0'..=b'9')
+    ) || matches!(text, "true" | "false" | "null" | "NaN" | "Infinity")
+}
+
 /// Render one cell per the encoding contract.
 fn render_cell(value: Option<&Value>, col: &Column) -> String {
     let value = match value {
@@ -497,7 +501,7 @@ fn render_cell(value: Option<&Value>, col: &Column) -> String {
         // numbers and bools are bare even in json columns: json.loads("5") is 5
         Value::Number(n) => n.to_string(),
         Value::String(s) => {
-            if col.ty == ColType::Json {
+            if col.ty == ColType::Json && looks_like_json_literal(s) {
                 csv_quote(&value_json(value))
             } else if needs_csv_quote(s) {
                 csv_quote(s)
@@ -509,46 +513,16 @@ fn render_cell(value: Option<&Value>, col: &Column) -> String {
     }
 }
 
-/// Densify an array of objects into the '[N]{schema}' + CSV wire format.
-///
-/// Uniform one-level nested objects are flattened into dotted columns (only
-/// when every row has the same non-empty inner key set of up to
-/// MAX_FLATTEN_INNER_KEYS keys); column types are inferred per column
-/// (int / float / bool / string / json / null, nullable when any null or
-/// missing; mixed scalar types collapse to json). Returns None when 'items'
-/// is not a non-empty array of objects or the candidate cannot round-trip
-/// exactly, including the key order, value types, and number tokens.
+/// Encode an array of at least two objects as a v0.46 csv-schema
+/// render, possibly with nested tables or an ordered bucket list.
+/// The wire text must decode exactly: key order, number tokens and all.
+/// Callers still decide whether the encoding (or [factor_values]) saves
+/// enough to use. Keep the original input when this returns None.
 pub fn encode_compacted(items: &[Value]) -> Option<String> {
-    if items.is_empty() {
+    if items.len() < 2 {
         return None;
     }
-    let mut rows: Vec<&Map<String, Value>> = Vec::with_capacity(items.len());
-    for item in items {
-        rows.push(item.as_object()?);
-    }
-    let cols = infer_columns(&rows);
-    let decls: Vec<String> = cols
-        .iter()
-        .map(|col| {
-            if col.nullable {
-                format!("{}:{}?", col.name, col.ty.as_tag())
-            } else {
-                format!("{}:{}", col.name, col.ty.as_tag())
-            }
-        })
-        .collect();
-    let mut out = format!("[{}]{{{}}}\n", rows.len(), decls.join(","));
-    for row in &rows {
-        let mut cells: Vec<String> = Vec::with_capacity(cols.len());
-        for col in &cols {
-            let value = lookup_path(row, &col.path);
-            cells.push(render_cell(value, col));
-        }
-        out.push_str(&cells.join(","));
-        out.push('\n');
-    }
-    // A dotted literal key, contradictory column order, or a string that
-    // looks like a removal marker must never silently change the payload.
+    let out = structural::encode(items, 0)?;
     verify::decodes_to(&out, items).then_some(out)
 }
 
@@ -567,7 +541,7 @@ pub fn factor_values(text: &str) -> String {
     let wrapped = text.starts_with('"');
     let peeled = peel(text);
     let inner: &str = peeled.as_ref();
-    if !is_compacted(inner) || contains_removal_marker(inner) {
+    if !inner.starts_with('[') || !is_compacted(inner) || contains_removal_marker(inner) {
         return text.to_string();
     }
     let (head, rest): (&str, &str) = match inner.split_once('\n') {
@@ -633,14 +607,7 @@ pub fn factor_values(text: &str) -> String {
     }
 
     // Rebuild: header + __dict:K, then K legend lines, then re-rendered rows.
-    let open = head.find('{').unwrap_or(0);
-    let close = head[open..].find('}').map(|i| i + open).unwrap_or(0);
-    let new_head = format!(
-        "{} __dict:{}{}",
-        &head[..close + 1],
-        legends.len(),
-        &head[close + 1..]
-    );
+    let new_head = format!("{head} __dict:{}", legends.len());
     let mut lines: Vec<String> = vec![new_head];
     for (j, (order, _)) in &legends {
         let legend_json = serde_json::to_string(&Value::Array(order.clone()))
@@ -767,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_nonuniform_or_missing_stays_json() {
+    fn nested_nonuniform_stays_json_and_sparse_keys_remain_missing() {
         let items = json!([
             {"id": 1, "meta": {"a": 1}},
             {"id": 2, "meta": {"b": 2}},
@@ -775,7 +742,7 @@ mod tests {
         let encoded = encode_compacted(items.as_array().unwrap()).unwrap();
         assert!(encoded.contains("meta:json"));
         assert_round_trip(items);
-        // key missing in one row: not uniform, stays json, decodes to missing
+        // A missing parent stays missing even if the other rows flatten.
         assert_round_trip(json!([
             {"id": 1, "meta": {"a": 1}},
             {"id": 2},
