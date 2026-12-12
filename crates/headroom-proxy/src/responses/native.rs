@@ -38,6 +38,28 @@ pub fn compress_native_frame(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
 ) -> Option<(Vec<u8>, CompressionSummary)> {
+    compress_frame(frame, config, store, false)
+}
+
+/// Native profile for an already-authorized Responses WebSocket frame.
+/// Call after connection-level bypass, size and prior call-ID checks.
+/// Accept bare initial bodies or exactly one response.create envelope;
+/// changes splice into the original frame, never a normalized copy.
+/// None means forward the untouched original.
+pub fn compress_native_ws_frame(
+    frame: &[u8],
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+) -> Option<(Vec<u8>, CompressionSummary)> {
+    compress_frame(frame, config, store, true)
+}
+
+fn compress_frame(
+    frame: &[u8],
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+    websocket: bool,
+) -> Option<(Vec<u8>, CompressionSummary)> {
     if config.protect_all_tool_results || config.protect_tool_results.iter().any(|t| t == "*") {
         return None;
     }
@@ -46,29 +68,49 @@ pub fn compress_native_frame(
         return None;
     }
     let mut expected: Value = serde_json::from_str(source).ok()?;
-    let field = if expected.get("input").is_some() {
+    let mut fields: Fields<'_> = serde_json::from_str(source).ok()?;
+    let mut payload = &mut expected;
+    if websocket {
+        if payload.get("type").is_some_and(|v| v != "response.create") {
+            return None;
+        }
+        if fields.contains_key("response") {
+            // A conflicting flat and wrapped payload cannot be correlated
+            // with the same session history. Do not pick a winner.
+            if payload["type"] != "response.create"
+                || fields.contains_key("input")
+                || fields.contains_key("messages")
+            {
+                return None;
+            }
+            let inner = *fields.get("response")?;
+            fields = serde_json::from_str(inner.get()).ok()?;
+            if fields.contains_key("response") {
+                return None;
+            }
+            payload = payload.get_mut("response")?;
+        }
+        if fields.contains_key("input") && fields.contains_key("messages") {
+            return None;
+        }
+    }
+    let field = if payload.get("input").is_some() {
         "input"
     } else {
         "messages"
     };
-    let items = expected.get_mut(field)?.as_array_mut()?;
+    let items = payload.get_mut(field)?.as_array_mut()?;
     let end = items.len().saturating_sub(config.protect_recent);
     if config.frozen_message_count >= end {
         return None;
     }
 
-    let fields: Fields<'_> = serde_json::from_str(source).ok()?;
     let raw_items: Vec<&RawValue> = serde_json::from_str(fields.get(field)?.get()).ok()?;
     let protected: HashSet<String> = items
         .iter()
         .filter_map(|call| {
             let id = call["call_id"].as_str()?;
-            // Native also accepts arbitrary server prefixes before this suffix.
-            let retrieve = call["type"] == "function_call"
-                && call["name"]
-                    .as_str()
-                    .is_some_and(|n| n.ends_with("__headroom_retrieve"));
-            (retrieve || is_protected_call(call, config)).then(|| id.to_owned())
+            is_protected_call(call, config).then(|| id.to_owned())
         })
         .collect();
 

@@ -3,6 +3,8 @@
 pub mod bedrock;
 pub mod budget;
 pub mod compress_request;
+pub mod gemini_batch;
+mod kompress_native;
 pub mod metrics;
 pub mod model_router;
 pub mod rate_limit;

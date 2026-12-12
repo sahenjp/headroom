@@ -1,8 +1,8 @@
 # Local Kompress worker (optional)
 
 This independent Cargo workspace runs the [v0.46.0 Kompress engine](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/crates/headroom-core/src/transforms/kompress.rs)
-on CPU. It is **not** part of the default build and the proxy does **not**
-start it. It has no model downloader, cache discovery, HTTP endpoint or
+on CPU. It is **not** part of the default build and is **off by default**
+in the proxy. It has no model downloader, cache discovery, HTTP endpoint or
 persistent store. The loader turns ORT telemetry off. The worker handles
 one request at a time and reuses its model across input lines.
 
@@ -53,6 +53,50 @@ return `Some((200, reply_bytes))` for one valid reply, or `None` on failure.
 No HTTP call is needed. Enforce a host deadline, terminate the worker on
 timeout, compare complete payload token counts, and supply a verified
 local store/read-back. Do not publish a recovery marker from raw worker output.
+
+## Opt in on the Rust HTTP proxy
+
+Only on a trusted Linux host with `/proc` mounted. Install the worker above
+as **headroom-kompress-native** outside the repository, not group- or
+world-writable. Record the SHA-256 of that trusted build at installation;
+do not compute a new pin automatically every time the proxy starts.
+Set the following on the proxy process, not on individual requests:
+
+```sh
+export HEADROOM_KOMPRESS_NATIVE=1
+export HEADROOM_KOMPRESS_NATIVE_BIN=/opt/headroom/bin/headroom-kompress-native
+export HEADROOM_KOMPRESS_NATIVE_BIN_SHA256="$TRUSTED_WORKER_SHA256"
+export HEADROOM_KOMPRESS_NATIVE_RUNTIME="$ORT"
+export HEADROOM_KOMPRESS_NATIVE_TOKENIZER="$TOK"
+export HEADROOM_KOMPRESS_NATIVE_MODEL="$MODEL"
+headroom proxy --host 127.0.0.1 --mode token
+```
+
+All four paths must be absolute. The proxy captures the configuration at
+router creation. Without this opt-in the existing transforms are unchanged.
+With it, the proxy uses the worker instead of TextCrusher for eligible
+plain-text tool outputs on **POST /v1/compress**, **POST /v1/messages** and
+**POST /v1/chat/completions** (including their message-route aliases).
+This does not enable neural inference on Responses, WebSockets or other
+routes. A writable CCR store is required. Existing protected tools, recent
+messages, frozen prefixes and lossless mode stay protected. Text with a
+less-than sign is conservatively excluded. The worker receives only a
+tool output, not the surrounding conversation, provider keys or headers.
+
+One worker starts lazily per router and is reused over standard I/O.
+There is no model download, remote inference or new listening socket.
+The worker uses the trained threshold, not a forced compression ratio.
+Inputs need at least 64 words, in addition to the ordinary proxy gates.
+Limits: 16 MiB per HTTP body for this path, 1 MiB per worker frame, one
+exchange at a time and a shared 20 s worker I/O deadline per request.
+Busy workers, unavailable files, bad pins, invalid outputs and timeouts
+leave that text intact. Startup, framing and I/O failures disable the worker
+until the proxy restarts. No other lossy text transform is tried on failure.
+
+The proxy checks that selected words occur in order and that both byte and
+estimated token counts shrink **including** the marker. Before publishing
+the marker it reads the original back from CCR and checks exact equality.
+The original remains retrievable under the usual store retention policy.
 
 ## Strict verification
 

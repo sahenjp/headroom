@@ -40,16 +40,22 @@ impl Drop for Mock {
         std::env::remove_var("HEADROOM_WS_ORIGINS");
         std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
         std::env::remove_var("HEADROOM_RESPONSES_NATIVE_WIRE");
+        std::env::remove_var("HEADROOM_PROXY_UPSTREAM");
     }
 }
 
 impl Mock {
     async fn new(limit: usize) -> Self {
+        Self::with_trusted_upstream(limit, None).await
+    }
+
+    async fn with_trusted_upstream(limit: usize, trusted: Option<&str>) -> Self {
         let env = ENV.lock().await;
         std::env::set_var("HEADROOM_PROXY_TOKEN", "proxy-only");
         std::env::set_var("HEADROOM_WS_ORIGINS", "https://allowed.example");
         std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
         std::env::remove_var("HEADROOM_RESPONSES_NATIVE_WIRE");
+        std::env::remove_var("HEADROOM_PROXY_UPSTREAM");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -69,7 +75,12 @@ impl Mock {
             Some(Arc::new(CompressionStore::open_memory().unwrap())),
             Some(Arc::new(ledger)),
         ));
+        if let Some(endpoint) = trusted {
+            std::env::set_var("HEADROOM_PROXY_UPSTREAM", endpoint);
+        }
         let app = build_router_with_body_limits(Arc::clone(&state), 2048, limit);
+        // Configuration belongs to this router, not to a later request.
+        std::env::remove_var("HEADROOM_PROXY_UPSTREAM");
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             addr,
@@ -512,7 +523,7 @@ async fn raw_ws_unknown_path_origin_or_invalid_auth_never_connect() {
 }
 
 #[tokio::test]
-async fn native_flat_ws_changes_only_output_bytes_and_skips_wrapped_frames() {
+async fn native_ws_splices_only_output_bytes_in_flat_and_wrapped_frames() {
     let m = Mock::new(131072).await;
     std::env::set_var("HEADROOM_RESPONSES_NATIVE_WIRE", "1");
     timeout(WAIT, async {
@@ -532,12 +543,291 @@ async fn native_flat_ws_changes_only_output_bytes_and_skips_wrapped_frames() {
             1,
         );
         assert_eq!(result.as_str(), want);
-        let wrapped = Message::text(
-            serde_json::to_string_pretty(&json!({"type":"response.create","response":turn("new")}))
-                .unwrap(),
+        let turn = turn("new");
+        let wrapped = format!(
+            " {{ \"type\" : \"response.create\", \"res\\u0070onse\" : {turn}, \"id\" : \"\\u2603\", \"num\":1.000e+00 }}\r\n"
         );
-        c.send(wrapped.clone()).await.unwrap();
-        assert_eq!(p.next().await.unwrap().unwrap(), wrapped);
+        c.send(Message::text(wrapped.clone())).await.unwrap();
+        let wire = p.next().await.unwrap().unwrap().into_text().unwrap();
+        let result: Value = serde_json::from_str(&wire).unwrap();
+        let replaced = &result["response"]["input"][1]["output"];
+        assert!(replaced.is_string());
+        assert_ne!(replaced, &turn["input"][1]["output"]);
+        let want = wrapped.replacen(&turn["input"][1]["output"].to_string(), &replaced.to_string(), 1);
+        assert_eq!(wire.as_str(),want);
+
+        let mut request = m.request("/v1/responses");
+        request.headers_mut().insert("x-headroom-bypass", "true".parse().unwrap());
+        let (mut c,mut p) = m.connect(request).await;
+        let untouched = Message::text(wrapped);
+        c.send(untouched.clone()).await.unwrap();
+        assert_eq!(p.next().await.unwrap().unwrap(), untouched);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_ws_preserves_ambiguous_and_untrusted_continuations() {
+    let m = Mock::new(131072).await;
+    std::env::set_var("HEADROOM_RESPONSES_NATIVE_WIRE", "1");
+    std::env::set_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE", "1");
+    timeout(WAIT, async {
+        let (mut c,mut p) = m.connect(m.request("/v1/responses")).await;
+        let bare = json!({"messages":turn("inventory")["input"]});
+        c.send(Message::text(bare.to_string())).await.unwrap();
+        let wire = p.next().await.unwrap().unwrap().into_text().unwrap();
+        let got:Value = serde_json::from_str(&wire).unwrap();
+        assert_ne!(got["messages"][1]["output"], bare["messages"][1]["output"]);
+        assert!(got["messages"][1]["output"].is_string());
+        assert!(got.get("type").is_none());
+
+        let protected = json!({"type":"response.output_item.done","item":{
+            "type":"function_call","call_id":"protected","name":"any__headroom_retrieve","arguments":"{}"
+        }});
+        let event = Message::text(protected.to_string());
+        p.send(event.clone()).await.unwrap();
+        assert_eq!(c.next().await.unwrap().unwrap(),event);
+
+        let mut results = turn("new")["input"].as_array().unwrap()[1..].to_vec();
+        let mut frames = vec![
+            bare,
+            json!({"type":"response.create","input":[],"response":turn("flat")}),
+            json!({"type":"response.create","response":{"response":turn("double")}}),
+            json!({"type":"response.create","response":{"input":turn("mixed")["input"],"messages":[]}}),
+        ];
+        for id in ["unknown","protected"] {
+            results[0]["call_id"] = json!(id);
+            frames.push(json!({"type":"response.create","response":{"previous_response_id":"prev","input":results}}));
+        }
+        for raw in frames {
+            let wire = Message::text(serde_json::to_string_pretty(&raw).unwrap());
+            c.send(wire.clone()).await.unwrap();
+            assert_eq!(p.next().await.unwrap().unwrap(),wire);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite's callback response is unboxed.
+async fn catch_all_preserves_upstream_prefix_escapes_and_bidirectional_frames() {
+    let trusted = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_addr = trusted.local_addr().unwrap();
+    let configured = format!("ws://{trusted_addr}/tenant/v1/");
+    let m = Mock::with_trusted_upstream(65536, Some(&configured)).await;
+    timeout(WAIT, async {
+        for (path, target) in [
+            ("/", "/tenant/v1"),
+            ("/ws?token=mock%2Bentry", "/tenant/v1/ws?token=mock%2Bentry"),
+            ("/v1/realtime", "/tenant/v1/v1/realtime"),
+            (
+                "/p/demo/vendor/a%2Fb%3Fc?x=1&x=2&empty=",
+                "/tenant/v1/vendor/a%2Fb%3Fc?x=1&x=2&empty=",
+            ),
+            (
+                "/events/stream?target=https%3A%2F%2Fnot-a-destination.invalid",
+                "/tenant/v1/events/stream?target=https%3A%2F%2Fnot-a-destination.invalid",
+            ),
+        ] {
+            let mut req = m.request(path);
+            for (name, value) in [
+                ("x-headroom-base-url", "http://127.0.0.1:1/other"),
+                ("x-forwarded-host", "not-a-destination.invalid"),
+                ("x-bedrock-gateway-token", "private"),
+                ("cookie", "must-not-leave"),
+                ("origin", "https://allowed.example"),
+                ("sec-websocket-protocol", "first, binary"),
+                ("x-request-id", "roundtrip"),
+            ] {
+                req.headers_mut().insert(name, value.parse().unwrap());
+            }
+            let (connected, mut upstream) = tokio::join!(connect_async(req), async {
+                let (tcp, _) = trusted.accept().await.unwrap();
+                accept_hdr_async(tcp, |request: &Request, mut reply: Response| {
+                    assert_eq!(request.uri().to_string(), target);
+                    let h = request.headers();
+                    assert_eq!(h["host"], trusted_addr.to_string());
+                    assert_eq!(h["x-request-id"], "roundtrip");
+                    assert_eq!(h["authorization"], "Bearer fake-provider");
+                    assert_eq!(h["sec-websocket-protocol"], "first, binary");
+                    for name in [
+                        "x-headroom-base-url",
+                        "x-headroom-token",
+                        "x-forwarded-host",
+                        "x-bedrock-gateway-token",
+                        "cookie",
+                        "openai-beta",
+                    ] {
+                        assert!(!h.contains_key(name));
+                    }
+                    reply
+                        .headers_mut()
+                        .insert("sec-websocket-protocol", "binary".parse().unwrap());
+                    Ok(reply)
+                })
+                .await
+                .unwrap()
+            });
+            let (mut client, reply) = connected.unwrap();
+            assert_eq!(reply.headers()["sec-websocket-protocol"], "binary");
+            for message in [
+                Message::text(
+                    serde_json::to_string_pretty(
+                        &json!({"type":"response.create","response":turn("inventory")}),
+                    )
+                    .unwrap(),
+                ),
+                Message::binary(vec![0xff; 65536]),
+            ] {
+                client.send(message.clone()).await.unwrap();
+                assert_eq!(upstream.next().await.unwrap().unwrap(), message);
+                upstream.send(message.clone()).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), message);
+            }
+            let close = Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "完了".into(),
+            }));
+            upstream.send(close.clone()).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), close);
+        }
+        assert!(m.state.ledger.read_all().is_empty());
+        assert!(timeout(Duration::from_millis(30), m.upstream.accept())
+            .await
+            .is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn catch_all_rejects_unsafe_paths_and_bad_auth_before_dialing() {
+    let trusted = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let configured = format!("http://{}/tenant", trusted.local_addr().unwrap());
+    let m = Mock::with_trusted_upstream(2048, Some(&configured)).await;
+    for (path, status) in [
+        ("/../other", 400),
+        ("/events/./other", 400),
+        ("/events/%2e", 400),
+        ("/events/.%2E/other", 400),
+        ("/events/%2e./other", 400),
+        ("/events/%2e%2E/other", 400),
+        ("//untrusted.invalid/path", 400),
+        ("/events/%5cname", 400),
+        ("/events/%00", 400),
+        ("/events/no-bearer", 401),
+        ("/events/foreign", 403),
+    ] {
+        let mut req = m.request(path);
+        if status == 401 {
+            req.headers_mut().remove("authorization");
+        }
+        if status == 403 {
+            req.headers_mut()
+                .insert("origin", "https://denied.invalid".parse().unwrap());
+        }
+        let result = timeout(WAIT, connect_async(req)).await.unwrap();
+        assert!(
+            matches!(result,Err(Error::Http(ref response)) if response.status()==status),
+            "{path}: {result:?}"
+        );
+    }
+    assert!(timeout(Duration::from_millis(30), trusted.accept())
+        .await
+        .is_err());
+    assert!(timeout(Duration::from_millis(30), m.upstream.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn catch_all_bad_configuration_never_uses_a_default() {
+    for configured in [
+        "",
+        "not a URL",
+        "http://example.invalid",
+        "ws://u:p@127.0.0.1:1/",
+        "ws://127.0.0.1:1/?key=secret",
+        "ws://127.0.0.1:1/#frag",
+    ] {
+        let m = Mock::with_trusted_upstream(2048, Some(configured)).await;
+        let result = timeout(WAIT, connect_async(m.request("/events/live")))
+            .await
+            .unwrap();
+        assert!(matches!(result,Err(Error::Http(ref response)) if response.status()==502));
+        assert!(timeout(Duration::from_millis(20), m.upstream.accept())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn catch_all_uses_the_same_caps_and_leaves_plain_http_on_its_own_route() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let trusted = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let configured = format!("http://{}/prefix", trusted.local_addr().unwrap());
+    let m = Mock::with_trusted_upstream(2048, Some(&configured)).await;
+    timeout(WAIT, async {
+        let (client, mut server) = tokio::join!(connect_async(m.request("/events")), async {
+            let (tcp, _) = trusted.accept().await.unwrap();
+            accept_async(tcp).await.unwrap()
+        });
+        let (mut client, _) = client.unwrap();
+        client.send(Message::binary(vec![0; 2049])).await.unwrap();
+        assert!(matches!(
+            server.next().await,
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: CloseCode::Size,
+                ..
+            }))))
+        ));
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = http
+            .get(format!("http://{}/events", m.addr))
+            .header("x-headroom-token", "proxy-only")
+            .send();
+        let (wire, ()) = tokio::join!(request, async {
+            let (mut fallback, _) = m.upstream.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let n = fallback.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /vendor/v4/events "));
+            fallback
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let wire = wire.unwrap();
+        assert_eq!(wire.status(), 200);
+        assert_eq!(wire.bytes().await.unwrap().as_ref(), b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn catch_all_does_not_follow_a_redirect_or_leak_its_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let trusted = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let configured = format!("http://{}/prefix", trusted.local_addr().unwrap());
+    let m = Mock::with_trusted_upstream(2048, Some(&configured)).await;
+    let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    timeout(WAIT, async {
+        let (result, ()) = tokio::join!(connect_async(m.request("/events")), async {
+            let (mut socket, _) = trusted.accept().await.unwrap();
+            let mut buf = [0;1024];
+            socket.read_exact(&mut buf[..4]).await.unwrap();
+            assert_eq!(&buf[..4], b"GET ");
+            let target = format!("ws://{}/elsewhere",redirect.local_addr().unwrap());
+            let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nSet-Cookie: private=value\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let Err(Error::Http(reply)) = result else { panic!("unexpected connection") };
+        assert_eq!(reply.status(), 502);
+        assert!(!reply.headers().contains_key("location"));
+        assert!(!reply.headers().contains_key("set-cookie"));
+        assert!(timeout(Duration::from_millis(30), redirect.accept()).await.is_err());
     })
     .await
     .unwrap();

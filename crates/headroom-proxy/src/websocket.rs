@@ -1,7 +1,9 @@
-//! Authenticated Responses and fixed-path WebSocket relay. The upstream is *only* the
-//! configured OpenAI base, never a request header. See v0.46.0's
-//! headroom/proxy/handlers/openai.py and headroom/proxy/ws_headers.py.
+//! Authenticated Responses and fixed-origin WebSocket relay. The target
+//! comes only from the operator, never an inbound header or URL. Compare
+//! v0.46.0 crates/headroom-proxy/src/{websocket,upstream_path}.rs and
+//! headroom/proxy/handlers/openai.py for the specialized Responses path.
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -16,7 +18,9 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{
     self as ws, client::IntoClientRequest, protocol::WebSocketConfig, Message as Wire,
 };
-use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 use super::{
     bypass, client_label, error_response, header_vec, parse_provider_body, provider_path,
@@ -31,8 +35,84 @@ const IO_WAIT: Duration = Duration::from_secs(30);
 const BETA: &str = "responses_websockets=2026-02-06";
 const MAX_TOOL_IDS: usize = 512;
 
-#[derive(Clone, Copy)]
-pub(super) struct Limits(pub usize);
+/// A router snapshots its own trusted destination. Invalid configuration
+/// is different from absence: it must not fall through to another provider.
+#[derive(Clone)]
+pub(super) struct Settings {
+    limit: usize,
+    upstream: Result<Option<Arc<RawUpstream>>, ()>,
+}
+
+struct RawUpstream {
+    base: url::Url,
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl RawUpstream {
+    fn new(raw: &str) -> Option<Self> {
+        let base = ws_base(raw)?;
+        let tls = if base.scheme() == "wss" {
+            Some(Arc::new(raw_tls()?))
+        } else {
+            None
+        };
+        Some(Self { base, tls })
+    }
+}
+
+/// Only the operator's fixed secure upstream may opt into the additional
+/// trust roots. Never import browser/OS roots, change hostname validation
+/// or share the extra trust with Responses or client-supplied overrides.
+fn raw_tls() -> Option<rustls::ClientConfig> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    use std::io::Read;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(bundle) = std::env::var_os("HEADROOM_CA_BUNDLE").filter(|s| !s.is_empty()) {
+        const MAX_PEM: u64 = 4 * 1024 * 1024;
+        let path = std::path::Path::new(&bundle);
+        if !path.is_absolute() || !path.is_file() {
+            return None;
+        }
+        let mut pem = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX_PEM + 1)
+            .read_to_end(&mut pem)
+            .ok()?;
+        if pem.len() as u64 > MAX_PEM {
+            return None;
+        }
+        let before = roots.len();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            roots.add(cert.ok()?).ok()?;
+        }
+        if roots.len() == before {
+            return None;
+        }
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(tls)
+}
+
+impl Settings {
+    pub(super) fn new(limit: usize) -> Self {
+        let upstream = match std::env::var("HEADROOM_PROXY_UPSTREAM") {
+            Ok(raw) => RawUpstream::new(&raw).map(Arc::new).map(Some).ok_or(()),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(()),
+        };
+        Self { limit, upstream }
+    }
+}
 
 fn normalized_origin(value: &str) -> Option<String> {
     let url = url::Url::parse(value.trim()).ok()?;
@@ -79,29 +159,25 @@ pub(super) fn origin_allowed(origin: &str) -> bool {
         })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {
     Responses,
     Realtime,
     Echo,
+    Generic {
+        url: String,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    },
 }
 
-impl Destination {
-    fn path(self) -> &'static str {
-        match self {
-            Self::Responses => "/v1/responses",
-            Self::Realtime => "/v1/realtime",
-            Self::Echo => "/ws",
-        }
+fn ws_base(base: &str) -> Option<url::Url> {
+    let (_, authority) = base.split_once("://")?;
+    if authority.is_empty()
+        || authority.starts_with('/')
+        || base.contains('\\')
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
     }
-}
-
-fn handshake(
-    base: &str,
-    uri: &Uri,
-    headers: &HeaderMap,
-    route: Destination,
-) -> Option<ws::handshake::client::Request> {
     let mut url = url::Url::parse(base).ok()?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -121,7 +197,65 @@ fn handshake(
         _ => return None,
     };
     url.set_scheme(scheme).ok()?;
-    let endpoint = join_base_and_path(url.as_str(), &provider_path(route.path(), uri));
+    Some(url)
+}
+
+// Like the pinned upstream path contract, retain the exact encoded path and
+// query, including repeated fields. A path is never input to Url::join: that
+// would also accept an authority. Check the joined path after normalization.
+fn raw_endpoint(base: &url::Url, path: &str, query: Option<&str>) -> Option<String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return None;
+    }
+    for part in path.split('/') {
+        let decoded = percent_encoding::percent_decode_str(part).collect::<Vec<_>>();
+        if decoded == b"."
+            || decoded == b".."
+            || decoded.iter().any(|b| b.is_ascii_control() || *b == b'\\')
+        {
+            return None;
+        }
+    }
+    let prefix = base.path().trim_end_matches('/');
+    let full = if path == "/" && !prefix.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}{path}")
+    };
+    let mut url = base.clone();
+    url.set_path(&full);
+    if url.path() != full || url.origin() != base.origin() {
+        return None;
+    }
+    let mut endpoint = url.to_string();
+    if let Some(q) = query {
+        // Retain raw query spelling instead of performing a form decode
+        // or URL normalization that changes valid request bytes.
+        endpoint.push('?');
+        endpoint.push_str(q);
+    }
+    let parsed = endpoint.parse::<Uri>().ok()?;
+    (parsed.path() == full && parsed.query() == query).then_some(endpoint)
+}
+
+fn handshake(
+    base: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    route: &Destination,
+) -> Option<ws::handshake::client::Request> {
+    let fixed_path = |path: &str| {
+        Some(join_base_and_path(
+            ws_base(base)?.as_str(),
+            &provider_path(path, uri),
+        ))
+    };
+    let endpoint = match route {
+        Destination::Generic { url, .. } => url.clone(),
+        Destination::Responses => fixed_path("/v1/responses")?,
+        Destination::Realtime => fixed_path("/v1/realtime")?,
+        Destination::Echo => fixed_path("/ws")?,
+    };
     let mut request = endpoint.into_client_request().ok()?;
     let out = request.headers_mut();
     let mut betas = Vec::new();
@@ -138,7 +272,7 @@ fn handshake(
                         .map(str::to_owned),
                 );
             }
-            "openai-beta" if route == Destination::Responses => {
+            "openai-beta" if matches!(route, Destination::Responses) => {
                 for token in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if !betas.iter().any(|s: &String| s.eq_ignore_ascii_case(token)) {
                         betas.push(token.to_owned());
@@ -147,6 +281,9 @@ fn handshake(
             }
             "x-openai-internal-codex-responses-lite" | "x-codex-turn-metadata" | "cookie" => {}
             name if name.starts_with("sec-websocket-") || name.starts_with("x-headroom-") => {}
+            name if matches!(route, Destination::Generic { .. })
+                && (name.starts_with("x-forwarded-")
+                    || matches!(name, "forwarded" | "x-real-ip")) => {}
             _ => {
                 out.append(
                     HeaderName::from_bytes(name.as_bytes()).ok()?,
@@ -155,7 +292,7 @@ fn handshake(
             }
         }
     }
-    if route == Destination::Responses {
+    if matches!(route, Destination::Responses) {
         if !betas.iter().any(|token| token.eq_ignore_ascii_case(BETA)) {
             betas.push(BETA.to_owned());
         }
@@ -175,28 +312,50 @@ fn handshake(
 
 pub(super) async fn upgrade(
     State(state): State<SharedState>,
-    Extension(Limits(limit)): Extension<Limits>,
+    Extension(settings): Extension<Settings>,
     uri: Uri,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    open(state, limit, uri, headers, upgrade, Destination::Responses).await
+    open(
+        state,
+        settings.limit,
+        uri,
+        headers,
+        upgrade,
+        Destination::Responses,
+    )
+    .await
 }
 
-/// Only the v0.46.0 /ws echo contract and the OpenAI Realtime role are
-/// supported here. An unknown Upgrade must not fall back to HTTP forwarding.
+/// A catch-all is available only with a pinned operator URL. Otherwise
+/// the two existing raw routes still use the configured OpenAI base.
 pub(super) async fn raw_upgrade(state: SharedState, req: Request, path_query: &str) -> Response {
-    let route = match path_query.split('?').next() {
-        Some("/ws") => Destination::Echo,
-        Some("/v1/realtime") => Destination::Realtime,
-        _ => return error_response(StatusCode::NOT_FOUND, "unsupported WebSocket route"),
-    };
     let (mut parts, _) = req.into_parts();
-    let Some(&Limits(limit)) = parts.extensions.get::<Limits>() else {
+    let Some(settings) = parts.extensions.get::<Settings>() else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "WebSocket limits unavailable",
         );
+    };
+    let limit = settings.limit;
+    let path = path_query.split('?').next().unwrap_or_default();
+    let route = match &settings.upstream {
+        Err(()) => return error_response(StatusCode::BAD_GATEWAY, "invalid WebSocket upstream"),
+        Ok(Some(upstream)) => {
+            let Some(url) = raw_endpoint(&upstream.base, path, parts.uri.query()) else {
+                return error_response(StatusCode::BAD_REQUEST, "invalid WebSocket path");
+            };
+            Destination::Generic {
+                url,
+                tls: upstream.tls.clone(),
+            }
+        }
+        Ok(None) => match path {
+            "/ws" => Destination::Echo,
+            "/v1/realtime" => Destination::Realtime,
+            _ => return error_response(StatusCode::NOT_FOUND, "unsupported WebSocket route"),
+        },
     };
     let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await else {
         return error_response(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade");
@@ -212,7 +371,7 @@ async fn open(
     upgrade: WebSocketUpgrade,
     route: Destination,
 ) -> Response {
-    let Some(request) = handshake(state.upstream.openai_base(), &uri, &headers, route) else {
+    let Some(request) = handshake(state.upstream.openai_base(), &uri, &headers, &route) else {
         return error_response(StatusCode::BAD_GATEWAY, "invalid WebSocket configuration");
     };
     // The listener token and provider token are separate trust domains.
@@ -259,9 +418,13 @@ async fn open(
         .max_frame_size(Some(limit));
     // Establish the provider side first. No redirects or transparent
     // credential fallback; a rejection must never turn into a local 101.
+    let connector = match &route {
+        Destination::Generic { tls: Some(tls), .. } => Some(Connector::Rustls(tls.clone())),
+        _ => None,
+    };
     let (peer, response) = match timeout(
         IO_WAIT,
-        connect_async_with_config(request, Some(config), true),
+        connect_async_tls_with_config(request, Some(config), true, connector),
     )
     .await
     {
@@ -302,7 +465,7 @@ async fn open(
         state,
         project,
         client: client_label(&headers),
-        bypass: route != Destination::Responses || bypass(&headers),
+        bypass: !matches!(route, Destination::Responses) || bypass(&headers),
         native_wire: super::native_wire_enabled(),
         flatten: std::env::var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE")
             .ok()
@@ -422,9 +585,11 @@ impl Session {
             return None;
         }
         let mut frame = parse_provider_body(raw.as_bytes())?;
-        if frame["type"] != "response.create"
-            && !(first && frame.get("type").is_none() && frame.get("input").is_some())
-        {
+        let bare = first
+            && frame.get("type").is_none()
+            && (frame.get("input").is_some()
+                || (self.native_wire && frame.get("messages").is_some()));
+        if frame["type"] != "response.create" && !bare {
             return None;
         }
         self.state
@@ -437,13 +602,22 @@ impl Session {
             .rate_limiter
             .check_and_record((raw.len() / 4).max(1) as i64, super::now_ms());
         self.usage_pending = true;
-        // A native change must splice bytes from the original flat frame;
-        // never normalize an outer envelope or enter a second transform.
-        if self.native_wire && frame.get("response").is_some() {
+        // Native edits splice the original wire. Never flatten or use an
+        // ambiguous payload to authorize a future continuation's call ID.
+        if self.native_wire
+            && frame.get("response").is_some()
+            && (bare
+                || !frame["response"].is_object()
+                || frame["response"].get("response").is_some()
+                || frame.get("input").is_some()
+                || frame.get("messages").is_some())
+        {
             return None;
         }
-        let flatten =
-            self.flatten && frame["type"] == "response.create" && frame["response"].is_object();
+        let flatten = !self.native_wire
+            && self.flatten
+            && frame["type"] == "response.create"
+            && frame["response"].is_object();
         if flatten {
             let mut inner = frame["response"].take();
             let fields = inner.as_object_mut()?;
@@ -457,6 +631,10 @@ impl Session {
         }
         let wrapped = frame["response"].is_object() && !flatten;
         let original = if wrapped { &frame["response"] } else { &frame };
+        if self.native_wire && original.get("input").is_some() && original.get("messages").is_some()
+        {
+            return None;
+        }
         let model = sanitize_model_id(original["model"].as_str().unwrap_or_default());
         let history = original
             .get("input")
@@ -490,7 +668,7 @@ impl Session {
                 return None;
             }
             let config = super::responses_config(&self.state, original);
-            let (bytes, summary) = crate::responses::compress_native_frame(
+            let (bytes, summary) = crate::responses::compress_native_ws_frame(
                 raw.as_bytes(),
                 &config,
                 self.state.store.as_ref(),

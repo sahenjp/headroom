@@ -5,7 +5,7 @@
 //! the shared compressor. Never reinterpret arbitrary nested JSON as text.
 
 mod native;
-pub use native::compress_native_frame;
+pub use native::{compress_native_frame, compress_native_ws_frame};
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,10 +27,9 @@ fn protected_name(name: &str, config: &RequestCompressConfig) -> bool {
         return true;
     }
     let name = name.to_ascii_lowercase();
-    if matches!(
-        name.as_str(),
-        "headroom_headroom_retrieve" | "headroom__headroom_retrieve"
-    ) {
+    // The native dispatcher also protects any server-prefixed retrieval.
+    // Apply the same rule when WS continuations remember the producer ID.
+    if name == "headroom_headroom_retrieve" || name.ends_with("__headroom_retrieve") {
         return true;
     }
     for (prefix, sep, other) in [("mcp__", "__", "_"), ("mcp_", "_", "__")] {

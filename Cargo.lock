@@ -629,6 +629,7 @@ dependencies = [
  "headroom-store",
  "percent-encoding",
  "reqwest",
+ "rustls",
  "serde_json",
  "sha2",
  "subtle",
@@ -637,6 +638,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "url",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

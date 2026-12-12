@@ -19,7 +19,10 @@ Tests use synthetic in-memory credentials and local mock providers only.
 A deterministic fixture checks signing at a fixed instant. The optional
 composition test also launches a trusted local build of the CLI, verifies
 both auth boundaries, checks the compressed payload's SHA-256 at the mock
-and compares the returned stream bytes.
+and compares the returned stream bytes in explicit binary mode. Other tests
+exercise the AWS SDK's AssumeRole provider against a loopback XML mock,
+credential rotation, signature and token isolation, paginated discovery,
+counting and fragmented EventStream frames (including malformed input).
 
 ```sh
 cargo build --locked -p headroom-cli
@@ -54,17 +57,29 @@ line, or reuse a proxy or AWS secret as the gateway token.
 
 Start `adapters/bedrock-native/target/release/headroom-bedrock-native` after
 configuration. It listens on **127.0.0.1:8789**. No AWS request is made at
-startup. There is no default provider chain, profile/SSO lookup, credential
-refresh, model discovery or arbitrary endpoint override. Restart with rotated
-credentials before a temporary session expires. The destination is the HTTPS
-Bedrock runtime host for the specified region. Nonstandard endpoints, FIPS,
-and VPC host overrides are not implemented. This client does not use
-ambient HTTP proxy settings.
+startup. The only production destinations are fixed regional AWS HTTPS
+hosts. The adapter does not use ambient HTTP proxies, follow redirects or
+accept endpoint overrides. VPC and FIPS host overrides are unsupported.
+
+### Optional AssumeRole
+
+Set `HEADROOM_BEDROCK_NATIVE_ROLE_ARN` to an IAM role ARN matching the
+configured region's partition. The official AWS SDK uses the explicit
+source credentials above to call regional STS on demand. Concurrent
+requests share one refresh; sessions with 60 seconds or less remaining
+are refreshed before signing. A failed refresh does not authorize a request
+with stale credentials or fall back to the source identity. Without the ARN,
+the adapter signs with the explicit source credentials directly.
+
+The adapter never loads profiles, SSO or instance metadata. Rotate **source**
+credentials yourself and restart before a temporary source session expires.
+This intentionally narrows the credential sources available in the
+[upstream Rust proxy](https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623/crates/headroom-proxy/src/bedrock).
 
 ## Wire contract
 
-Only POST to `/model/{model_id}/{action}` is accepted. Percent-encode any
-slash in a model/profile ID as `%2F`. Set the **request-specific**
+Use POST to `/model/{model_id}/{action}` for inference. Percent-encode
+any slash in a model/profile ID as `%2F`. Set the **request-specific**
 `x-bedrock-gateway-token` header to the local gateway token. Never put it in a
 URL or a client's global headers. Browser-originated requests are rejected.
 The adapter does not forward that header, cookies, caller authorization,
@@ -81,10 +96,53 @@ payload checksum and does not retry or follow redirects.
   signer token only on the four supported operations and only when its
   Bedrock gateway host is exactly `127.0.0.1`. It strips the token on
   unrelated forwarding paths. Never send it to an older generic proxy.
-* Streaming responses retain AWS binary EventStream framing. Use an
-  EventStream-capable client; this adapter does not translate frames to SSE
-  or parse usage. It does not implement Anthropic-to-Bedrock translation,
-  CountTokens, or ListInferenceProfiles.
+
+### Streaming and usage
+
+For both streaming operations, unencoded AWS EventStream responses default
+to **server-sent events**. Set `Accept: application/vnd.amazon.eventstream`
+explicitly to retain the original binary bytes. Other content types and
+encoded responses pass through. The official Smithy decoder validates both
+CRCs. Frames are bounded to 32 MiB and headers to 128 KiB. The SSE adapter
+decodes wrapped InvokeModel chunks or direct JSON, handles fragmented
+frames, skips unknown event kinds and reports invalid frames or AWS
+exceptions as sanitized stream errors rather than a successful completion.
+
+## Direct adapter routes
+
+Call these routes on **127.0.0.1:8789 directly**, with the same request-only
+gateway token. The main proxy has its own model catalog and strips the
+gateway token outside the four operations above. Never configure the token
+as a default header on a generic client.
+
+* `GET /stats` exposes process-local response and failure counts, input,
+  output and cache token totals and the last recognized stop reason.
+  Accounting is best effort, not a billing ledger. Only the first 1 MiB
+  of non-streaming bodies is buffered for observation; larger bodies
+  pass through without JSON telemetry.
+* `GET /v1/models` and `GET /v1/models/{id}` use normalized Claude IDs
+  from the allowlist by default. The catalog supports `before_id`,
+  `after_id`, `limit`, dated aliases and the `[1m]` suffix.
+  Set `HEADROOM_BEDROCK_NATIVE_DISCOVERY=true` to request signed
+  [ListInferenceProfiles](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListInferenceProfiles.html)
+  for active system-defined profiles, restricted to the allowlist. Results
+  cache for five minutes. A refresh is bounded to 30 seconds, 32 pages,
+  100 entries and 2 MiB per page. `HEADROOM_OFFLINE=1` disables this
+  discovery call, not inference, STS or explicitly enabled token counting.
+* `HEADROOM_BEDROCK_NATIVE_COUNT_TOKENS=true` enables
+  `POST /v1/messages/count_tokens` for supported Anthropic model IDs.
+  The adapter maps the allowlisted Claude profile to its foundation model
+  for AWS [CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)
+  and supplies the InvokeModel input as a base64 blob. Grant the count
+  permission on the derived model as needed. Arbitrary ARNs are not supported.
+* With discovery or counting enabled, `HEADROOM_BEDROCK_MODEL_MAP` may
+  supply comma-separated `alias=target` entries. Only explicitly allowed
+  targets are eligible. This does not expand inference permissions.
+
+These routes do not implement the full
+[Python backend](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/backends/litellm.py):
+there is no general `/v1/messages` translation, Mantle routing or ambient
+AWS account discovery.
 
 To turn this feature off, stop the adapter and remove the proxy's Bedrock
 target. No config or workspace files are rewritten.

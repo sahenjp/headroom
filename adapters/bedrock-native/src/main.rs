@@ -11,12 +11,14 @@ use aws_sigv4::http_request::{
     sign, PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings,
 };
 use aws_sigv4::sign::v4;
-use aws_smithy_runtime_api::client::identity::Identity;
-use axum::body::{Body, Bytes};
+mod credentials;
+mod eventstream;
+mod metadata;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -30,7 +32,9 @@ type ErrMsg = &'static str;
 struct Signer {
     region: String,
     endpoint: Url,
-    identity: Identity,
+    source: credentials::Source,
+    stats: Arc<eventstream::Stats>,
+    metadata: metadata::Metadata,
     allowed: BTreeSet<String>,
     gateway_digest: [u8; 32],
     http: Client,
@@ -83,7 +87,7 @@ fn client() -> Result<Client, ErrMsg> {
         .map_err(|_| "could not initialize HTTPS transport")
 }
 
-fn configure(read: impl Fn(&str) -> Option<String>) -> Result<Signer, ErrMsg> {
+async fn configure(read: impl Fn(&str) -> Option<String>) -> Result<Signer, ErrMsg> {
     if read("HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE").as_deref() != Some("true") {
         return Err("native Bedrock is off; explicit opt-in is required");
     }
@@ -114,10 +118,16 @@ fn configure(read: impl Fn(&str) -> Option<String>) -> Result<Signer, ErrMsg> {
         return Err("gateway token must not reuse AWS credentials");
     }
     let creds = Credentials::new(id, secret, session, None, "headroom-explicit");
+    let source =
+        credentials::Source::configure(creds, &region, read("HEADROOM_BEDROCK_NATIVE_ROLE_ARN"))
+            .await?;
+    let metadata = metadata::Metadata::configure(read, &region, &allowed)?;
     Ok(Signer {
         region,
         endpoint,
-        identity: creds.into(),
+        source,
+        metadata,
+        stats: Arc::default(),
         allowed,
         gateway_digest: Sha256::digest(token.as_bytes()).into(),
         http: client()?,
@@ -169,22 +179,25 @@ impl Signer {
         Ok(url)
     }
 
-    fn signed(
+    async fn signed(
         &self,
+        method: Method,
         url: Url,
-        inbound: &HeaderMap,
+        inbound: HeaderMap,
         bytes: Bytes,
         time: SystemTime,
     ) -> Result<reqwest::Request, ErrMsg> {
         // Sign the exact final bytes and a fresh allowlisted header set. In
         // particular, no caller Authorization, session token, checksum, proxy
         // token, Host or Cookie is copied into the signed request.
-        let mut request = Request::post(url.as_str())
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(url.as_str())
             .header("host", url.authority())
             .body(bytes)
             .map_err(|_| "invalid request")?;
         let mut pairs = Vec::new();
-        for (name, value) in inbound {
+        for (name, value) in &inbound {
             if matches!(
                 name.as_str(),
                 "content-type"
@@ -212,8 +225,9 @@ impl Signer {
         }
         let mut settings = SigningSettings::default();
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        let identity = self.source.identity().await?;
         let params = v4::SigningParams::builder()
-            .identity(&self.identity)
+            .identity(&identity)
             .region(&self.region)
             .name("bedrock")
             .time(time)
@@ -222,7 +236,7 @@ impl Signer {
             .map_err(|_| "invalid signing parameters")?
             .into();
         let signable = SignableRequest::new(
-            "POST",
+            method.as_str(),
             url.as_str(),
             pairs.into_iter(),
             SignableBody::Bytes(request.body()),
@@ -256,12 +270,26 @@ async fn dispatch(
         Ok(url) => url,
         Err(status) => return failure(status, "invalid_bedrock_destination"),
     };
-    let headers = request.headers().clone();
+    let mut headers = request.headers().clone();
+    let streaming = matches!(
+        action.as_str(),
+        "invoke-with-response-stream" | "converse-stream"
+    );
+    let raw = eventstream::wants_binary(&headers);
+    if streaming {
+        headers.insert(
+            "accept",
+            axum::http::HeaderValue::from_static(eventstream::BINARY),
+        );
+    }
     let body = match Bytes::from_request(request, &signer).await {
         Ok(b) => b,
         Err(err) => return failure(err.status(), "invalid_request_body"),
     };
-    let Ok(signed) = signer.signed(url, &headers, body, SystemTime::now()) else {
+    let Ok(signed) = signer
+        .signed(Method::POST, url, headers, body, SystemTime::now())
+        .await
+    else {
         return failure(StatusCode::INTERNAL_SERVER_ERROR, "bedrock_sigv4_failed");
     };
     let Ok(result) = signer.http.execute(signed).await else {
@@ -285,20 +313,46 @@ async fn dispatch(
             out = out.header(name, value);
         }
     }
-    out.body(Body::from_stream(result.bytes_stream()))
-        .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY, "invalid_bedrock_response"))
+    let mode = eventstream::Mode::choose(streaming, raw, result.headers());
+    if mode == eventstream::Mode::Sse {
+        if let Some(headers) = out.headers_mut() {
+            headers.insert(
+                "content-type",
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+        }
+    }
+    let failed = !result.status().is_success();
+    out.body(eventstream::body(
+        result.bytes_stream(),
+        mode,
+        failed,
+        signer.stats.clone(),
+    ))
+    .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY, "invalid_bedrock_response"))
+}
+
+async fn stats(State(signer): State<Arc<Signer>>, headers: HeaderMap) -> Response {
+    if headers.contains_key("origin") || !signer.authorized(&headers) {
+        return failure(StatusCode::UNAUTHORIZED, "authentication_required");
+    }
+    Json(signer.stats.snapshot()).into_response()
 }
 
 fn router(signer: Signer) -> Router {
     Router::new()
         .route("/model/{model}/{action}", post(dispatch))
+        .route("/stats", get(stats))
+        .route("/v1/models", get(metadata::list))
+        .route("/v1/models/{model}", get(metadata::list))
+        .route("/v1/messages/count_tokens", post(metadata::count_tokens))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(Arc::new(signer))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), ErrMsg> {
-    let signer = configure(|name| std::env::var(name).ok())?;
+    let signer = configure(|name| std::env::var(name).ok()).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8789))
         .await
         .map_err(|_| "could not bind 127.0.0.1:8789")?;

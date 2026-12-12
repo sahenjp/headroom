@@ -29,9 +29,9 @@ use sha2::Digest;
 
 use crate::budget::{self, Budget, BudgetDecision};
 use crate::compress_request::{
-    compress_request_body, strip_fallback_blocks, CompressOutcome, CompressionSummary,
-    RequestCompressConfig, WireFormat,
+    strip_fallback_blocks, CompressOutcome, CompressionSummary, RequestCompressConfig, WireFormat,
 };
+use crate::kompress_native::Native;
 use crate::metrics::Metrics;
 use crate::rate_limit::{RateDecision, RateLimiter};
 use crate::session::{session_key, SessionTracker};
@@ -243,7 +243,8 @@ pub fn build_router_with_body_limits(
         .fallback(any(passthrough))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .merge(control_routes)
-        .layer(axum::Extension(websocket::Limits(max_body_bytes)))
+        .layer(axum::Extension(Native::from_env(state.store.is_some())))
+        .layer(axum::Extension(websocket::Settings::new(max_body_bytes)))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -508,7 +509,11 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> Response {
     out
 }
 
-async fn compress_endpoint(State(state): State<SharedState>, body: axum::body::Bytes) -> Response {
+async fn compress_endpoint(
+    State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
+    body: axum::body::Bytes,
+) -> Response {
     let Some(parsed) = parse_provider_body(&body) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid or ambiguous JSON");
     };
@@ -539,12 +544,10 @@ async fn compress_endpoint(State(state): State<SharedState>, body: axum::body::B
     let before = count_messages(&parsed);
     let mut cfg = state.config.clone();
     cfg.lossless = mode == "lossless";
-    let store = if cfg.lossless {
-        None
-    } else {
-        state.store.as_ref()
-    };
-    match compress_request_body(&parsed, format, &cfg, store) {
+    match native
+        .messages(&state, &parsed, format, cfg, body.len())
+        .await
+    {
         Ok(CompressOutcome::Compressed { body, summary }) => json_response(
             StatusCode::OK,
             &json!({
@@ -614,6 +617,7 @@ fn parse_provider_body(body: &[u8]) -> Option<Value> {
 
 async fn anthropic_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -622,7 +626,7 @@ async fn anthropic_handler(
         state,
         headers,
         body,
-        WireFormat::Anthropic,
+        native,
         Api::Anthropic,
         &provider_path("/v1/messages", &uri),
         None,
@@ -631,6 +635,7 @@ async fn anthropic_handler(
 }
 async fn openai_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -639,7 +644,7 @@ async fn openai_handler(
         state,
         headers,
         body,
-        WireFormat::OpenAi,
+        native,
         Api::OpenAi,
         &provider_path("/v1/chat/completions", &uri),
         None,
@@ -648,6 +653,7 @@ async fn openai_handler(
 }
 async fn anthropic_project_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     Path(project): Path<String>,
     uri: Uri,
     headers: HeaderMap,
@@ -657,7 +663,7 @@ async fn anthropic_project_handler(
         state,
         headers,
         body,
-        WireFormat::Anthropic,
+        native,
         Api::Anthropic,
         &provider_path("/v1/messages", &uri),
         Some(project),
@@ -666,6 +672,7 @@ async fn anthropic_project_handler(
 }
 async fn openai_project_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     Path(project): Path<String>,
     uri: Uri,
     headers: HeaderMap,
@@ -675,7 +682,7 @@ async fn openai_project_handler(
         state,
         headers,
         body,
-        WireFormat::OpenAi,
+        native,
         Api::OpenAi,
         &provider_path("/v1/chat/completions", &uri),
         Some(project),
@@ -749,7 +756,7 @@ async fn handle_provider_request(
     state: SharedState,
     headers: HeaderMap,
     body: axum::body::Bytes,
-    format: WireFormat,
+    native: Native,
     api: Api,
     path: &str,
     path_project: Option<String>,
@@ -838,19 +845,26 @@ async fn handle_provider_request(
     } else {
         body.to_vec()
     };
-    let (forward_body, summary) =
-        match compress_request_body(&parsed, format, &config, state.store.as_ref()) {
-            Ok(CompressOutcome::Compressed { body, summary }) => {
-                state.requests_compressed.fetch_add(1, Ordering::Relaxed);
-                state.metrics.inc("headroom_compressed_total", &[]);
-                (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
-            }
-            Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
-            Err(_) => {
-                state.errors_total.fetch_add(1, Ordering::Relaxed);
-                (original_or_transformed, None)
-            }
-        };
+    let format = if api == Api::Anthropic {
+        WireFormat::Anthropic
+    } else {
+        WireFormat::OpenAi
+    };
+    let (forward_body, summary) = match native
+        .messages(&state, &parsed, format, config, body.len())
+        .await
+    {
+        Ok(CompressOutcome::Compressed { body, summary }) => {
+            state.requests_compressed.fetch_add(1, Ordering::Relaxed);
+            state.metrics.inc("headroom_compressed_total", &[]);
+            (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
+        }
+        Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
+        Err(_) => {
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            (original_or_transformed, None)
+        }
+    };
     let hdrs = header_vec(&headers);
     match state
         .upstream

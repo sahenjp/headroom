@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::kompress_native::Attempt;
+
 use headroom_core::content::{detect_content_type, ContentType};
 use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_core::transforms::diff_compressor::DiffCompressor;
@@ -152,6 +154,16 @@ pub fn compress_request_body(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
 ) -> Result<CompressOutcome, CompressError> {
+    compress_request_with_native(body, format, config, store, None)
+}
+
+pub(crate) fn compress_request_with_native(
+    body: &Value,
+    format: WireFormat,
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+    native: Option<&Attempt>,
+) -> Result<CompressOutcome, CompressError> {
     let original_messages = match body.get("messages") {
         Some(Value::Array(m)) => m,
         _ => {
@@ -194,7 +206,7 @@ pub fn compress_request_body(
                 &tool_names,
                 &tool_commands,
                 config,
-                store,
+                (store, native),
                 &mut summary,
             )?,
             WireFormat::OpenAi => {
@@ -208,7 +220,13 @@ pub fn compress_request_body(
                 ) {
                     continue;
                 }
-                compress_openai_tool_message(message, &query, config, store, &mut summary)?
+                compress_openai_tool_message(
+                    message,
+                    &query,
+                    config,
+                    (store, native),
+                    &mut summary,
+                )?
             }
         };
         if compressed {
@@ -272,7 +290,7 @@ fn compress_anthropic_message(
     tool_names: &HashMap<String, String>,
     tool_commands: &HashMap<String, String>,
     config: &RequestCompressConfig,
-    store: Option<&CompressionStore>,
+    (store, native): (Option<&CompressionStore>, Option<&Attempt>),
     summary: &mut CompressionSummary,
 ) -> Result<bool, CompressError> {
     let Some(Value::Array(blocks)) = message.get_mut("content") else {
@@ -299,7 +317,7 @@ fn compress_anthropic_message(
         }
         match block.get_mut("content") {
             Some(Value::String(text)) => {
-                if compress_text_in_place(text, query, config, store, summary)? {
+                if compress_text_with_native(text, query, config, store, summary, native)? {
                     changed = true;
                 }
             }
@@ -307,7 +325,9 @@ fn compress_anthropic_message(
                 for cell in inner.iter_mut() {
                     if cell.get("type").and_then(Value::as_str) == Some("text") {
                         if let Some(Value::String(text)) = cell.get_mut("text") {
-                            if compress_text_in_place(text, query, config, store, summary)? {
+                            if compress_text_with_native(
+                                text, query, config, store, summary, native,
+                            )? {
                                 changed = true;
                             }
                         }
@@ -325,17 +345,19 @@ fn compress_openai_tool_message(
     message: &mut Value,
     query: &str,
     config: &RequestCompressConfig,
-    store: Option<&CompressionStore>,
+    (store, native): (Option<&CompressionStore>, Option<&Attempt>),
     summary: &mut CompressionSummary,
 ) -> Result<bool, CompressError> {
     match message.get_mut("content") {
-        Some(Value::String(text)) => compress_text_in_place(text, query, config, store, summary),
+        Some(Value::String(text)) => {
+            compress_text_with_native(text, query, config, store, summary, native)
+        }
         Some(Value::Array(parts)) => {
             let mut changed = false;
             for part in parts.iter_mut() {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(Value::String(text)) = part.get_mut("text") {
-                        if compress_text_in_place(text, query, config, store, summary)? {
+                        if compress_text_with_native(text, query, config, store, summary, native)? {
                             changed = true;
                         }
                     }
@@ -354,6 +376,17 @@ pub(crate) fn compress_text_in_place(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
     summary: &mut CompressionSummary,
+) -> Result<bool, CompressError> {
+    compress_text_with_native(text, query, config, store, summary, None)
+}
+
+fn compress_text_with_native(
+    text: &mut String,
+    query: &str,
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+    summary: &mut CompressionSummary,
+    native: Option<&Attempt>,
 ) -> Result<bool, CompressError> {
     let original = text.clone();
     if original.len() < config.min_chars_for_block_compression {
@@ -462,6 +495,15 @@ pub(crate) fn compress_text_in_place(
             let Some(store) = store else {
                 return Ok(false);
             };
+            if let Some(native) = native {
+                let Some((marked, hash)) = native.compress(&original, store) else {
+                    return Ok(false);
+                };
+                remember_ccr_hash(summary, &hash);
+                summary.strategies.push("kompress_compressor".into());
+                *text = marked;
+                return Ok(true);
+            }
             let r = TextCrusher::default().compress(&original, query, None);
             let hash = headroom_core::ccr::ccr_hash(&original);
             let marker = headroom_core::ccr::kompress_words_marker(

@@ -1,0 +1,416 @@
+//! Optional, local Kompress worker for explicitly authorized message routes.
+//! The operator's configuration is captured once at router construction.
+//! A missing/failed opt-in is not permission to switch to a different lossy
+//! transform. Worker I/O runs from spawn_blocking, not on a Tokio reactor.
+use crate::compress_request::{
+    compress_request_body, compress_request_with_native, CompressError, CompressOutcome,
+    RequestCompressConfig, WireFormat,
+};
+use crate::server::SharedState;
+use headroom_core::tokens::EstimatingTokenCounter;
+use headroom_core::transforms::kompress_wire::{decode_reply, KompressRequest, MAX_REPLY_BYTES};
+use headroom_store::ccr::CompressionStore;
+use serde_json::Value;
+use std::borrow::Cow;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::sync::Mutex;
+use tokio::time::{timeout_at, Instant};
+
+const REQUEST_BUDGET: Duration = Duration::from_secs(20);
+#[cfg(target_os = "linux")]
+const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
+const STRATEGY: &str = "kompress_compressor";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Launch {
+    binary: PathBuf,
+    digest: String,
+    runtime: PathBuf,
+    tokenizer: PathBuf,
+    model: PathBuf,
+}
+
+impl Launch {
+    fn read(get: &impl Fn(&str) -> Option<OsString>) -> Option<Self> {
+        let path = |name: &str| {
+            let path = PathBuf::from(get(name)?);
+            (path.is_absolute() && path.is_file()).then_some(path)
+        };
+        let binary = path("HEADROOM_KOMPRESS_NATIVE_BIN")?;
+        if binary.file_name()? != "headroom-kompress-native" {
+            return None;
+        }
+        let digest = get("HEADROOM_KOMPRESS_NATIVE_BIN_SHA256")?
+            .into_string()
+            .ok()?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Self {
+            binary,
+            digest: digest.to_ascii_lowercase(),
+            runtime: path("HEADROOM_KOMPRESS_NATIVE_RUNTIME")?,
+            tokenizer: path("HEADROOM_KOMPRESS_NATIVE_TOKENIZER")?,
+            model: path("HEADROOM_KOMPRESS_NATIVE_MODEL")?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start(self) -> Option<Process> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        let mut file = std::fs::File::open(&self.binary).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_EXECUTABLE || meta.permissions().mode() & 0o022 != 0
+        {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        let n = std::io::copy(&mut file.by_ref().take(MAX_EXECUTABLE + 1), &mut hash).ok()?;
+        if n != meta.len() || format!("{:x}", hash.finalize()) != self.digest {
+            return None;
+        }
+        // Execute the very same opened inode, not a subsequent path lookup.
+        // The separately pinned worker checks all three asset hashes itself.
+        let mut child = tokio::process::Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .current_dir("/")
+            .env_clear()
+            .env("ORT_DISABLE_TELEMETRY", "1")
+            .env("HEADROOM_OFFLINE", "1")
+            .env("TOKENIZERS_PARALLELISM", "false")
+            .env("RAYON_NUM_THREADS", "1")
+            .arg("--runtime")
+            .arg(self.runtime)
+            .arg("--tokenizer")
+            .arg(self.tokenizer)
+            .arg("--model")
+            .arg(self.model)
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let output = child.stdout.take()?;
+        Some(Process {
+            _child: child,
+            input,
+            output: BufReader::new(output),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start(self) -> Option<Process> {
+        None
+    }
+}
+
+struct Process {
+    _child: Child,
+    input: tokio::process::ChildStdin,
+    output: BufReader<tokio::process::ChildStdout>,
+}
+
+async fn exchange(
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut BufReader<impl AsyncRead + Unpin>,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    input.write_all(body).await.ok()?;
+    input.write_all(b"\n").await.ok()?;
+    input.flush().await.ok()?;
+    let mut line = Vec::new();
+    output
+        .take(MAX_REPLY_BYTES as u64)
+        .read_until(b'\n', &mut line)
+        .await
+        .ok()?;
+    if line.last() != Some(&b'\n') || !output.buffer().is_empty() {
+        return None;
+    }
+    decode_reply(200, &line)?;
+    Some(line)
+}
+
+enum State {
+    Launch(Launch),
+    Ready(Process),
+    #[cfg(test)]
+    Mock(fn(&[u8]) -> Vec<u8>),
+}
+
+// None outside the Arc means off. None inside means explicitly selected but
+// unavailable. We never reconnect from a request after a protocol/timeout
+// failure: that would risk response cross-talk or a process restart storm.
+#[derive(Clone, Default)]
+pub(crate) struct Native(Option<Arc<Mutex<Option<State>>>>);
+
+impl Native {
+    pub(crate) fn from_env(has_store: bool) -> Self {
+        Self::from_config(has_store, |name| std::env::var_os(name))
+    }
+
+    fn from_config(has_store: bool, get: impl Fn(&str) -> Option<OsString>) -> Self {
+        if !has_store || get("HEADROOM_KOMPRESS_NATIVE").is_none_or(|v| v != "1") {
+            return Self::default();
+        }
+        let spec = Launch::read(&get).map(State::Launch);
+        Self(Some(Arc::new(Mutex::new(spec))))
+    }
+
+    pub(crate) async fn messages(
+        self,
+        state: &SharedState,
+        parsed: &Value,
+        format: WireFormat,
+        config: RequestCompressConfig,
+        wire_len: usize,
+    ) -> Result<CompressOutcome, CompressError> {
+        if config.lossless {
+            return compress_request_body(parsed, format, &config, None);
+        }
+        let Some(worker) = self.0 else {
+            return compress_request_body(parsed, format, &config, state.store.as_ref());
+        };
+        if wire_len > 16 * 1024 * 1024 {
+            return Ok(CompressOutcome::Unchanged {
+                reason: "native request limit",
+            });
+        }
+        let state = state.clone();
+        let attempt = Attempt {
+            worker,
+            deadline: Instant::now() + REQUEST_BUDGET,
+        };
+        let parsed = parsed.clone();
+        tokio::task::spawn_blocking(move || {
+            compress_request_with_native(
+                &parsed,
+                format,
+                &config,
+                state.store.as_ref(),
+                Some(&attempt),
+            )
+        })
+        .await
+        .unwrap_or(Ok(CompressOutcome::Unchanged {
+            reason: "Kompress unavailable",
+        }))
+    }
+}
+
+pub(crate) struct Attempt {
+    worker: Arc<Mutex<Option<State>>>,
+    deadline: Instant,
+}
+
+impl Attempt {
+    fn post(&self, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+        if body.len() >= MAX_REPLY_BYTES || Instant::now() >= self.deadline {
+            return None;
+        }
+        // At most one in-flight request, no queue of copies of tool results.
+        let mut slot = self.worker.try_lock().ok()?;
+        let mut process = match slot.take()? {
+            State::Launch(launch) => launch.start()?,
+            State::Ready(process) => process,
+            #[cfg(test)]
+            State::Mock(reply) => {
+                *slot = Some(State::Mock(reply));
+                return Some((200, reply(body)));
+            }
+        };
+        let line = tokio::runtime::Handle::current()
+            .block_on(async {
+                timeout_at(
+                    self.deadline,
+                    exchange(&mut process.input, &mut process.output, body),
+                )
+                .await
+            })
+            .ok()??;
+        *slot = Some(State::Ready(process));
+        Some((200, line))
+    }
+
+    pub(crate) fn compress(
+        &self,
+        original: &str,
+        store: &CompressionStore,
+    ) -> Option<(String, String)> {
+        // Do not split hidden tag blocks or feed oversized records to a worker.
+        if original.len() >= MAX_REPLY_BYTES || original.contains('<') {
+            return None;
+        }
+        let counter = EstimatingTokenCounter::default();
+        let req = KompressRequest {
+            content: original,
+            target_ratio: None,
+        };
+        let result = req.compress_with(
+            None,
+            |_, body| self.post(body),
+            |text| counter.count_text(text),
+            |key, source, compressed| {
+                let saved = store
+                    .store_original(
+                        source,
+                        compressed,
+                        counter.count_text(source) as i64,
+                        counter.count_text(compressed) as i64,
+                        None,
+                        Some(STRATEGY),
+                    )
+                    .ok()?;
+                if saved != key {
+                    return None;
+                }
+                Some(store.retrieve(key)?.original_content)
+            },
+        );
+        match result {
+            Cow::Owned(text) => Some((text, headroom_core::ccr::ccr_hash(original))),
+            Cow::Borrowed(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_in_is_explicit_and_requires_an_absolute_pinned_worker() {
+        let off = Native::from_config(true, |_| None);
+        assert!(off.0.is_none());
+        assert!(Native::from_config(false, |_| Some("1".into())).0.is_none());
+        let invalid = Native::from_config(true, |_| Some("1".into()));
+        assert!(invalid.0.unwrap().try_lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn framed_io_rejects_ambiguous_oversize_and_incomplete_replies() {
+        for input in [
+            b"{\"compressed\":\"ok\"}\n".to_vec(),
+            b"{\"compressed\":\"bad\"}".to_vec(),
+            b"{\"compressed\":\"bad\",\"compressed\":\"ok\"}\n".to_vec(),
+            b"{\"compressed\":\"one\"}\n{\"compressed\":\"two\"}\n".to_vec(),
+            vec![b'x'; MAX_REPLY_BYTES + 1],
+        ] {
+            let mut response = BufReader::new(input.as_slice());
+            let mut sent = Vec::new();
+            let result = exchange(&mut sent, &mut response, b"{}").await;
+            assert_eq!(sent, b"{}\n");
+            assert_eq!(result.is_some(), input == b"{\"compressed\":\"ok\"}\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_reply_obeys_absolute_deadline() {
+        let (rx, _tx) = tokio::io::duplex(256);
+        let mut reader = BufReader::new(rx);
+        let mut out = Vec::new();
+        let result = timeout_at(Instant::now(), exchange(&mut out, &mut reader, b"{}")).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn native_tool_result_requires_verified_recovery_and_honors_protections() {
+        use crate::server::{ProxyConfig, ProxyState};
+        use headroom_core::ccr::{ccr_hash, kompress_words_marker};
+        use serde_json::json;
+        let original = "The quick brown fox jumps over the lazy dog. ".repeat(96);
+        let parsed = json!({"messages":[
+            {"role":"user","content":original},
+            {"role":"tool","tool_call_id":"a","content":original}
+        ]});
+        let config = RequestCompressConfig {
+            protect_recent: 0,
+            protect_tool_results: Vec::new(),
+            protect_all_tool_results: false,
+            ..Default::default()
+        };
+        let state = Arc::new(ProxyState::new_with_shared(
+            ProxyConfig {
+                stateless: true,
+                ..Default::default()
+            },
+            Some(Arc::new(CompressionStore::open_memory().unwrap())),
+            None,
+        ));
+        let worker = Arc::new(Mutex::new(Some(State::Mock(|body| {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(
+                request["content"],
+                "The quick brown fox jumps over the lazy dog. ".repeat(96)
+            );
+            assert_eq!(request["target_ratio"], Value::Null);
+            br#"{"compressed":"quick fox"}"#.to_vec()
+        }))));
+        let native = Native(Some(worker.clone()));
+        let run = |cfg| {
+            native
+                .clone()
+                .messages(&state, &parsed, WireFormat::OpenAi, cfg, 8192)
+        };
+        let guard = worker.lock().await;
+        assert!(matches!(
+            run(config.clone()).await.unwrap(),
+            CompressOutcome::Unchanged { .. }
+        ));
+        drop(guard);
+        for protected in [
+            RequestCompressConfig {
+                lossless: true,
+                ..config.clone()
+            },
+            RequestCompressConfig {
+                protect_recent: 1,
+                ..config.clone()
+            },
+            RequestCompressConfig {
+                frozen_message_count: 2,
+                ..config.clone()
+            },
+            RequestCompressConfig {
+                protect_all_tool_results: true,
+                ..config.clone()
+            },
+        ] {
+            assert!(matches!(
+                run(protected).await.unwrap(),
+                CompressOutcome::Unchanged { .. }
+            ));
+        }
+        let hash = ccr_hash(&original);
+        let store = state.store.as_ref().unwrap();
+        assert!(store.retrieve(&hash).is_none());
+        let CompressOutcome::Compressed { body, summary } = run(config.clone()).await.unwrap()
+        else {
+            panic!("native output missing")
+        };
+        assert_eq!(summary.strategies, [STRATEGY]);
+        assert_eq!(summary.ccr_hashes.as_slice(), std::slice::from_ref(&hash));
+        assert_eq!(body["messages"][0], parsed["messages"][0]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            format!("quick fox{}", kompress_words_marker(864, 2, 1, &hash))
+        );
+        assert_eq!(store.retrieve(&hash).unwrap().original_content, original);
+        *worker.lock().await = Some(State::Mock(|_| br#"{"compressed":"invented"}"#.to_vec()));
+        assert!(matches!(
+            run(config).await.unwrap(),
+            CompressOutcome::Unchanged { .. }
+        ));
+    }
+}
