@@ -60,6 +60,7 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "HEADROOM_MODEL_ROUTER_LOG_ONLY",
     "HEADROOM_MODEL_ROUTES",
     "HEADROOM_PROTECT_TOOL_RESULTS",
+    "HEADROOM_RESPONSES_NATIVE_WIRE",
 ];
 
 async fn isolated_proxy_env() -> EnvGuard {
@@ -739,5 +740,54 @@ async fn release_046_listener_auth_never_reaches_upstream_or_alters_bypass() {
         assert!(!captured[index].contains("local-secret"));
         assert!(!captured[index].to_ascii_lowercase().contains("x-headroom-"));
         assert_eq!(captured[index].contains("Bearer mock-vendor"), index != 0);
+    }
+}
+
+#[tokio::test]
+async fn native_http_alias_changes_only_the_original_string_token() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_RESPONSES_NATIVE_WIRE", "yes");
+    let (addr, seen) = spawn_sequence(vec![json_response(); 4]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let data = serde_json::json!((0..90)
+        .map(|i| serde_json::json!({"id":i,"text":"日本語","price":3*i}))
+        .collect::<Vec<_>>());
+    let output = serde_json::to_string(&data.to_string()).unwrap();
+    let raw = format!(
+        r#" {{ "messages" : [
+        {{"type":"function_call","name":"list","call_id":"1","arguments":"{{}}"}},
+        {{"type":"function_call_output","call_id":"1","output":{output}}},
+        {{ "type": "unknown", "future" : 1.000e+00 }}, {{}}, {{}}, {{}}
+      ], "unchanged":{output} }}  "#
+    );
+    for (index, (key, value)) in [
+        ("x-bedrock-gateway-token", "misrouted"),
+        ("content-encoding", "gzip"),
+        ("x-headroom-bypass", "true"),
+        ("content-digest", "present"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = Request::post("/p/demo/v1/responses")
+            .header(key, value)
+            .body(Body::from(raw.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let received = seen.lock().unwrap();
+        let (headers, body) = received[index].split_once("\r\n\r\n").unwrap();
+        assert!(!headers.contains("misrouted"));
+        if index == 0 {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            let replacement = parsed["messages"][1]["output"].to_string();
+            assert!(replacement.len() < output.len());
+            assert_eq!(body, raw.replacen(&output, &replacement, 1));
+        } else {
+            assert_eq!(body, raw);
+            if key == "content-encoding" {
+                assert!(headers.to_lowercase().contains("content-encoding: gzip"));
+            }
+        }
     }
 }

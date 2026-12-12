@@ -121,17 +121,20 @@ require a live proxy, provider credentials, or a global Python installation.
 | RemoteKompress | Opt-in `transforms::kompress_wire::KompressRequest` implements the relative `POST /compress` JSON contract, a response cap, recovery read-back and inflation checks with an injected exchange, store and token counter. | No default HTTP client, built-in model, network inference or credential lookup. The host controls egress, deadlines and transport limits. TextCrusher remains the local default. |
 | CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty JSON and missing stores. A failed write or eviction in the same request cannot authorize a new marker. | TTL and normal capacity eviction still apply after delivery. |
 | HTTP proxy | Numeric vendor base versions, raw project escapes and query order, raw content encodings, ambiguous JSON fallback, listener-token separation, body limits and 6to4 override filtering. | No automatic subscription routing. `x-headroom-bypass: true` skips body rewrites; it does not disable access checks. |
-| OpenAI Responses | HTTP and WS support named function, custom tool, local shell and apply-patch results as strings or arrays of text parts. Call IDs, shell reads, retrievals, recent items, frozen prefixes and hosted-search continuations have protection tests. | Targets `input`, not historical user rewrites, arbitrary script output, or full cross-turn dedup. Changed JSON may be reserialized. |
-| WebSocket | Authenticated Responses upgrades, negotiated subprotocol, beta merge, wrapped and bare creates, bounded tool history, terminal usage, text/binary, ping/pong, close and bidirectional message limits. | API bearer only; no arbitrary-path relay, ChatGPT/Copilot credential resolution, injected memory tools, HTTP replay or overlapping-turn accounting. |
+| OpenAI Responses | HTTP and WS support named function, custom tool, local shell and apply-patch results as strings or arrays of text parts. Call IDs, shell reads, retrievals, recent items, frozen prefixes and hosted-search continuations have protection tests. | The default `input` path can reserialize changed JSON. The opt-in native profile edits only eligible string tokens in `input` or `messages`. Neither implements arbitrary script evaluation or full cross-turn dedup. |
+| WebSocket | Fixed-path raw `/ws` and `/v1/realtime` relays, authenticated Responses upgrades, negotiated subprotocol, beta merge, wrapped and bare creates, bounded tool history, terminal usage, text/binary, ping/pong, close and bidirectional message limits. | API bearer only; no arbitrary-path relay, ChatGPT/Copilot credential resolution, injected memory tools, HTTP replay or overlapping-turn accounting. |
 | Google | Gemini `/v1beta` generation, stream, count, model/cache and batch paths, Cloud Code stream aliases, Vertex Google publisher routes. Loopback tests cover raw passthrough, inline batch shortening, auth, SSE and no status retries. | Only older all-text model turns are eligible. Inline batches use lossless mode; no file reads, polling engine, tool injection or translated function results. |
-| Bedrock | Trusted gateway Invoke and InvokeWithResponseStream, original binary output and optional local model metadata. | Not the native AWS SDK backend: no signing, account discovery, Converse, CountTokens, EventStream conversion or automatic `/v1/messages` alias remap. |
+| Bedrock | Invoke, InvokeWithResponseStream, Converse and ConverseStream via a trusted gateway. Optional [separate SigV4 signer](adapters/bedrock-native/README.md) with loopback authentication, fixed destination and explicit model allowlist. | No implicit credentials, automatic refresh, account discovery, CountTokens, EventStream-to-SSE conversion or automatic `/v1/messages` alias remap. No live AWS claim. |
 | SSE and accounting | CR/LF/CRLF, fragmented UTF-8/BOM, compact data fields, Anthropic, OpenAI and Google usage. Forwarded bytes stay untouched. | One JSON object per data line. Observation skips malformed or over-1-MiB lines without truncating the stream. |
 | MCP | Local stdio dispatch, mock HTTP transport, protected reads, store-backed compression, and `HEADROOM_MCP_STATS=off` for both tool discovery and calls. | No desktop app installation or client-cache management. |
 | Savings | Built-in Fable and Mythos input estimates follow [the pinned provider table](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/providers/anthropic.py). | Estimates only, not a live tariff or invoice. No LiteLLM registration or full replay-pricing engine. |
 
 Python-only framework integrations (for example ASGI middleware and LangChain
 message adapters), editor extensions and the upstream ML runtime are outside
-this Rust workspace. This table is not a claim of whole-product parity.
+this Rust workspace. In particular, upstream native Kompress requires model
+and tokenizer artifacts plus a compatible ONNX Runtime (the pinned bindings
+target API 24, not 21). No weights are included or fetched. This table is
+not a claim of whole-product parity.
 
 ### Provider wiring and safety boundaries
 
@@ -148,6 +151,19 @@ this Rust workspace. This table is not a claim of whole-product parity.
   need top-level fields. The bypass header takes precedence. The first
   data frame has a 60 s deadline. Per-connection history holds at most
   512 producer IDs and protection flags, never their arguments or results.
+- **Raw WebSocket:** `/ws` and `/v1/realtime` (including project-prefixed
+  forms) use the same authentication, Origin, subprotocol and byte limits
+  as Responses, but relay frames without compression or Responses-specific
+  beta injection. Other catch-all WebSocket paths are refused.
+- **Native Responses wire mode:** Set `HEADROOM_RESPONSES_NATIVE_WIRE=1`
+  for raw HTTP bodies or flat `response.create` frames. It splices only
+  eligible output strings of function, local-shell and apply-patch items
+  in `input` (or `messages` when `input` is absent). The 512-byte floor,
+  retrieval guards, frozen prefix, default four-item tail and local token
+  thresholds all apply. Multipart outputs, wrapped frames, encoded HTTP
+  bodies and ambiguous JSON pass through unchanged. This mode excludes
+  flattening and orphaned-search removal. It is not identical to running
+  the upstream native compressor over a pre-selected live delta.
 - **Google:** Set `GEMINI_TARGET_API_URL`, `CLOUDCODE_TARGET_API_URL`,
   `ANTIGRAVITY_TARGET_API_URL` and `VERTEX_TARGET_API_URL` separately for
   private gateways (HTTPS, or loopback HTTP). Otherwise the corresponding
@@ -156,12 +172,19 @@ this Rust workspace. This table is not a claim of whole-product parity.
   instead of being copied into a URL.
 - **Bedrock:** `BEDROCK_TARGET_API_URL` must identify a trusted gateway
   that signs requests after body changes (HTTPS, or loopback HTTP).
-  `/model/{id}/invoke` and `/model/{id}/invoke-with-response-stream` return
+  `/model/{id}/invoke`, `invoke-with-response-stream`, `converse` and
+  `converse-stream` (under the same model prefix) return
   503 when unconfigured, rather than sending AWS requests to a different
   provider. For local Anthropic-style model listing, optionally supply
   `HEADROOM_BEDROCK_PROFILES_JSON` (one or more ListInferenceProfiles
   pages) or `HEADROOM_BEDROCK_MODEL_MAP` (comma-separated `alias=target`).
   These are metadata only; no AWS credential chain is consulted.
+  Converse bodies and binary streams are opaque. Only Invoke bodies are
+  candidates for compression. The optional [signing adapter](adapters/bedrock-native/README.md)
+  is a separate workspace, off by default, with a Rust 1.94.1 dependency
+  floor. The normal workspace and its lockfile do not depend on AWS.
+  Only a gateway on literal `127.0.0.1` can receive the local
+  `x-bedrock-gateway-token` through this proxy.
 
 ### Reproduce the codec check
 

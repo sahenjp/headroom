@@ -31,7 +31,7 @@ const QUOTE: &AsciiSet = &NON_ALPHANUMERIC
 const COMPRESS_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) enum Route {
-    Invoke(Url, String),
+    Invoke(Url, String, bool),
     Reply(StatusCode, Value),
 }
 
@@ -96,15 +96,29 @@ pub(crate) fn route(method: &Method, path_query: &str, headers: &HeaderMap) -> O
     };
     if method == Method::POST {
         let (id, suffix) = path.strip_prefix("/model/")?.rsplit_once('/')?;
-        if !matches!(suffix, "invoke" | "invoke-with-response-stream") {
-            return None;
-        }
+        let converse = match suffix {
+            "invoke" | "invoke-with-response-stream" => false,
+            "converse" | "converse-stream" => true,
+            _ => return None,
+        };
         let Some(mut url) = std::env::var("BEDROCK_TARGET_API_URL")
             .ok()
             .and_then(|s| gateway(&s))
         else {
             return Some(config_error());
         };
+        // A local signer's credential must never ride an external
+        // gateway, a fallback provider, or an ambient HTTP proxy.
+        if headers.contains_key("x-bedrock-gateway-token")
+            && (url.host_str() != Some("127.0.0.1")
+                || headers.get_all("x-bedrock-gateway-token").iter().count() != 1)
+        {
+            return Some(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Invalid local gateway destination or token.",
+            ));
+        }
         // Decode once, then quote the entire profile ARN as ONE path segment.
         let id = percent_decode_str(id).decode_utf8().ok();
         let Some(id) = id.filter(|s| {
@@ -125,7 +139,7 @@ pub(crate) fn route(method: &Method, path_query: &str, headers: &HeaderMap) -> O
             utf8_percent_encode(&id, QUOTE)
         ));
         url.set_query(query);
-        return Some(Route::Invoke(url, id.into_owned()));
+        return Some(Route::Invoke(url, id.into_owned(), converse));
     }
 
     if method != Method::GET
@@ -285,7 +299,7 @@ fn compress(
     if state.cache_mode
         || raw.len() > COMPRESS_MAX_BYTES
         || anthropic_id(id).is_none()
-        || header(headers, "x-headroom-bypass").eq_ignore_ascii_case("true")
+        || crate::server::bypass(headers)
         || header(headers, "x-headroom-mode").eq_ignore_ascii_case("passthrough")
         || headers.contains_key("content-encoding")
         || headers.contains_key("content-md5")
@@ -313,7 +327,7 @@ fn compress(
         return None;
     };
     let encoded = serde_json::to_vec(&body).ok()?;
-    Some((Bytes::from(encoded), summary))
+    (encoded.len() < raw.len()).then(|| (Bytes::from(encoded), summary))
 }
 
 fn outbound_headers(source: &HeaderMap, rewritten: bool) -> HeaderMap {
@@ -345,9 +359,9 @@ fn outbound_headers(source: &HeaderMap, rewritten: bool) -> HeaderMap {
 
 impl Route {
     pub(crate) async fn handle(self, state: SharedState, req: Request) -> Response {
-        let (url, model) = match self {
+        let (url, model, converse) = match self {
             Self::Reply(status, value) => return (status, Json(value)).into_response(),
-            Self::Invoke(url, model) => (url, model),
+            Self::Invoke(url, model, converse) => (url, model, converse),
         };
         state.requests_total.fetch_add(1, Ordering::Relaxed);
         state
@@ -367,7 +381,14 @@ impl Route {
             }
             Err(err) => return (err.status(), "body read failed").into_response(),
         };
-        let (body, summary) = match compress(&state, &model, &headers, &raw) {
+        // Converse has a different schema. Never reinterpret it as Claude
+        // Messages; send the exact bytes to the configured re-signer.
+        let optimized = if converse {
+            None
+        } else {
+            compress(&state, &model, &headers, &raw)
+        };
+        let (body, summary) = match optimized {
             Some((bytes, summary)) => {
                 state.requests_compressed.fetch_add(1, Ordering::Relaxed);
                 state
@@ -379,20 +400,40 @@ impl Route {
         };
         // Use the redirect-disabled client once. A retried invocation could
         // double-bill the caller. Non-JSON and EventStream replies stay raw.
-        let result = state
-            .upstream
-            .client()
-            .post(url)
-            .headers(outbound_headers(&headers, summary.is_some()))
-            .body(body)
-            .send()
-            .await;
+        let mut outbound = outbound_headers(&headers, summary.is_some());
+        let local;
+        let client = if headers.contains_key("x-bedrock-gateway-token") {
+            for key in [
+                "authorization",
+                "x-amz-security-token",
+                "x-api-key",
+                "cookie",
+            ] {
+                outbound.remove(key);
+            }
+            local = match reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    return (StatusCode::BAD_GATEWAY, "local signer unavailable").into_response()
+                }
+            };
+            &local
+        } else {
+            state.upstream.client()
+        };
+        let result = client.post(url).headers(outbound).body(body).send().await;
         match result {
             Ok(response) => {
                 let status = response.status().as_u16().to_string();
                 state
                     .metrics
                     .inc("headroom_bedrock_responses_total", &[("status", &status)]);
+                let summary = summary.filter(|_| response.status().is_success());
                 let label = anthropic_id(&model)
                     .map(sanitize_model_id)
                     .unwrap_or_else(|| "bedrock".into());

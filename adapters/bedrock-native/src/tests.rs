@@ -1,0 +1,330 @@
+use super::*;
+use axum::body::to_bytes;
+use axum::http::HeaderValue;
+use tower::ServiceExt;
+
+const MODEL: &str = "us.anthropic.claude-local-v1:0";
+const TOKEN: &str = "synthetic-loopback-gateway-token-for-tests";
+const FRAMES: &[u8] = b"\0\xffbinary\0stream\x80";
+const PAYLOAD: &[u8] = br#"{"messages":[],"future":{"nested":true}}"#;
+
+// In-memory test values only. Not a single variable falls back to the OS.
+fn fixture(name: &str) -> Option<String> {
+    Some(
+        match name {
+            "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE" => "true",
+            "HEADROOM_PROXY_BEDROCK_REGION" => "us-east-1",
+            "HEADROOM_BEDROCK_NATIVE_MODELS" => MODEL,
+            "HEADROOM_BEDROCK_NATIVE_GATEWAY_TOKEN" => TOKEN,
+            "HEADROOM_BEDROCK_NATIVE_ACCESS_KEY_ID" => "SYNTHETIC",
+            "HEADROOM_BEDROCK_NATIVE_SECRET_ACCESS_KEY" => "mock-only",
+            "HEADROOM_BEDROCK_NATIVE_SESSION_TOKEN" => "synthetic-session",
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
+#[test]
+fn off_by_default_no_ambient_credentials_or_untrusted_origins() {
+    assert!(configure(|_| None).is_err());
+    for name in [
+        "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE",
+        "HEADROOM_PROXY_BEDROCK_REGION",
+        "HEADROOM_BEDROCK_NATIVE_MODELS",
+        "HEADROOM_BEDROCK_NATIVE_GATEWAY_TOKEN",
+        "HEADROOM_BEDROCK_NATIVE_ACCESS_KEY_ID",
+        "HEADROOM_BEDROCK_NATIVE_SECRET_ACCESS_KEY",
+    ] {
+        assert!(configure(|k| if k == name { None } else { fixture(k) }).is_err());
+    }
+    assert!(configure(|k| if k == "HEADROOM_PROXY_BEDROCK_ENDPOINT" {
+        Some("https://not-authorized.invalid".into())
+    } else {
+        fixture(k)
+    })
+    .is_err());
+    for region in ["", "us-east-1.invalid", "a/b-c-1", "us@x-e-1"] {
+        assert!(runtime_url(region).is_err());
+    }
+    let signer = configure(fixture).unwrap();
+    assert!(signer.destination("other", "invoke", None).is_err());
+    assert!(signer.destination(MODEL, "other", None).is_err());
+    assert!(signer
+        .destination(MODEL, "invoke", Some("X-Amz-Signature=old"))
+        .is_err());
+    assert!(!valid_model("../x"));
+    assert!(!valid_model("x/%2e%2e"));
+    let mut h = HeaderMap::new();
+    h.append(AUTH, HeaderValue::from_static(TOKEN));
+    h.append(AUTH, HeaderValue::from_static(TOKEN));
+    assert!(!signer.authorized(&h));
+}
+
+#[test]
+fn deterministic_offline_aws_sdk_signature_binds_final_bytes() {
+    let mut signer = configure(fixture).unwrap();
+    let arn = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/example";
+    signer.allowed.insert(arn.to_owned());
+    let url = signer
+        .destination(arn, "invoke", Some("a=1&a=%2B"))
+        .unwrap();
+    assert_eq!(
+        url.host_str(),
+        Some("bedrock-runtime.us-east-1.amazonaws.com")
+    );
+    assert!(url.as_str().ends_with("profile%2Fexample/invoke?a=1&a=%2B"));
+    let instant = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let sign_bytes = |body: &'static [u8]| {
+        signer
+            .signed(
+                url.clone(),
+                &HeaderMap::new(),
+                Bytes::from_static(body),
+                instant,
+            )
+            .unwrap()
+    };
+    let req = sign_bytes(PAYLOAD);
+    let h = req.headers();
+    assert_eq!(h["x-amz-date"], "20231114T221320Z");
+    assert_eq!(h["x-amz-security-token"], "synthetic-session");
+    assert_eq!(
+        h["x-amz-content-sha256"],
+        hex::encode(Sha256::digest(PAYLOAD))
+    );
+    let auth = h["authorization"].to_str().unwrap();
+    assert!(auth.starts_with(
+        "AWS4-HMAC-SHA256 Credential=SYNTHETIC/20231114/us-east-1/bedrock/aws4_request,"
+    ));
+    assert_eq!(sign_bytes(PAYLOAD).headers()["authorization"], auth);
+    assert_ne!(sign_bytes(b"changed").headers()["authorization"], auth);
+    assert_eq!(req.body().unwrap().as_bytes().unwrap(), PAYLOAD);
+}
+
+#[tokio::test]
+async fn all_four_routes_require_gateway_auth_and_resign_for_a_loopback_mock() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().fallback(move |r: Request| {
+        let tx = tx.clone();
+        async move {
+            let (parts, body) = r.into_parts();
+            let query = parts.uri.query().unwrap_or_default().to_owned();
+            tx.send((parts, to_bytes(body, 1024).await.unwrap()))
+                .unwrap();
+            match query.as_str() {
+                "redirect" => {
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", "/no-follow")]).into_response()
+                }
+                "limited" => (StatusCode::TOO_MANY_REQUESTS, "throttled").into_response(),
+                _ => (
+                    [("content-type", "application/vnd.amazon.eventstream")],
+                    FRAMES,
+                )
+                    .into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let mut signer = configure(fixture).unwrap();
+    signer.endpoint = Url::parse(&format!("http://{addr}/")).unwrap();
+    let app = router(signer);
+    let req = |action: &str, token: &'static str| {
+        Request::post(format!("/model/us.anthropic.claude-local-v1%3A0/{action}"))
+            .header(AUTH, token)
+            .header("authorization", "Bearer stale")
+            .header("x-amz-security-token", "wrong-session")
+            .header("x-amz-content-sha256", "wrong-hash")
+            .header("x-headroom-token", "local")
+            .header("cookie", "private")
+            .header("x-amzn-bedrock-trace", "ENABLED")
+            .header("content-type", "application/json")
+            .body(Body::from(PAYLOAD))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(req("invoke", "unauthorized"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(req("other", TOKEN))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(rx.try_recv().is_err());
+    for action in [
+        "invoke",
+        "invoke-with-response-stream",
+        "converse",
+        "converse-stream",
+    ] {
+        let result = app.clone().oneshot(req(action, TOKEN)).await.unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(to_bytes(result.into_body(), 1024).await.unwrap(), FRAMES);
+        let (parts, body) = rx.recv().await.unwrap();
+        assert_eq!(parts.uri.path(), format!("/model/{MODEL}/{action}"));
+        assert_eq!(body, PAYLOAD);
+        let h = parts.headers;
+        assert_eq!(h["host"], addr.to_string());
+        assert_eq!(h["x-amzn-bedrock-trace"], "ENABLED");
+        assert_eq!(h["x-amz-security-token"], "synthetic-session");
+        assert_eq!(
+            h["x-amz-content-sha256"],
+            hex::encode(Sha256::digest(&body))
+        );
+        assert!(h["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 Credential=SYNTHETIC/"));
+        for internal in [AUTH, "cookie", "x-headroom-token"] {
+            assert!(!h.contains_key(internal));
+        }
+    }
+    for (suffix, code) in [
+        ("redirect", StatusCode::BAD_GATEWAY),
+        ("limited", StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(req(&format!("invoke?{suffix}"), TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        assert!(response.headers().get("location").is_none());
+        assert_eq!(rx.recv().await.unwrap().0.uri.query(), Some(suffix));
+        assert!(rx.try_recv().is_err());
+    }
+    server.abort();
+}
+
+// Optional cross-process check against an explicitly supplied trusted build of
+// the main proxy. The adapter and provider are both local test servers.
+#[tokio::test]
+#[ignore = "set HEADROOM_TEST_PROXY_BINARY to the local headroom CLI executable"]
+async fn proxy_to_signer_to_local_mock() {
+    struct Proxy(std::process::Child);
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mock_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_socket.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().fallback(move |request: Request| {
+        let tx = tx.clone();
+        async move {
+            let (parts, body) = request.into_parts();
+            tx.send((parts, to_bytes(body, 64 * 1024).await.unwrap()))
+                .unwrap();
+            (
+                [("content-type", "application/vnd.amazon.eventstream")],
+                FRAMES,
+            )
+        }
+    });
+    let provider = tokio::spawn(async move { axum::serve(mock_socket, mock).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = format!("http://{}", listener.local_addr().unwrap());
+    let mut signer = configure(fixture).unwrap();
+    signer.endpoint = Url::parse(&format!("http://{mock_addr}/")).unwrap();
+    let local = tokio::spawn(async move { axum::serve(listener, router(signer)).await.unwrap() });
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let proxy_token = "synthetic-proxy-only";
+    let mut cli = Proxy(
+        std::process::Command::new(std::env::var_os("HEADROOM_TEST_PROXY_BINARY").unwrap())
+            .env_clear()
+            .env("HEADROOM_STATELESS", "true")
+            .env("HEADROOM_PROXY_TOKEN", proxy_token)
+            .env("BEDROCK_TARGET_API_URL", &gateway)
+            .env("ANTHROPIC_TARGET_API_URL", "http://127.0.0.1:1")
+            .env("OPENAI_TARGET_API_URL", "http://127.0.0.1:1")
+            .args([
+                "proxy",
+                "--host",
+                "127.0.0.1",
+                "--mode",
+                "token",
+                "--port",
+                &addr.port().to_string(),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let http = client().unwrap();
+    let url = format!("http://{addr}/model/{MODEL}/invoke-with-response-stream");
+    for _ in 0..100 {
+        if http
+            .get(format!("http://{addr}/livez"))
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(cli.0.try_wait().unwrap().is_none());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rows = vec![r#"{    \"id\": 123,    \"value\": \"ordinary data\"    }"#; 80].join(", ");
+    let payload = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":42,
+        "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"list","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"[ROWS]"}]},
+        {"role":"assistant","content":"okay"},{"role":"user","content":"next"},
+        {"role":"assistant","content":"okay"},{"role":"user","content":"done"}]}"#.replace("ROWS",&rows);
+    let call = |proxy: &'static str, gateway: &'static str| {
+        http.post(&url)
+            .header("x-headroom-token", proxy)
+            .header(AUTH, gateway)
+            .header("content-type", "application/json")
+            .body(payload.clone())
+            .send()
+    };
+    assert_eq!(
+        call("wrong", TOKEN).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(proxy_token, "wrong").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(rx.try_recv().is_err());
+    let result = call(proxy_token, TOKEN).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    assert_eq!(result.bytes().await.unwrap(), FRAMES);
+    let (parts, body) = rx.recv().await.unwrap();
+    assert!(body.len() < payload.len());
+    assert_eq!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .matches("ordinary data")
+            .count(),
+        80
+    );
+    assert_eq!(
+        parts.headers["x-amz-content-sha256"],
+        hex::encode(Sha256::digest(&body))
+    );
+    assert!(parts.headers["authorization"]
+        .to_str()
+        .unwrap()
+        .starts_with("AWS4-HMAC-SHA256 Credential=SYNTHETIC/"));
+    for name in [AUTH, "x-headroom-token"] {
+        assert!(!parts.headers.contains_key(name));
+    }
+    assert!(rx.try_recv().is_err());
+    local.abort();
+    provider.abort();
+}

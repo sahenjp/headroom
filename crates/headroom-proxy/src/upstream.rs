@@ -279,6 +279,7 @@ pub fn sanitized_request_headers(
         .filter(|(name, _)| {
             !is_hop_by_hop(name, &dynamic)
                 && !name.to_ascii_lowercase().starts_with("x-headroom-")
+                && !name.eq_ignore_ascii_case("x-bedrock-gateway-token")
                 && !(strip_content_encoding && name.eq_ignore_ascii_case("content-encoding"))
         })
         .cloned()

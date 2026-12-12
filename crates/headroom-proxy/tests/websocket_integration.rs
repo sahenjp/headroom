@@ -39,6 +39,7 @@ impl Drop for Mock {
         std::env::remove_var("HEADROOM_PROXY_TOKEN");
         std::env::remove_var("HEADROOM_WS_ORIGINS");
         std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
+        std::env::remove_var("HEADROOM_RESPONSES_NATIVE_WIRE");
     }
 }
 
@@ -48,6 +49,7 @@ impl Mock {
         std::env::set_var("HEADROOM_PROXY_TOKEN", "proxy-only");
         std::env::set_var("HEADROOM_WS_ORIGINS", "https://allowed.example");
         std::env::remove_var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE");
+        std::env::remove_var("HEADROOM_RESPONSES_NATIVE_WIRE");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -416,4 +418,127 @@ async fn websocket_server_tool_context_is_bounded_and_protected_across_turns() {
         assert_eq!(m.state.metrics.get("headroom_new_input_tokens"),7);
         assert_eq!(m.state.metrics.get("headroom_output_tokens"),3);
     }).await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite handshake's callback uses an unboxed HTTP response.
+async fn raw_ws_and_realtime_relay_only_the_configured_api_routes() {
+    let m = Mock::new(131072).await;
+    timeout(WAIT, async {
+        for (path, expected) in [
+            ("/ws?id=%2B", "/vendor/v4/ws?id=%2B"),
+            ("/p/echo/ws?one=1&one=2", "/vendor/v4/ws?one=1&one=2"),
+            (
+                "/v1/realtime?model=audio",
+                "/vendor/v4/realtime?model=audio",
+            ),
+            ("/p/foo/v1/realtime", "/vendor/v4/realtime"),
+        ] {
+            let mut req = m.request(path);
+            req.headers_mut().insert(
+                "x-headroom-base-url",
+                "https://rejected.invalid".parse().unwrap(),
+            );
+            req.headers_mut()
+                .insert("openai-beta", "realtime=v1".parse().unwrap());
+            req.headers_mut()
+                .insert("sec-websocket-protocol", "realtime".parse().unwrap());
+            let (opened, mut peer) = tokio::join!(connect_async(req), async {
+                let (tcp, _) = m.upstream.accept().await.unwrap();
+                accept_hdr_async(tcp, |request: &Request, mut reply: Response| {
+                    assert_eq!(request.uri().to_string(), expected);
+                    assert_eq!(request.headers()["openai-beta"], "realtime=v1");
+                    assert_eq!(request.headers()["authorization"], "Bearer fake-provider");
+                    assert!(!request.headers().contains_key("x-headroom-base-url"));
+                    reply
+                        .headers_mut()
+                        .insert("sec-websocket-protocol", "realtime".parse().unwrap());
+                    Ok(reply)
+                })
+                .await
+                .unwrap()
+            });
+            let (mut client, response) = opened.unwrap();
+            assert_eq!(response.headers()["sec-websocket-protocol"], "realtime");
+            let payload = serde_json::to_string_pretty(
+                &json!({"type":"response.create","response":turn("inventory")}),
+            )
+            .unwrap();
+            for frame in [
+                Message::text(payload),
+                Message::Binary(vec![0, 255, 8].into()),
+                Message::Close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "done".into(),
+                })),
+            ] {
+                client.send(frame.clone()).await.unwrap();
+                assert_eq!(peer.next().await.unwrap().unwrap(), frame);
+                if !frame.is_close() {
+                    peer.send(frame.clone()).await.unwrap();
+                    assert_eq!(client.next().await.unwrap().unwrap(), frame);
+                }
+            }
+        }
+        assert!(m.state.ledger.read_all().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn raw_ws_unknown_path_origin_or_invalid_auth_never_connect() {
+    let m = Mock::new(65536).await;
+    for (path, unauthorized, foreign, status) in [
+        ("/arbitrary", false, false, 404),
+        ("/ws/extra", false, false, 404),
+        ("/v1/realtime", true, false, 401),
+        ("/ws", false, true, 403),
+    ] {
+        let mut req = m.request(path);
+        if unauthorized {
+            req.headers_mut().remove("authorization");
+        }
+        if foreign {
+            req.headers_mut()
+                .insert("origin", "https://not-allowed.invalid".parse().unwrap());
+        }
+        let result = timeout(WAIT, connect_async(req)).await.unwrap();
+        assert!(matches!(result, Err(Error::Http(ref r)) if r.status()==status));
+    }
+    assert!(timeout(Duration::from_millis(50), m.upstream.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn native_flat_ws_changes_only_output_bytes_and_skips_wrapped_frames() {
+    let m = Mock::new(131072).await;
+    std::env::set_var("HEADROOM_RESPONSES_NATIVE_WIRE", "1");
+    timeout(WAIT, async {
+        let (mut c, mut p) = m.connect(m.request("/v1/responses")).await;
+        let input = turn("inventory");
+        let raw = format!(
+            "  {{ \"type\": \"response.create\", \"messages\" : {}, \"extra\" : 1.000e+00 }} \n",
+            input["input"]
+        );
+        c.send(Message::text(raw.clone())).await.unwrap();
+        let result = p.next().await.unwrap().unwrap().into_text().unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        assert_ne!(v["messages"][1]["output"], input["input"][1]["output"]);
+        let want = raw.replacen(
+            &input["input"][1]["output"].to_string(),
+            &v["messages"][1]["output"].to_string(),
+            1,
+        );
+        assert_eq!(result.as_str(), want);
+        let wrapped = Message::text(
+            serde_json::to_string_pretty(&json!({"type":"response.create","response":turn("new")}))
+                .unwrap(),
+        );
+        c.send(wrapped.clone()).await.unwrap();
+        assert_eq!(p.next().await.unwrap().unwrap(), wrapped);
+    })
+    .await
+    .unwrap();
 }

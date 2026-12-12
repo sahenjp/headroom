@@ -1,0 +1,27 @@
+[package]
+name = "headroom-bedrock-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94.1"
+publish = false
+license = "MIT"
+
+# Deliberately independent: the official AWS crates pinned by upstream
+# af9f752 require a newer compiler than the default proxy.
+[workspace]
+resolver = "3"
+
+[dependencies]
+aws-credential-types = { version = "=1.3.1", default-features = false }
+aws-sigv4 = { version = "=1.6.6", default-features = false, features = ["sign-http", "http1"] }
+aws-smithy-runtime-api = { version = "=1.22.0", default-features = false, features = ["client"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+sha2 = "0.11"
+subtle = "2.6.1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+url = "2"
+
+[dev-dependencies]
+hex = "0.4"
+tower = { version = "0.5", features = ["util"] }

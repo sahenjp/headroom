@@ -289,7 +289,7 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn bypass(headers: &HeaderMap) -> bool {
+pub(crate) fn bypass(headers: &HeaderMap) -> bool {
     headers
         .get("x-headroom-bypass")
         .and_then(|v| v.to_str().ok())
@@ -767,7 +767,7 @@ async fn handle_provider_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if bypass(&headers) {
+    if bypass(&headers) || immutable_body(&headers) {
         return forward_raw(&state, headers, body, api, path, base_override).await;
     }
     let Some(mut parsed) = parse_provider_body(&body) else {
@@ -877,10 +877,39 @@ async fn handle_provider_request(
     }
 }
 
+fn native_wire_enabled() -> bool {
+    std::env::var("HEADROOM_RESPONSES_NATIVE_WIRE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+// Never alter a body that the client compressed, signed or checksummed.
+fn immutable_body(headers: &HeaderMap) -> bool {
+    [
+        "content-encoding",
+        "content-md5",
+        "content-digest",
+        "digest",
+        "signature",
+        "signature-input",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
 fn responses_config(state: &SharedState, parsed: &Value) -> RequestCompressConfig {
     let mut config = state.config.clone();
     if state.cache_mode {
-        if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+        if let Some(items) = parsed
+            .get("input")
+            .or_else(|| parsed.get("messages"))
+            .and_then(Value::as_array)
+        {
             let instructions = parsed["instructions"].as_str().unwrap_or_default();
             let key = format!("responses:{}", headroom_core::ccr::ccr_hash(instructions));
             let frozen = state
@@ -914,41 +943,60 @@ async fn handle_responses_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    if bypass(&headers) {
+    if bypass(&headers) || immutable_body(&headers) {
         return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     }
     let Some(mut parsed) = parse_provider_body(&body) else {
         return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     };
-    let mut transformed = false;
-    if let Some(stripped) = crate::responses::strip_orphaned_web_search_calls(&parsed) {
-        parsed = stripped;
-        transformed = true;
-    }
-    let model = sanitize_model_id(parsed.get("model").and_then(Value::as_str).unwrap_or(""));
-    let est_tokens = (serde_json::to_vec(&parsed).map(|v| v.len()).unwrap_or(0) / 4).max(1) as i64;
+    let model = sanitize_model_id(parsed["model"].as_str().unwrap_or_default());
+    let est_tokens = (body.len() / 4).max(1) as i64;
     let _ = state.rate_limiter.check_and_record(est_tokens, now_ms());
-    let original_or_transformed = if transformed {
-        serde_json::to_vec(&parsed).unwrap_or_else(|_| body.to_vec())
-    } else {
-        body.to_vec()
-    };
-    let config = responses_config(&state, &parsed);
-    let (forward_body, summary) =
-        match crate::responses::compress_responses_body(&parsed, &config, state.store.as_ref()) {
-            Ok(CompressOutcome::Compressed { body, summary }) => {
-                state.requests_compressed.fetch_add(1, Ordering::Relaxed);
-                state
-                    .metrics
-                    .inc("headroom_compressed_total", &[("route", "responses")]);
-                (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
+    let (forward_body, summary) = if native_wire_enabled() {
+        // Preserve every byte outside an approved output string. No other
+        // body transformation or fallback serializer is used on this path.
+        if parsed.get("response").is_some() || body.len() > 16 * 1024 * 1024 {
+            (body, None)
+        } else {
+            let config = responses_config(&state, &parsed);
+            let original = body.clone();
+            let ctx = state.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::responses::compress_native_frame(&original, &config, ctx.store.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Some((bytes, summary))) => (Bytes::from(bytes), Some(summary)),
+                _ => (body, None),
             }
-            Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
+        }
+    } else {
+        let mut original = body;
+        if let Some(stripped) = crate::responses::strip_orphaned_web_search_calls(&parsed) {
+            if let Ok(bytes) = serde_json::to_vec(&stripped) {
+                parsed = stripped;
+                original = Bytes::from(bytes);
+            }
+        }
+        let config = responses_config(&state, &parsed);
+        match crate::responses::compress_responses_body(&parsed, &config, state.store.as_ref()) {
+            Ok(CompressOutcome::Compressed { body, summary }) => match serde_json::to_vec(&body) {
+                Ok(bytes) => (Bytes::from(bytes), Some(summary)),
+                Err(_) => (original, None),
+            },
+            Ok(CompressOutcome::Unchanged { .. }) => (original, None),
             Err(_) => {
                 state.errors_total.fetch_add(1, Ordering::Relaxed);
-                (original_or_transformed, None)
+                (original, None)
             }
-        };
+        }
+    };
+    if summary.is_some() {
+        state.requests_compressed.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .inc("headroom_compressed_total", &[("route", "responses")]);
+    }
     let hdrs = header_vec(&headers);
     match state
         .upstream
@@ -957,7 +1005,7 @@ async fn handle_responses_request(
             Method::POST,
             path,
             &hdrs,
-            bytes::Bytes::from(forward_body),
+            forward_body,
             ForwardOptions {
                 base_override: base_override.as_ref(),
                 strip_content_encoding: true,
@@ -1144,6 +1192,13 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 }
 
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
+    if req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        return websocket::raw_upgrade(state, req, &path_query).await;
+    }
     if let Some(route) = crate::bedrock::route(req.method(), &path_query, req.headers()) {
         return route.handle(state, req).await;
     }

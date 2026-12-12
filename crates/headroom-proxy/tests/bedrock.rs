@@ -77,7 +77,7 @@ async fn bedrock_gateway_routes_and_offline_metadata() {
                 to_bytes(body, 1024 * 1024).await.unwrap(),
             ))
             .unwrap();
-            if path.contains("invoke-with-response-stream") {
+            if path.contains("invoke-with-response-stream") || path.ends_with("/converse-stream") {
                 return Response::builder()
                     .status(200)
                     .header("content-type", "application/vnd.amazon.eventstream")
@@ -116,8 +116,36 @@ async fn bedrock_gateway_routes_and_offline_metadata() {
         run(&app, post(INVOKE, "{}")).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // Route classification alone proves rejection before a socket opens.
+    // A loopback IPv6 endpoint is still not the fixed 127.0.0.1 adapter.
+    std::env::set_var("BEDROCK_TARGET_API_URL", "http://[::1]:1");
+    let mut req = post(INVOKE, "{}");
+    req.headers_mut().insert(
+        "x-bedrock-gateway-token",
+        "synthetic-test-token".parse().unwrap(),
+    );
+    assert_eq!(run(&app, req).await.0, StatusCode::BAD_REQUEST);
     std::env::set_var("BEDROCK_TARGET_API_URL", format!("{base}/gw///"));
     let large = vec![json!({"id":123, "value":"ordinary data"}); 80];
+    for action in ["converse", "converse-stream"] {
+        let path = format!("/model/test/{action}");
+        let mut req = post(&path, r#"{ "messages": [], "future": 1.0000e+00 }"#);
+        req.headers_mut().insert(
+            "x-bedrock-gateway-token",
+            "synthetic-test-token".parse().unwrap(),
+        );
+        let (status, _, body) = run(&app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        if action == "converse-stream" {
+            assert_eq!(body, FRAMES);
+        }
+        let (got, headers, sent) = rx.recv().await.unwrap();
+        assert_eq!(got, format!("/gw{path}"));
+        assert_eq!(headers["x-bedrock-gateway-token"], "synthetic-test-token");
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key("x-amz-security-token"));
+        assert_eq!(sent, r#"{ "messages": [], "future": 1.0000e+00 }"#);
+    }
     let mut input = json!({
     "anthropic_version":"bedrock-2023-05-31", "max_tokens":42,
     "extra":{"vendor":"untouched"}, "messages":[
@@ -156,6 +184,7 @@ async fn bedrock_gateway_routes_and_offline_metadata() {
     assert_eq!(forwarded, input);
     for (key, value) in [
         ("x-headroom-bypass", "TRUE"),
+        ("x-headroom-bypass", "1"),
         ("x-headroom-mode", "passthrough"),
         ("content-encoding", "gzip"),
     ] {

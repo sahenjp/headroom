@@ -4,6 +4,9 @@
 //! untouched) or an array. Route only recognized tool-output slots through
 //! the shared compressor. Never reinterpret arbitrary nested JSON as text.
 
+mod native;
+pub use native::compress_native_frame;
+
 use std::collections::{HashMap, HashSet};
 
 use headroom_core::tokens::EstimatingTokenCounter;

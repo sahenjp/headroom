@@ -1,10 +1,11 @@
-//! OpenAI Responses API-key WebSocket relay. The upstream is *only* the
+//! Authenticated Responses and fixed-path WebSocket relay. The upstream is *only* the
 //! configured OpenAI base, never a request header. See v0.46.0's
 //! headroom/proxy/handlers/openai.py and headroom/proxy/ws_headers.py.
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Request};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::{extract::State, response::Response, Extension};
 use bytes::Bytes;
@@ -78,7 +79,29 @@ pub(super) fn origin_allowed(origin: &str) -> bool {
         })
 }
 
-fn handshake(base: &str, uri: &Uri, headers: &HeaderMap) -> Option<ws::handshake::client::Request> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Responses,
+    Realtime,
+    Echo,
+}
+
+impl Destination {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Responses => "/v1/responses",
+            Self::Realtime => "/v1/realtime",
+            Self::Echo => "/ws",
+        }
+    }
+}
+
+fn handshake(
+    base: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    route: Destination,
+) -> Option<ws::handshake::client::Request> {
     let mut url = url::Url::parse(base).ok()?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -98,7 +121,7 @@ fn handshake(base: &str, uri: &Uri, headers: &HeaderMap) -> Option<ws::handshake
         _ => return None,
     };
     url.set_scheme(scheme).ok()?;
-    let endpoint = join_base_and_path(url.as_str(), &provider_path("/v1/responses", uri));
+    let endpoint = join_base_and_path(url.as_str(), &provider_path(route.path(), uri));
     let mut request = endpoint.into_client_request().ok()?;
     let out = request.headers_mut();
     let mut betas = Vec::new();
@@ -115,7 +138,7 @@ fn handshake(base: &str, uri: &Uri, headers: &HeaderMap) -> Option<ws::handshake
                         .map(str::to_owned),
                 );
             }
-            "openai-beta" => {
+            "openai-beta" if route == Destination::Responses => {
                 for token in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if !betas.iter().any(|s: &String| s.eq_ignore_ascii_case(token)) {
                         betas.push(token.to_owned());
@@ -132,13 +155,15 @@ fn handshake(base: &str, uri: &Uri, headers: &HeaderMap) -> Option<ws::handshake
             }
         }
     }
-    if !betas.iter().any(|token| token.eq_ignore_ascii_case(BETA)) {
-        betas.push(BETA.to_owned());
+    if route == Destination::Responses {
+        if !betas.iter().any(|token| token.eq_ignore_ascii_case(BETA)) {
+            betas.push(BETA.to_owned());
+        }
+        out.insert(
+            "openai-beta",
+            HeaderValue::from_str(&betas.join(", ")).ok()?,
+        );
     }
-    out.insert(
-        "openai-beta",
-        HeaderValue::from_str(&betas.join(", ")).ok()?,
-    );
     if !protocols.is_empty() {
         out.insert(
             "sec-websocket-protocol",
@@ -155,7 +180,39 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Some(request) = handshake(state.upstream.openai_base(), &uri, &headers) else {
+    open(state, limit, uri, headers, upgrade, Destination::Responses).await
+}
+
+/// Only the v0.46.0 /ws echo contract and the OpenAI Realtime role are
+/// supported here. An unknown Upgrade must not fall back to HTTP forwarding.
+pub(super) async fn raw_upgrade(state: SharedState, req: Request, path_query: &str) -> Response {
+    let route = match path_query.split('?').next() {
+        Some("/ws") => Destination::Echo,
+        Some("/v1/realtime") => Destination::Realtime,
+        _ => return error_response(StatusCode::NOT_FOUND, "unsupported WebSocket route"),
+    };
+    let (mut parts, _) = req.into_parts();
+    let Some(&Limits(limit)) = parts.extensions.get::<Limits>() else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "WebSocket limits unavailable",
+        );
+    };
+    let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade");
+    };
+    open(state, limit, parts.uri, parts.headers, upgrade, route).await
+}
+
+async fn open(
+    state: SharedState,
+    limit: usize,
+    uri: Uri,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+    route: Destination,
+) -> Response {
+    let Some(request) = handshake(state.upstream.openai_base(), &uri, &headers, route) else {
         return error_response(StatusCode::BAD_GATEWAY, "invalid WebSocket configuration");
     };
     // The listener token and provider token are separate trust domains.
@@ -245,7 +302,8 @@ pub(super) async fn upgrade(
         state,
         project,
         client: client_label(&headers),
-        bypass: bypass(&headers),
+        bypass: route != Destination::Responses || bypass(&headers),
+        native_wire: super::native_wire_enabled(),
         flatten: std::env::var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE")
             .ok()
             .is_some_and(|v| {
@@ -273,6 +331,7 @@ struct Session {
     project: Option<String>,
     client: String,
     bypass: bool,
+    native_wire: bool,
     flatten: bool,
     usage_pending: bool,
     first: bool,
@@ -378,6 +437,11 @@ impl Session {
             .rate_limiter
             .check_and_record((raw.len() / 4).max(1) as i64, super::now_ms());
         self.usage_pending = true;
+        // A native change must splice bytes from the original flat frame;
+        // never normalize an outer envelope or enter a second transform.
+        if self.native_wire && frame.get("response").is_some() {
+            return None;
+        }
         let flatten =
             self.flatten && frame["type"] == "response.create" && frame["response"].is_object();
         if flatten {
@@ -394,8 +458,10 @@ impl Session {
         let wrapped = frame["response"].is_object() && !flatten;
         let original = if wrapped { &frame["response"] } else { &frame };
         let model = sanitize_model_id(original["model"].as_str().unwrap_or_default());
-        let history = original["input"]
-            .as_array()
+        let history = original
+            .get("input")
+            .or_else(|| original.get("messages").filter(|_| self.native_wire))
+            .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or_default();
         for call in history {
@@ -419,6 +485,18 @@ impl Session {
                 .copied()
                 .unwrap_or(true)
         });
+        if self.native_wire {
+            if self.exhausted || uncertain || history.is_empty() {
+                return None;
+            }
+            let config = super::responses_config(&self.state, original);
+            let (bytes, summary) = crate::responses::compress_native_frame(
+                raw.as_bytes(),
+                &config,
+                self.state.store.as_ref(),
+            )?;
+            return Some((String::from_utf8(bytes).ok()?, model, Some(summary)));
+        }
         let stripped = crate::responses::strip_orphaned_web_search_calls(original);
         let payload = stripped.as_ref().unwrap_or(original);
         let mut summary = None;
@@ -527,74 +605,126 @@ async fn relay(mut client: WebSocket, mut peer: Peer, mut session: Session) {
     let deadline = tokio::time::sleep(FIRST_FRAME);
     tokio::pin!(deadline);
     loop {
-        tokio::select! {
-            _=&mut deadline, if waiting => {
-                end(&mut client,&mut peer,1001,"first-frame timeout").await;
+        enum Event {
+            FirstFrameTimeout,
+            Client(Option<Result<Message, axum::Error>>),
+            Upstream(Option<Result<Wire, ws::Error>>),
+        }
+        let event = tokio::select! {
+            _ = &mut deadline, if waiting => Event::FirstFrameTimeout,
+            frame = client.recv() => Event::Client(frame),
+            frame = peer.next() => Event::Upstream(frame),
+        };
+        match event {
+            Event::FirstFrameTimeout => {
+                end(&mut client, &mut peer, 1001, "first-frame timeout").await;
                 break;
             }
-            client_msg=client.recv()=>{
-                let msg=match client_msg {
-                    Some(Ok(msg))=>msg,
-                    Some(Err(e))=>{
-                        let inner=e.into_inner();
-                        let code=if matches!(inner.downcast_ref::<ws::Error>(),Some(ws::Error::Capacity(_))) {1009}else{1002};
-                        end(&mut client,&mut peer,code,"invalid client frame").await; break;
-                    },
-                    None=>{end(&mut client,&mut peer,1001,"client disconnected").await;break;}
+            Event::Client(client_msg) => {
+                let msg = match client_msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(e)) => {
+                        let inner = e.into_inner();
+                        let code = if matches!(
+                            inner.downcast_ref::<ws::Error>(),
+                            Some(ws::Error::Capacity(_))
+                        ) {
+                            1009
+                        } else {
+                            1002
+                        };
+                        end(&mut client, &mut peer, code, "invalid client frame").await;
+                        break;
+                    }
+                    None => {
+                        end(&mut client, &mut peer, 1001, "client disconnected").await;
+                        break;
+                    }
                 };
-                let outgoing=match msg{
-                    Message::Text(text)=>{
-                        waiting=false;
+                let outgoing = match msg {
+                    Message::Text(text) if session.bypass => {
+                        waiting = false;
+                        Wire::text(text.as_str().to_owned())
+                    }
+                    Message::Text(text) => {
+                        waiting = false;
                         // Parsing, compression, and SQLite writes must not block
                         // the Tokio worker processing unrelated connections.
-                        let result=tokio::task::spawn_blocking(move||{
-                            let mut session=session;
-                            let rewritten=session.rewrite(text.as_str());
-                            (session,text,rewritten)
-                        }).await;
-                        let Ok((restored,text,rewritten))=result else{
-                            end(&mut client,&mut peer,1011,"frame processing failed").await;break;
+                        let result = tokio::task::spawn_blocking(move || {
+                            let mut session = session;
+                            let rewritten = session.rewrite(text.as_str());
+                            (session, text, rewritten)
+                        })
+                        .await;
+                        let Ok((restored, text, rewritten)) = result else {
+                            end(&mut client, &mut peer, 1011, "frame processing failed").await;
+                            break;
                         };
-                        session=restored;
-                        if let Some((encoded,model,summary))=rewritten {
-                            if !send(&mut peer,Wire::text(encoded)).await { break; }
-                            session.booked(&model,&summary);
+                        session = restored;
+                        if let Some((encoded, model, summary)) = rewritten {
+                            if !send(&mut peer, Wire::text(encoded)).await {
+                                break;
+                            }
+                            session.booked(&model, &summary);
                             continue;
                         }
                         Wire::text(text.as_str().to_owned())
                     }
-                    Message::Binary(data)=>{waiting=false;session.first=false;Wire::Binary(data)}
-                    Message::Ping(data)=>{to_peer.push(&data);Wire::Ping(data)}
-                    Message::Pong(data) if to_client.answered(&data)=>continue,
-                    Message::Pong(data)=>Wire::Pong(data),
-                    Message::Close(frame)=>{
-                        let _=timeout(IO_WAIT,client.flush()).await;
-                        send(&mut peer,wire_close(frame)).await;
+                    Message::Binary(data) => {
+                        waiting = false;
+                        session.first = false;
+                        Wire::Binary(data)
+                    }
+                    Message::Ping(data) => {
+                        to_peer.push(&data);
+                        Wire::Ping(data)
+                    }
+                    Message::Pong(data) if to_client.answered(&data) => continue,
+                    Message::Pong(data) => Wire::Pong(data),
+                    Message::Close(frame) => {
+                        let _ = timeout(IO_WAIT, client.flush()).await;
+                        send(&mut peer, wire_close(frame)).await;
                         break;
                     }
                 };
-                if !send(&mut peer,outgoing).await {break;}
+                if !send(&mut peer, outgoing).await {
+                    break;
+                }
             }
-            peer_msg=peer.next()=>{
-                let msg=match peer_msg {
-                    Some(Ok(msg))=>msg,
-                    Some(Err(ws::Error::Capacity(_)))=>{end(&mut client,&mut peer,1009,"provider frame too large").await;break;}
-                    _=>{end(&mut client,&mut peer,1011,"provider disconnected").await;break;}
-                };
-                let outgoing=match msg {
-                    Wire::Text(text)=>{session.observe(&text); Message::Text(text.as_str().into())}
-                    Wire::Binary(data)=>Message::Binary(data),
-                    Wire::Ping(data)=>{to_client.push(&data);Message::Ping(data)}
-                    Wire::Pong(data) if to_peer.answered(&data)=>continue,
-                    Wire::Pong(data)=>Message::Pong(data),
-                    Wire::Close(frame)=>{
-                        let _=timeout(IO_WAIT,peer.flush()).await;
-                        send(&mut client,client_close(frame)).await;
+            Event::Upstream(peer_msg) => {
+                let msg = match peer_msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(ws::Error::Capacity(_))) => {
+                        end(&mut client, &mut peer, 1009, "provider frame too large").await;
                         break;
                     }
-                    Wire::Frame(_)=>continue,
+                    _ => {
+                        end(&mut client, &mut peer, 1011, "provider disconnected").await;
+                        break;
+                    }
                 };
-                if !send(&mut client,outgoing).await {break;}
+                let outgoing = match msg {
+                    Wire::Text(text) => {
+                        session.observe(&text);
+                        Message::Text(text.as_str().into())
+                    }
+                    Wire::Binary(data) => Message::Binary(data),
+                    Wire::Ping(data) => {
+                        to_client.push(&data);
+                        Message::Ping(data)
+                    }
+                    Wire::Pong(data) if to_peer.answered(&data) => continue,
+                    Wire::Pong(data) => Message::Pong(data),
+                    Wire::Close(frame) => {
+                        let _ = timeout(IO_WAIT, peer.flush()).await;
+                        send(&mut client, client_close(frame)).await;
+                        break;
+                    }
+                    Wire::Frame(_) => continue,
+                };
+                if !send(&mut client, outgoing).await {
+                    break;
+                }
             }
         }
     }
