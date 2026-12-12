@@ -860,6 +860,18 @@ fn try_detect_code(text: &str) -> Option<ContentType> {
     Some(ContentType::SourceCode)
 }
 
+/// Exact file reads must survive both lossy compression and cross-turn
+/// deduplication. Match commands only for shell-like tools, not prose.
+pub fn is_file_read(name: &str, command: Option<&str>) -> bool {
+    ["read", "read_file", "view", "headroom_read"]
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(name))
+        || (["bash", "shell", "shell_command", "exec_command"]
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+            && command.is_some_and(is_protected_tool_command))
+}
+
 /// True when a shell command is a protected file-read shape.
 ///
 /// Recognizes Git object/file reads (`git show`, `git cat-file`, and file-scoped
@@ -869,11 +881,31 @@ pub fn is_protected_tool_command(cmd: &str) -> bool {
     command_segments(cmd).iter().any(|segment| {
         let words: Vec<&str> = segment.split_whitespace().collect();
         match words.as_slice() {
-            ["git", "show", ..] | ["git", "cat-file", ..] => true,
-            ["git", "diff", rest @ ..] => rest.contains(&"--") || rest.iter().any(|arg| !arg.starts_with('-')),
+            ["git", args @ ..] => {
+                let mut args = args.iter().copied();
+                while let Some(arg) = args.next() {
+                    match arg {
+                        "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                            args.next();
+                        }
+                        flag if flag.starts_with('-') => continue,
+                        "show" | "cat-file" => return true,
+                        "diff" => return args.any(|a| a == "--" || !a.starts_with('-')),
+                        _ => return false,
+                    }
+                }
+                false
+            }
+            ["cat" | "head" | "tail" | "less" | "more", args @ ..] => {
+                !args.iter().any(|arg| arg.contains('>'))
+                    && args.iter().any(|arg| {
+                        !arg.starts_with('-') && !arg.bytes().all(|b| b.is_ascii_digit())
+                    })
+            }
             ["sed", rest @ ..] => {
                 let quiet = rest.iter().any(|arg| {
-                    *arg == "-n" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('n'))
+                    *arg == "-n"
+                        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('n'))
                 });
                 let in_place = rest.iter().any(|arg| *arg == "-i" || arg.starts_with("-i"));
                 quiet && !in_place && rest.iter().any(|arg| arg.contains('p'))
@@ -899,7 +931,7 @@ fn command_segments(cmd: &str) -> Vec<String> {
                 double = !double;
                 current.push(ch);
             }
-            ';' | '|' if !single && !double => {
+            ';' | '|' | '\n' if !single && !double => {
                 if ch == '|' && chars.peek() == Some(&'|') {
                     chars.next();
                 }
@@ -1165,10 +1197,20 @@ Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
     #[test]
     fn protected_tool_commands_recognize_git_and_sed_reads() {
         assert!(is_protected_tool_command("git show HEAD:src/main.rs"));
-        assert!(is_protected_tool_command("git cat-file -p HEAD:src/main.rs"));
+        assert!(is_protected_tool_command(
+            "git -C repo --no-pager show HEAD:x"
+        ));
+        assert!(is_protected_tool_command("pwd\ncat lib.rs"));
+        assert!(!is_protected_tool_command("cat > result.txt"));
+        assert!(!is_protected_tool_command("git status --short"));
+        assert!(is_protected_tool_command(
+            "git cat-file -p HEAD:src/main.rs"
+        ));
         assert!(is_protected_tool_command("git diff -- src/main.rs"));
         assert!(is_protected_tool_command("sed -n '1,120p' src/main.rs"));
-        assert!(is_protected_tool_command("echo ok && sed -n '1,5p' src/main.rs"));
+        assert!(is_protected_tool_command(
+            "echo ok && sed -n '1,5p' src/main.rs"
+        ));
     }
 
     #[test]
@@ -1177,5 +1219,4 @@ Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
         assert!(!is_protected_tool_command("echo \"git show HEAD:x\""));
         assert!(!is_protected_tool_command("sed -i 's/a/b/' file"));
     }
-
 }

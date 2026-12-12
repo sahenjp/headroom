@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
@@ -440,9 +440,8 @@ async fn metrics_endpoint(State(state): State<SharedState>) -> Response {
 }
 
 async fn compress_endpoint(State(state): State<SharedState>, body: axum::body::Bytes) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid JSON"),
+    let Some(parsed) = parse_provider_body(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid or ambiguous JSON");
     };
     if !parsed.get("messages").map(Value::is_array).unwrap_or(false) {
         return error_response(StatusCode::BAD_REQUEST, "messages array required");
@@ -456,7 +455,11 @@ async fn compress_endpoint(State(state): State<SharedState>, body: axum::body::B
         return error_response(StatusCode::BAD_REQUEST, "mode must be default or lossless");
     }
     let format = detect_wire_format(&parsed);
-    let parsed = strip_fallback_blocks(&parsed).unwrap_or(parsed);
+    let parsed = if mode == "lossless" {
+        parsed
+    } else {
+        strip_fallback_blocks(&parsed).unwrap_or(parsed)
+    };
     let counter = headroom_core::tokens::EstimatingTokenCounter::default();
     let count_messages = |v: &Value| -> i64 {
         v.get("messages")
@@ -523,8 +526,26 @@ fn detect_wire_format(body: &Value) -> WireFormat {
     }
 }
 
+// Keep query order, repeated keys, and percent escapes intact while
+// normalizing the project and provider route aliases.
+fn provider_path(canonical: &str, uri: &Uri) -> String {
+    match uri.query() {
+        Some(query) => format!("{canonical}?{query}"),
+        None => canonical.to_owned(),
+    }
+}
+
+fn parse_provider_body(body: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(body).ok()?;
+    if !headroom_core::compaction::parses_faithfully(text) {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
 async fn anthropic_handler(
     State(state): State<SharedState>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -534,13 +555,14 @@ async fn anthropic_handler(
         body,
         WireFormat::Anthropic,
         Api::Anthropic,
-        "/v1/messages",
+        &provider_path("/v1/messages", &uri),
         None,
     )
     .await
 }
 async fn openai_handler(
     State(state): State<SharedState>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -550,7 +572,7 @@ async fn openai_handler(
         body,
         WireFormat::OpenAi,
         Api::OpenAi,
-        "/v1/chat/completions",
+        &provider_path("/v1/chat/completions", &uri),
         None,
     )
     .await
@@ -558,6 +580,7 @@ async fn openai_handler(
 async fn anthropic_project_handler(
     State(state): State<SharedState>,
     Path(project): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -567,7 +590,7 @@ async fn anthropic_project_handler(
         body,
         WireFormat::Anthropic,
         Api::Anthropic,
-        "/v1/messages",
+        &provider_path("/v1/messages", &uri),
         Some(project),
     )
     .await
@@ -575,6 +598,7 @@ async fn anthropic_project_handler(
 async fn openai_project_handler(
     State(state): State<SharedState>,
     Path(project): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -584,7 +608,7 @@ async fn openai_project_handler(
         body,
         WireFormat::OpenAi,
         Api::OpenAi,
-        "/v1/chat/completions",
+        &provider_path("/v1/chat/completions", &uri),
         Some(project),
     )
     .await
@@ -592,18 +616,34 @@ async fn openai_project_handler(
 
 async fn responses_handler(
     State(state): State<SharedState>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_responses_request(state, headers, body, None).await
+    handle_responses_request(
+        state,
+        headers,
+        body,
+        &provider_path("/v1/responses", &uri),
+        None,
+    )
+    .await
 }
 async fn responses_project_handler(
     State(state): State<SharedState>,
     Path(project): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    handle_responses_request(state, headers, body, Some(project)).await
+    handle_responses_request(
+        state,
+        headers,
+        body,
+        &provider_path("/v1/responses", &uri),
+        Some(project),
+    )
+    .await
 }
 
 fn now_ms() -> i64 {
@@ -658,9 +698,8 @@ async fn handle_provider_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let mut parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => return forward_raw(&state, headers, body, api, path, base_override).await,
+    let Some(mut parsed) = parse_provider_body(&body) else {
+        return forward_raw(&state, headers, body, api, path, base_override).await;
     };
     let fallback_stripped = strip_fallback_blocks(&parsed);
     let mut serialized_transformed = fallback_stripped.is_some();
@@ -670,7 +709,7 @@ async fn handle_provider_request(
 
     let mut routed_model = None;
     if api == Api::Anthropic
-        && path == "/v1/messages"
+        && path.split('?').next() == Some("/v1/messages")
         && parsed.is_object()
         && !headers.contains_key("x-headroom-bypass")
     {
@@ -770,6 +809,7 @@ async fn handle_responses_request(
     state: SharedState,
     headers: HeaderMap,
     body: axum::body::Bytes,
+    path: &str,
     path_project: Option<String>,
 ) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -786,19 +826,8 @@ async fn handle_responses_request(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let mut parsed: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => {
-            return forward_raw(
-                &state,
-                headers,
-                body,
-                Api::OpenAi,
-                "/v1/responses",
-                base_override,
-            )
-            .await
-        }
+    let Some(mut parsed) = parse_provider_body(&body) else {
+        return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     };
     let mut transformed = false;
     if let Some(stripped) = crate::responses::strip_orphaned_web_search_calls(&parsed) {
@@ -813,31 +842,40 @@ async fn handle_responses_request(
     } else {
         body.to_vec()
     };
-    let (forward_body, summary) = match crate::responses::compress_responses_body(
-        &parsed,
-        &state.config,
-        state.store.as_ref(),
-    ) {
-        Ok(CompressOutcome::Compressed { body, summary }) => {
-            state.requests_compressed.fetch_add(1, Ordering::Relaxed);
-            state
-                .metrics
-                .inc("headroom_compressed_total", &[("route", "responses")]);
-            (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
+    let mut config = state.config.clone();
+    if state.cache_mode {
+        if let Some(items) = parsed.get("input").and_then(Value::as_array) {
+            let instructions = parsed["instructions"].as_str().unwrap_or_default();
+            let key = format!("responses:{}", headroom_core::ccr::ccr_hash(instructions));
+            let frozen = state
+                .sessions
+                .resolve_with_messages(&key, items, now_ms(), 600_000);
+            config.frozen_message_count =
+                config.frozen_message_count.max(frozen.freeze_message_count);
         }
-        Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
-        Err(_) => {
-            state.errors_total.fetch_add(1, Ordering::Relaxed);
-            (original_or_transformed, None)
-        }
-    };
+    }
+    let (forward_body, summary) =
+        match crate::responses::compress_responses_body(&parsed, &config, state.store.as_ref()) {
+            Ok(CompressOutcome::Compressed { body, summary }) => {
+                state.requests_compressed.fetch_add(1, Ordering::Relaxed);
+                state
+                    .metrics
+                    .inc("headroom_compressed_total", &[("route", "responses")]);
+                (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
+            }
+            Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
+            Err(_) => {
+                state.errors_total.fetch_add(1, Ordering::Relaxed);
+                (original_or_transformed, None)
+            }
+        };
     let hdrs = header_vec(&headers);
     match state
         .upstream
         .forward_with_base(
             Api::OpenAi,
             Method::POST,
-            "/v1/responses",
+            path,
             &hdrs,
             bytes::Bytes::from(forward_body),
             ForwardOptions {
@@ -882,20 +920,14 @@ fn build_upstream_response(
                 use futures_util::StreamExt;
                 match stream.next().await {
                     Some(Ok(bytes)) => {
-                        if let Ok(text) = std::str::from_utf8(&bytes) {
-                            acc.feed(text);
-                        }
+                        acc.feed_bytes(&bytes);
                         Some((Ok(bytes), (stream, acc, state)))
                     }
                     Some(Err(e)) => Some((Err(std::io::Error::other(e)), (stream, acc, state))),
                     None => {
-                        let usage = acc.finish();
+                        let (usage, new_input) = acc.finish_with_new_input();
                         if usage.input_tokens > 0 || usage.output_tokens > 0 {
                             state.metrics.inc("headroom_sse_usage_observed", &[]);
-                            let uncached =
-                                (usage.input_tokens - usage.cache_read_input_tokens).max(0) as u64;
-                            let new_input =
-                                uncached + usage.cache_creation_input_tokens.max(0) as u64;
                             state
                                 .metrics
                                 .add("headroom_new_input_tokens", &[], new_input);
@@ -1093,7 +1125,7 @@ async fn forward_raw(
             body,
             ForwardOptions {
                 base_override: base_override.as_ref(),
-                strip_content_encoding: true,
+                strip_content_encoding: false,
             },
         )
         .await
@@ -1228,6 +1260,22 @@ mod tests {
         assert_eq!(
             crate::upstream::join_base_and_path("https://x/v1", "/v1/messages"),
             "https://x/v1/messages"
+        );
+    }
+
+    #[test]
+    fn release_046_does_not_rewrite_ambiguous_json_objects() {
+        assert!(parse_provider_body(br#"{"x":1,"\u0078":2}"#).is_none());
+        assert!(
+            parse_provider_body(br#"{"x":{"\u0024serde_json::private::Number":"12"}}"#).is_none()
+        );
+        let faithful = br#"{"model":"test","temperature":0.0200}"#;
+        assert_eq!(
+            parse_provider_body(faithful)
+                .unwrap()
+                .to_string()
+                .as_bytes(),
+            faithful
         );
     }
 }

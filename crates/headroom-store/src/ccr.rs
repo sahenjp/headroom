@@ -438,6 +438,27 @@ impl CompressionStore {
         Ok(())
     }
 
+    /// Check a set of exact keys without updating access counters. A single
+    /// request can insert several originals; capacity limits may have evicted
+    /// its earliest pointers before the response is published.
+    pub fn all_live(&self, hashes: &[String]) -> bool {
+        if hashes.is_empty() {
+            return true;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let Ok(mut query) =
+            conn.prepare("SELECT 1 FROM ccr_entries WHERE hash = ?1 AND created_at + ttl >= ?2")
+        else {
+            return false;
+        };
+        let now = now_unix();
+        hashes
+            .iter()
+            .all(|hash| query.exists(rusqlite::params![hash, now]).unwrap_or(false))
+    }
+
     /// Number of live entries (diagnostics/tests).
     pub fn len(&self) -> Result<usize, StoreError> {
         let conn = self.conn.lock().unwrap();

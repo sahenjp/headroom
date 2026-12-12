@@ -211,9 +211,18 @@ pub fn join_base_and_path(base: &str, path_and_query: &str) -> String {
     } else {
         path_and_query.to_string()
     };
-    let adjusted = if base.ends_with("/v1") && path.starts_with("/v1/") {
+    // Only a path segment /v<digits> is a vendor API version: the host
+    // "v4" and names like /v1beta must not lose the request's /v1.
+    let versioned = Url::parse(base).ok().is_some_and(|url| {
+        url.path()
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_prefix('v'))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let adjusted = if versioned && path.starts_with("/v1/") {
         path.strip_prefix("/v1").unwrap_or(&path).to_string()
-    } else if base.ends_with("/v1") && path == "/v1" {
+    } else if versioned && path == "/v1" {
         "/".to_string()
     } else {
         path
@@ -431,7 +440,9 @@ fn ipv6_forbidden(ip: &std::net::Ipv6Addr) -> bool {
     let seg = ip.segments();
     let unique_local = (seg[0] & 0xfe00) == 0xfc00;
     let link_local = (seg[0] & 0xffc0) == 0xfe80;
-    if unique_local || link_local {
+    // The upstream v0.46 policy excludes the entire 6to4 transition range
+    // for both literals and resolved override addresses (#5017).
+    if unique_local || link_local || seg[0] == 0x2002 {
         return true;
     }
     if let Some(v4) = ip.to_ipv4_mapped() {
@@ -678,5 +689,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[test]
+    fn release_046_respects_numeric_vendor_version_segments() {
+        for base in ["https://api.example/v4", "https://api.example/net/v23"] {
+            assert_eq!(
+                join_base_and_path(base, "v1/chat/completions?x=1"),
+                format!("{base}/chat/completions?x=1")
+            );
+            assert_eq!(
+                join_base_and_path(base, "/v10/data"),
+                format!("{base}/v10/data")
+            );
+        }
+        for base in [
+            "https://api.example/v1beta",
+            "https://v4",
+            "https://api.example/dev4",
+        ] {
+            assert_eq!(
+                join_base_and_path(base, "/v1/models"),
+                format!("{base}/v1/models")
+            );
+        }
+    }
+
+    #[test]
+    fn release_046_excludes_6to4_override_addresses() {
+        assert!(ipv6_forbidden(&"2002:c000:0201::1".parse().unwrap()));
     }
 }

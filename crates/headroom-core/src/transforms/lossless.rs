@@ -1,18 +1,9 @@
-//! Lossless, format-native folds: byte-safe cleanup with no markers.
+//! Format-native folds that do not rely on the CCR store.
 //!
-//! Unlike the lossy transforms, these helpers never drop information that
-//! cannot be reconstructed locally and never append CCR markers:
-//!
-//! * `fold_grep_heading` rewrites runs of `path:line:content` rows into
-//!   one `path:` heading plus indented `"  line:content"` rows —
-//!   reversible by concatenating the heading with each row.
-//! * `strip_ansi` removes ANSI escape sequences.
-//! * `collapse_log_runs` folds runs of 3+ repeated log lines into the
-//!   first line plus `"[repeated N times]"` (trailing digits that differ
-//!   between the lines are ignored when detecting the run).
-//! * `minify_json` re-serializes JSON compactly when parsing succeeds and
-//!   the compact form is strictly shorter; key order is preserved via the
-//!   `preserve_order` serde_json feature.
+//! Grep headings and repeated log lines are checked against their input
+//! before publication. JSON minification only changes whitespace between
+//! tokens. ANSI and diff cleanup, in contrast, are presentation helpers:
+//! do not use them on file reads or in byte-exact mode.
 
 use std::sync::LazyLock;
 
@@ -31,7 +22,7 @@ pub fn fold_grep_heading(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut group: Option<(String, Vec<String>)> = None;
 
-    for line in text.lines() {
+    for line in text.split_terminator('\n') {
         match parse_grep_line(line) {
             Some((path, lineno, content)) => {
                 let row = format!("{lineno}:{content}");
@@ -52,7 +43,36 @@ pub fn fold_grep_heading(text: &str) -> String {
         }
     }
     flush_group(&mut out, group.take());
-    join_lines(&out, text)
+    let candidate = join_lines(&out, text);
+    if candidate.len() < text.len() && grep_matches(&candidate, text) {
+        candidate
+    } else {
+        text.to_owned()
+    }
+}
+
+// Decode the heading grammar against the input, without allocating an
+// expanded copy. A pre-existing heading or indented row can otherwise be
+// mistaken for part of a neighboring group.
+fn grep_matches(candidate: &str, text: &str) -> bool {
+    let mut original = text.split_terminator('\n');
+    let mut heading = None;
+    for line in candidate.split_terminator('\n') {
+        if line.ends_with(':') && !line.contains(char::is_whitespace) {
+            heading = Some(line);
+        } else if let Some(row) = line.strip_prefix("  ") {
+            let Some(prefix) = heading else { return false };
+            if original.next().and_then(|s| s.strip_prefix(prefix)) != Some(row) {
+                return false;
+            }
+        } else {
+            heading = None;
+            if original.next() != Some(line) {
+                return false;
+            }
+        }
+    }
+    original.next().is_none()
 }
 
 /// Emits one folded group: a `"path:"` heading plus indented rows when the
@@ -77,10 +97,10 @@ fn flush_group(out: &mut Vec<String>, group: Option<(String, Vec<String>)>) {
 static TIMESTAMP_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?x)^(?:",
-        r"\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}|",          // Go log
-        r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|",        // ISO-ish
-        r"\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}|",      // nginx access
-        r"[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}|",                // klog
+        r"\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}|", // Go log
+        r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}|", // ISO-ish
+        r"\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}|", // nginx access
+        r"[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}|",       // klog
         r"[IWEF],\s+\[\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}", // Ruby Logger
         r")"
     ))
@@ -114,9 +134,7 @@ fn parse_grep_line(line: &str) -> Option<(&str, &str, &str)> {
         let path = &line[..first];
         let lineno = &line[second_start..second];
         let content = &line[second + 1..];
-        if path.is_empty()
-            || lineno.is_empty()
-            || !lineno.bytes().all(|byte| byte.is_ascii_digit())
+        if path.is_empty() || lineno.is_empty() || !lineno.bytes().all(|byte| byte.is_ascii_digit())
         {
             continue;
         }
@@ -142,20 +160,15 @@ fn looks_like_clock_split(path: &str, lineno: &str, content: &str) -> bool {
     if lineno.len() != 2 || lineno.parse::<u8>().unwrap_or(99) > 59 {
         return false;
     }
-    let Some(hour_text) = path.chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>().parse::<u8>().ok().map(|_| &path[path.len().saturating_sub(2)..]) else {
-        return false;
-    };
-    if hour_text.parse::<u8>().unwrap_or(99) > 23 {
+    let hour_text = &path[path.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+    if hour_text.len() > 2 || hour_text.parse::<u8>().unwrap_or(99) > 23 {
         return false;
     }
     let second: String = content.chars().take(2).collect();
     second.len() == 2
         && second.bytes().all(|b| b.is_ascii_digit())
         && second.parse::<u8>().unwrap_or(99) <= 59
-        && content
-            .chars()
-            .nth(2)
-            .is_none_or(|c| !c.is_ascii_digit())
+        && content.chars().nth(2).is_none_or(|c| !c.is_ascii_digit())
 }
 
 /// Removes git `index <hex>..<hex>` bookkeeping lines from true unified
@@ -166,7 +179,7 @@ pub fn strip_diff_index_lines(text: &str) -> String {
         return text.to_string();
     }
     let lines: Vec<String> = text
-        .lines()
+        .split_terminator('\n')
         .filter(|line| !is_diff_index_line(line))
         .map(str::to_string)
         .collect();
@@ -186,7 +199,10 @@ fn is_diff_index_line(line: &str) -> bool {
     let Some((left, right)) = rest.split_once("..") else {
         return false;
     };
-    let right_hex: String = right.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let right_hex: String = right
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
     !left.is_empty()
         && left.bytes().all(|b| b.is_ascii_hexdigit())
         && !right_hex.is_empty()
@@ -197,94 +213,142 @@ fn is_diff_index_line(line: &str) -> bool {
             .is_none_or(|c| c.is_whitespace())
 }
 
-/// Removes ANSI escape sequences: CSI (`ESC [ params letter`), OSC
-/// (`ESC ] ... BEL`) and charset selection (`ESC (B` and friends).
-/// Malformed escapes are kept verbatim (fail-open).
+/// Remove known invisible formatting from terminal output. A redraw,
+/// hyperlink or unknown escape means *all* bytes must be retained.
 pub fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                // CSI: ESC [ <digits and semicolons> <final alpha byte>
-                let mut j = i + 2;
-                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                    j += 1;
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                if invisible_escape(&mut chars).is_none() {
+                    return text.to_owned();
                 }
-                if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                    i = j + 1;
-                    continue;
-                }
-            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                // OSC: ESC ] ... BEL
-                if let Some(bel) = bytes[i + 2..].iter().position(|&byte| byte == 0x07) {
-                    i = i + 2 + bel + 1;
-                    continue;
-                }
-            } else if i + 2 < bytes.len()
-                && (bytes[i + 1] == b'(' || bytes[i + 1] == b')')
-                && matches!(bytes[i + 2], b'0' | b'1' | b'2' | b'B')
-            {
-                // charset selection: ESC ( B, ESC ) 0, ...
-                i += 3;
-                continue;
             }
+            '\r' if matches!(chars.peek(), None | Some('\n')) => out.push(ch),
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => return text.to_owned(),
+            _ => out.push(ch),
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    // Only ASCII bytes were removed, so the remainder is still valid UTF-8.
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    out
 }
 
-/// Folds runs of 3+ consecutive repeated log lines into the first line plus
-/// a `"[repeated N times]"` note (`N` is the total number of occurrences).
-///
-/// Lines compare equal after trimming trailing digits, so repeated lines
-/// that differ only in a trailing counter collapse together. Blank lines
-/// are never collapsed.
+fn invisible_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+    match chars.next()? {
+        '(' if chars.next()? == 'B' => Some(()),
+        '[' if chars.peek() == Some(&'?') => {
+            chars.next();
+            let mode: String = std::iter::from_fn(|| chars.next_if(char::is_ascii_digit)).collect();
+            (matches!(mode.as_str(), "25" | "2004") && matches!(chars.next()?, 'h' | 'l'))
+                .then_some(())
+        }
+        '[' => {
+            while chars
+                .next_if(|c| c.is_ascii_digit() || matches!(c, ';' | ':'))
+                .is_some()
+            {}
+            (chars.next()? == 'm').then_some(())
+        }
+        ']' => {
+            // Window title only. OSC 8, for example, carries a link target.
+            if !matches!(chars.next()?, '0'..='2') || chars.next()? != ';' {
+                return None;
+            }
+            loop {
+                match chars.next()? {
+                    '\x07' => return Some(()),
+                    '\x1b' => return (chars.next()? == '\\').then_some(()),
+                    c if c.is_control() => return None,
+                    _ => {}
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Collapse only byte-identical runs. A counter or status code is data.
 pub fn collapse_log_runs(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let collapsible = !lines[i].trim().is_empty();
-        let key = run_key(lines[i]);
-        let mut run = 1usize;
-        if collapsible {
-            while i + run < lines.len() && run_key(lines[i + run]) == key {
-                run += 1;
-            }
-        }
-        if run >= 3 {
-            out.push(lines[i].to_string());
-            out.push(format!("[repeated {run} times]"));
-        } else {
-            for line in &lines[i..i + run] {
-                out.push((*line).to_string());
-            }
-        }
-        i += run;
+    if text.contains("[repeated ") {
+        return text.to_owned();
     }
-    join_lines(&out, text)
+    let mut lines = text.split_terminator('\n').peekable();
+    let mut out = Vec::new();
+    while let Some(line) = lines.next() {
+        let mut count = 1;
+        if !line.trim().is_empty() {
+            while lines.next_if_eq(&line).is_some() {
+                count += 1;
+            }
+        }
+        out.push(line.to_owned());
+        if count >= 3 {
+            let cr = if line.ends_with('\r') { "\r" } else { "" };
+            out.push(format!("[repeated {count} times]{cr}"));
+        } else if count == 2 {
+            out.push(line.to_owned());
+        }
+    }
+    let candidate = join_lines(&out, text);
+    if candidate.len() < text.len() && runs_match(&candidate, text) {
+        candidate
+    } else {
+        text.to_owned()
+    }
 }
 
-/// Run-comparison key: the line without its trailing digits.
-fn run_key(line: &str) -> &str {
-    line.trim_end()
-        .trim_end_matches(|c: char| c.is_ascii_digit())
-        .trim_end()
+// Check the inverse without allocating expanded data or trusting a count.
+fn runs_match(candidate: &str, text: &str) -> bool {
+    let mut original = text.split_terminator('\n');
+    let mut previous = None;
+    for line in candidate.split_terminator('\n') {
+        if let Some(count) = line.trim_end_matches('\r').strip_prefix("[repeated ") {
+            let Some(n) = count
+                .strip_suffix(" times]")
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return false;
+            };
+            if previous.is_none()
+                || n < 3
+                || n > text.len()
+                || !(1..n).all(|_| original.next() == previous)
+            {
+                return false;
+            }
+            previous = None;
+        } else {
+            if original.next() != Some(line) {
+                return false;
+            }
+            previous = Some(line);
+        }
+    }
+    original.next().is_none()
 }
 
-/// Compactly re-serializes JSON when it parses and the compact form is
-/// strictly shorter; `None` otherwise (fail-open passthrough).
-///
-/// Key order is preserved: the workspace enables serde_json's
-/// `preserve_order` feature.
+/// Strip only JSON whitespace outside strings. Parsing validates the
+/// input, but re-serializing a Value would lose duplicate object keys,
+/// round large numbers and normalize escapes.
 pub fn minify_json(text: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let compact = serde_json::to_string(&value).ok()?;
+    serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let mut compact = String::with_capacity(text.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if !quoted && matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            continue;
+        }
+        compact.push(ch);
+        if escaped {
+            escaped = false;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        }
+    }
     (compact.len() < text.len()).then_some(compact)
 }
 
@@ -349,7 +413,11 @@ mod tests {
             "prefix 10:20:30 clock text\nprefix 10:20:31 clock text\n",
         ];
         for sample in samples {
-            assert_eq!(fold_grep_heading(sample), sample, "timestamp folded: {sample:?}");
+            assert_eq!(
+                fold_grep_heading(sample),
+                sample,
+                "timestamp folded: {sample:?}"
+            );
         }
     }
 
@@ -389,13 +457,16 @@ mod tests {
     #[test]
     fn collapse_log_runs_folds_repeats() {
         let text = "GET /api 200\nGET /api 200\nGET /api 200\ndone\n";
-        assert_eq!(collapse_log_runs(text), "GET /api 200\n[repeated 3 times]\ndone\n");
+        assert_eq!(
+            collapse_log_runs(text),
+            "GET /api 200\n[repeated 3 times]\ndone\n"
+        );
     }
 
     #[test]
-    fn collapse_log_runs_folds_trailing_digit_variants() {
+    fn collapse_log_runs_preserves_trailing_digit_variants() {
         let text = "req 200\nreq 201\nreq 202\nok\n";
-        assert_eq!(collapse_log_runs(text), "req 200\n[repeated 3 times]\nok\n");
+        assert_eq!(collapse_log_runs(text), text);
     }
 
     #[test]
@@ -405,13 +476,56 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_grep_rows_and_repetition_markers_are_left_alone() {
+        let text = "src/long_file.rs:1:x\nsrc/long_file.rs:2:y\n  3:not a hit\n";
+        assert_eq!(fold_grep_heading(text), text);
+        let clock = "日本語 9:04:14 first\n日本語 9:04:15 next\n";
+        assert_eq!(fold_grep_heading(clock), clock);
+        let text = "hello\n[repeated 3 times]\nlong message\nlong message\nlong message\n";
+        assert_eq!(collapse_log_runs(text), text);
+        assert_eq!(collapse_log_runs("x\nx\nx"), "x\nx\nx");
+        let lines = "long message\r\nlong message\r\nlong message\r\n";
+        assert_eq!(
+            collapse_log_runs(lines),
+            "long message\r\n[repeated 3 times]\r\n"
+        );
+    }
+
+    #[test]
+    fn terminal_cleanup_declines_non_formatting_and_partial_sequences() {
+        for tail in [
+            "\x1b[2K",
+            "\x1b]8;;https://example.test\x07",
+            "\rnext",
+            "\x08",
+            "\x1b[3",
+        ] {
+            let text = format!("\x1b[32mhello{tail}");
+            assert_eq!(strip_ansi(&text), text);
+        }
+        assert_eq!(strip_ansi("\x1b[?25l日本語\x1b[?25h\r\n"), "日本語\r\n");
+    }
+
+    #[test]
+    fn minify_json_retains_duplicate_keys_numbers_and_escapes() {
+        let json = r#"{ "n": 18446744073709551617, "n": -0, "s": "a \" b \\ \u2603" }"#;
+        assert_eq!(
+            minify_json(json).as_deref(),
+            Some(r#"{"n":18446744073709551617,"n":-0,"s":"a \" b \\ \u2603"}"#)
+        );
+    }
+
+    #[test]
     fn minify_json_compacts_and_preserves_key_order() {
         let pretty = "{\n  \"b\": 1,\n  \"a\": [1, 2, 3]\n}\n";
         let out = minify_json(pretty).unwrap();
         assert_eq!(out, "{\"b\":1,\"a\":[1,2,3]}");
 
         let nested = "{\n  \"z\": {\"m\": 1, \"k\": 2},\n  \"a\": 3\n}";
-        assert_eq!(minify_json(nested).unwrap(), "{\"z\":{\"m\":1,\"k\":2},\"a\":3}");
+        assert_eq!(
+            minify_json(nested).unwrap(),
+            "{\"z\":{\"m\":1,\"k\":2},\"a\":3}"
+        );
     }
 
     #[test]

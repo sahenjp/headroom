@@ -4,9 +4,10 @@ name = "headroom-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "MIT AND Apache-2.0"
 
 [dependencies]
+serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }

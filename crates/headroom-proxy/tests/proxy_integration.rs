@@ -612,3 +612,90 @@ async fn passthrough_returns_400_on_body_read_failure() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn release_046_provider_routes_preserve_query_and_unparsed_encoding() {
+    let _env = isolated_proxy_env().await;
+    for (uri, target, payload) in [
+        ("/anthropic/v1/messages", "/v1/messages", "{}"),
+        ("/p/example/v1/messages", "/v1/messages", "{}"),
+        ("/chat/completions", "/v1/chat/completions", "{}"),
+        (
+            "/p/example/v1/chat/completions",
+            "/v1/chat/completions",
+            "raw-body",
+        ),
+        ("/v1/codex/responses", "/v1/responses", "raw-body"),
+        ("/p/example/v1/responses", "/v1/responses", "{}"),
+    ] {
+        let (addr, seen) = spawn_sequence(vec![json_response()]).await;
+        let app = build_router(test_state(&format!("http://{addr}")));
+        let q = "?beta=true&mode=a%2Bb&mode=B";
+        let mut req = Request::builder().method("POST").uri(format!("{uri}{q}"));
+        if payload == "raw-body" {
+            req = req.header("content-encoding", "gzip");
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].starts_with(&format!("POST {target}{q} ")), "{uri}");
+        assert!(seen[0].ends_with(payload));
+        if payload == "raw-body" {
+            assert!(seen[0].to_lowercase().contains("content-encoding: gzip"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn release_046_observes_cr_only_sse_without_changing_bytes() {
+    let _env = isolated_proxy_env().await;
+    const WIRE: &str = "\u{feff}data:{\"text\":\"東京\",\"usage\":{\"prompt_tokens\":15}}\r\rdata:{\"usage\":{\"completion_tokens\":9}}\r\r";
+    const RESPONSE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\u{feff}data:{\"text\":\"東京\",\"usage\":{\"prompt_tokens\":15}}\r\rdata:{\"usage\":{\"completion_tokens\":9}}\r\r";
+    let (addr, _) = spawn_sequence(vec![RESPONSE]).await;
+    let state = test_state(&format!("http://{addr}"));
+    let resp = build_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .unwrap()
+            .as_ref(),
+        WIRE.as_bytes()
+    );
+    assert_eq!(state.metrics.get("headroom_new_input_tokens"), 15);
+    assert_eq!(state.metrics.get("headroom_output_tokens"), 9);
+}
+
+#[tokio::test]
+async fn release_046_lossless_gateway_never_strips_fallback_data() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router(test_state("http://127.0.0.1:9"));
+    let body = serde_json::json!({"mode":"lossless","messages":[{"role":"user","content":[
+        {"type":"text","text":"keep"}, {"type":"fallback","data":"also keep"}
+    ]}]});
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/compress")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let result: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(result["messages"], body["messages"]);
+}

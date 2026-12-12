@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Golden test: the Rust port's output must be readable by the Python headroom.
 
-Checks (against the installed headroom-ai 0.41.0):
+Optional checks against the installed headroom-ai (target 0.46.0):
 1. compaction blocks written by Rust expand via Python expand_compacted().
 2. CCR markers written by Rust match the Python marker regexes.
 3. A CCR store row written by Rust is readable by Python sqlite3.

@@ -157,10 +157,26 @@ pub fn input_cost_per_token(model: &str) -> f64 {
     let per_m = |usd: f64| usd / 1_000_000.0;
     if m.contains("opus-4") || m.contains("opus-5") {
         per_m(15.0) // claude-opus-4 / 4.5 / 5 / 5.5
+    } else if let Some((_, version)) = m
+        .split_once("claude-fable-")
+        .or_else(|| m.split_once("claude-mythos-"))
+    {
+        // Input estimates only. Source: headroomlabs-ai/headroom v0.46.0,
+        // headroom/providers/anthropic.py (#4902). A date beginning with
+        // "2" is not a minor release, e.g. 5-20260901 is still 5.
+        let mut parts = version.split(['-', '.', ':']);
+        let major = parts.next();
+        let minor = parts.next();
+        let older = major == Some("5")
+            && match minor {
+                None | Some("0" | "1" | "latest") => true,
+                Some(date) => date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
+            };
+        per_m(if older { 10.0 } else { 8.0 })
     } else if m.contains("fable") {
-        per_m(3.0) // claude-fable-5
+        per_m(3.0)
     } else if m.contains("mythos") {
-        per_m(15.0) // claude-mythos-5
+        per_m(15.0)
     } else if m.contains("sonnet") {
         per_m(3.0) // claude-sonnet-3/4/5, claude-3-sonnet
     } else if m.contains("haiku") {
@@ -193,7 +209,10 @@ pub fn input_cost_per_token(model: &str) -> f64 {
         per_m(15.00)
     } else if m.contains("deepseek") {
         per_m(0.27)
-    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-3-flash") || m.contains("gemini-4-hydrogen") {
+    } else if m.contains("gemini-2.5-flash")
+        || m.contains("gemini-3-flash")
+        || m.contains("gemini-4-hydrogen")
+    {
         per_m(0.15)
     } else if m.contains("gemini-2.5-pro") || m.contains("gemini-4-neon") {
         per_m(1.25)
@@ -275,7 +294,9 @@ impl SavingsLedger {
     }
 
     pub fn open_default() -> Self {
-        Self { path: Self::default_path() }
+        Self {
+            path: Self::default_path(),
+        }
     }
 
     pub fn open(path: PathBuf) -> Self {
@@ -319,7 +340,10 @@ impl SavingsLedger {
         let Ok(content) = std::fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        content.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+        content
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
     }
 
     /// Reset (delete) the ledger.
@@ -351,7 +375,11 @@ impl SavingsLedger {
         {
             let mut f = std::fs::File::create(&tmp)?;
             for e in &kept {
-                writeln!(f, "{}", serde_json::to_string(&sanitize_event(e.clone())).unwrap_or_default())?;
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::to_string(&sanitize_event(e.clone())).unwrap_or_default()
+                )?;
             }
         }
         std::fs::rename(&tmp, &self.path)
@@ -435,7 +463,9 @@ pub fn aggregate(events: &[SavingsEvent]) -> serde_json::Value {
     // "Today" uses a rolling 24h window (documented deviation: the Python
     // ledger aggregates from local midnight).
     for e in events {
-        let Some(ts_ms) = parse_ts_ms(&e.ts) else { continue };
+        let Some(ts_ms) = parse_ts_ms(&e.ts) else {
+            continue;
+        };
         let age = now_ms - ts_ms;
         bucket_add(&mut lifetime, e);
         if age <= 86_400_000 {
@@ -544,15 +574,24 @@ mod tests {
         assert!(parse_ts_ms(&ts).is_some());
         // 2026-11-05T12:00:20Z = 1793880020 s (verified with date -u); the
         // fractional part is truncated by the parser.
-        assert_eq!(parse_ts_ms("2026-11-05T12:00:20.342Z"), Some(1_793_880_020_000));
+        assert_eq!(
+            parse_ts_ms("2026-11-05T12:00:20.342Z"),
+            Some(1_793_880_020_000)
+        );
     }
 
     #[test]
     fn pricing_fallbacks() {
         assert!(input_cost_per_token("claude-sonnet-4-5") > 0.0);
         // Unknown models keep the $3/M fallback (NOT the free rate).
-        assert_eq!(input_cost_per_token("some-free-model"), FALLBACK_INPUT_COST_PER_TOKEN);
-        assert_eq!(input_cost_per_token("mystery-model"), FALLBACK_INPUT_COST_PER_TOKEN);
+        assert_eq!(
+            input_cost_per_token("some-free-model"),
+            FALLBACK_INPUT_COST_PER_TOKEN
+        );
+        assert_eq!(
+            input_cost_per_token("mystery-model"),
+            FALLBACK_INPUT_COST_PER_TOKEN
+        );
     }
 
     #[test]
@@ -561,8 +600,8 @@ mod tests {
         // Claude tiers.
         assert_eq!(input_cost_per_token("claude-opus-4-1"), per_m(15.0));
         assert_eq!(input_cost_per_token("claude-opus-5-5"), per_m(15.0));
-        assert_eq!(input_cost_per_token("claude-fable-5"), per_m(3.0));
-        assert_eq!(input_cost_per_token("claude-mythos-5"), per_m(15.0));
+        assert_eq!(input_cost_per_token("claude-fable-5"), per_m(10.0));
+        assert_eq!(input_cost_per_token("claude-mythos-5"), per_m(10.0));
         assert_eq!(input_cost_per_token("claude-sonnet-3"), per_m(3.0));
         assert_eq!(input_cost_per_token("claude-3-sonnet-20240229"), per_m(3.0));
         assert_eq!(input_cost_per_token("claude-sonnet-4-5"), per_m(3.0));
@@ -599,7 +638,10 @@ mod tests {
     #[test]
     fn free_models_cost_nothing() {
         // OpenRouter free tier, free routes, local runtimes.
-        assert_eq!(input_cost_per_token("meta-llama/llama-3.3-70b-instruct:free"), 0.0);
+        assert_eq!(
+            input_cost_per_token("meta-llama/llama-3.3-70b-instruct:free"),
+            0.0
+        );
         assert_eq!(input_cost_per_token("free/gpt-4.1"), 0.0);
         assert_eq!(input_cost_per_token("ollama/llama3"), 0.0);
         assert_eq!(input_cost_per_token("local/qwen"), 0.0);
@@ -654,9 +696,15 @@ mod tests {
 
     #[test]
     fn aggregate_telemetry_and_by_project() {
-        let mut ev = SavingsEvent::new_proxy("gpt-4.1", "codex", 1000, 400)
-            .with_project("headroom");
-        ev.cache = Some(CacheMix { cr: 500, cw5: 100, cw1h: 50, cw: 20, un: 0 });
+        let mut ev =
+            SavingsEvent::new_proxy("gpt-4.1", "codex", 1000, 400).with_project("headroom");
+        ev.cache = Some(CacheMix {
+            cr: 500,
+            cw5: 100,
+            cw1h: 50,
+            cw: 20,
+            un: 0,
+        });
         let out = aggregate(&[ev.clone()]);
         let today = &out["windows"]["today"];
         assert_eq!(today["tokens_after"], 400);
@@ -667,8 +715,7 @@ mod tests {
         assert_eq!(project["cache_read_tokens"], 500);
         assert_eq!(project["calls"], 1);
         // Multiple projects stay separate.
-        let other = SavingsEvent::new_proxy("gpt-4.1", "codex", 500, 250)
-            .with_project("other");
+        let other = SavingsEvent::new_proxy("gpt-4.1", "codex", 500, 250).with_project("other");
         let out = aggregate(&[ev, other]);
         assert_eq!(out["by_project"]["headroom"]["calls"], 1);
         assert_eq!(out["by_project"]["other"]["calls"], 1);
@@ -697,6 +744,31 @@ mod tests {
         // NaN would poison the JSON: it must be zeroed, not propagated.
         assert_eq!(out["windows"]["today"]["cost_usd"], 0.0);
         assert_eq!(out["by_model"][0]["cost_usd"], 0.0);
-        assert!(out["windows"]["today"]["cost_usd"].as_f64().unwrap().is_finite());
+        assert!(out["windows"]["today"]["cost_usd"]
+            .as_f64()
+            .unwrap()
+            .is_finite());
+    }
+
+    #[test]
+    fn release_046_fable_and_mythos_model_ids_use_input_tier() {
+        for tier in ["fable", "mythos"] {
+            for (suffix, per_million) in [
+                ("5", 10.0),
+                ("5-20260901", 10.0),
+                ("5-1-20261001", 10.0),
+                ("5-2", 8.0),
+                ("5-2-20261101", 8.0),
+                ("5.2", 8.0),
+                ("6", 8.0),
+            ] {
+                let model = format!("anthropic.claude-{tier}-{suffix}");
+                assert_eq!(
+                    input_cost_per_token(&model),
+                    per_million / 1_000_000.0,
+                    "{model}"
+                );
+            }
+        }
     }
 }

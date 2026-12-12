@@ -115,6 +115,10 @@ pub struct CompressionSummary {
 }
 
 impl CompressionSummary {
+    pub(crate) fn markers_available(&self, store: Option<&CompressionStore>) -> bool {
+        self.ccr_hashes.is_empty() || store.is_some_and(|s| s.all_live(&self.ccr_hashes))
+    }
+
     pub fn tokens_saved(&self) -> i64 {
         (self.tokens_before - self.tokens_after).max(0)
     }
@@ -214,6 +218,11 @@ pub fn compress_request_body(
         }
     }
 
+    if !summary.markers_available(store) {
+        return Ok(CompressOutcome::Unchanged {
+            reason: "CCR originals unavailable",
+        });
+    }
     if !changed {
         return Ok(CompressOutcome::Unchanged {
             reason: "no compressible content",
@@ -234,7 +243,7 @@ pub fn compress_request_body(
     })
 }
 
-fn is_tool_protected(
+pub(crate) fn is_tool_protected(
     tool_name: &str,
     tool_id: Option<&str>,
     tool_commands: &HashMap<String, String>,
@@ -248,10 +257,12 @@ fn is_tool_protected(
             .protect_tool_results
             .iter()
             .any(|t| t == "*" || t.eq_ignore_ascii_case(tool_name))
-        || (tool_name.eq_ignore_ascii_case("bash")
-            && tool_id
+        || headroom_core::content::is_file_read(
+            tool_name,
+            tool_id
                 .and_then(|id| tool_commands.get(id))
-                .is_some_and(|command| headroom_core::content::is_protected_tool_command(command)))
+                .map(String::as_str),
+        )
 }
 
 /// Anthropic: compress the text inside unprotected tool_result content blocks.
@@ -361,8 +372,13 @@ pub(crate) fn compress_text_in_place(
     if headroom_core::ccr::contains_ccr_marker(&original) {
         return Ok(false);
     }
+    let kind = detect_content_type(&original);
+    // Value parsing otherwise silently keeps only the last duplicate key.
+    if kind == ContentType::JsonArray && !headroom_core::compaction::parses_faithfully(&original) {
+        return Ok(false);
+    }
     if config.lossless {
-        if detect_content_type(&original) == ContentType::JsonArray {
+        if kind == ContentType::JsonArray {
             if let Some(compacted) = lossless_json_compaction(&original) {
                 if compacted.len() < original.len() {
                     summary.strategies.push("smart_crusher:compaction".into());
@@ -374,49 +390,64 @@ pub(crate) fn compress_text_in_place(
         return Ok(false);
     }
 
-    let compressed = match detect_content_type(&original) {
+    let compressed = match kind {
         ContentType::JsonArray => compress_json_array(&original, query, store, summary)?,
         ContentType::SearchResults => {
             let r = SearchCompressor::default().compress(&original, query, 1.0);
-            if let Some(key) = &r.cache_key {
-                stash(
+            if r.compressed.len() >= original.len() {
+                return Ok(false);
+            }
+            if let Some(key) = r.cache_key.as_deref() {
+                if !stash(
                     store,
                     key,
                     &original,
                     &r.compressed,
                     "search_compressor",
                     summary,
-                )?;
+                ) {
+                    return Ok(false);
+                }
             }
             summary.strategies.push("search_compressor".into());
             r.compressed
         }
         ContentType::BuildOutput => {
             let r = LogCompressor::default().compress(&original, query, 1.0);
-            if let Some(key) = &r.cache_key {
-                stash(
+            if r.compressed.len() >= original.len() {
+                return Ok(false);
+            }
+            if let Some(key) = r.cache_key.as_deref() {
+                if !stash(
                     store,
                     key,
                     &original,
                     &r.compressed,
                     "log_compressor",
                     summary,
-                )?;
+                ) {
+                    return Ok(false);
+                }
             }
             summary.strategies.push("log_compressor".into());
             r.compressed
         }
         ContentType::GitDiff => {
             let r = DiffCompressor::default().compress(&original, query);
-            if let Some(key) = &r.cache_key {
-                stash(
+            if r.compressed.len() >= original.len() {
+                return Ok(false);
+            }
+            if let Some(key) = r.cache_key.as_deref() {
+                if !stash(
                     store,
                     key,
                     &original,
                     &r.compressed,
                     "diff_compressor",
                     summary,
-                )?;
+                ) {
+                    return Ok(false);
+                }
             }
             summary.strategies.push("diff_compressor".into());
             r.compressed
@@ -452,7 +483,7 @@ pub(crate) fn compress_text_in_place(
             ) else {
                 return Ok(false);
             };
-            summary.ccr_hashes.push(stored_hash);
+            remember_ccr_hash(summary, &stored_hash);
             summary.strategies.push("text_crusher".into());
             r.compressed + &marker
         }
@@ -494,62 +525,39 @@ fn compress_json_array(
     }
     let compressed_json =
         serde_json::to_string(&result.compressed).unwrap_or_else(|_| original.to_string());
-    persist_smart_crusher_originals(
-        store,
-        result.cache_key.as_deref(),
-        result.ccr_original.as_deref(),
-        original,
-        &compressed_json,
-        summary,
-    );
+    if compressed_json.len() >= original.len() {
+        return Ok(original.to_owned());
+    }
+    if let Some(key) = result.cache_key.as_deref() {
+        let (Some(store), Some(leaves)) = (store, result.blob_originals()) else {
+            return Ok(original.to_owned());
+        };
+        let mut keys = Vec::with_capacity(leaves.len() + 1);
+        for (hash, value) in leaves {
+            if store
+                .store_original_with_hash(&hash, &value, None, Some("smart_crusher"))
+                .is_err()
+            {
+                return Ok(original.to_owned());
+            }
+            keys.push(hash);
+        }
+        if store
+            .store_original_with_hash(key, original, Some(&compressed_json), Some("smart_crusher"))
+            .is_err()
+        {
+            return Ok(original.to_owned());
+        }
+        keys.push(key.to_owned());
+        if !store.all_live(&keys) {
+            return Ok(original.to_owned());
+        }
+        for key in keys {
+            remember_ccr_hash(summary, &key);
+        }
+    }
     summary.strategies.push("smart_crusher".into());
     Ok(compressed_json)
-}
-
-fn persist_smart_crusher_originals(
-    store: Option<&CompressionStore>,
-    cache_key: Option<&str>,
-    ccr_original: Option<&str>,
-    full_original: &str,
-    compressed_preview: &str,
-    summary: &mut CompressionSummary,
-) {
-    if let Some(key) = cache_key {
-        remember_ccr_hash(summary, key);
-        if let Some(store) = store {
-            let _ = store.store_original_with_hash(
-                key,
-                full_original,
-                Some(compressed_preview),
-                Some("smart_crusher"),
-            );
-        }
-    }
-
-    let Some(stash_json) = ccr_original else {
-        return;
-    };
-    let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(stash_json) else {
-        return;
-    };
-    for (marker, value) in entries {
-        let Some(hash) = headroom_core::ccr::extract_ccr_hash(&marker) else {
-            continue;
-        };
-        let leaf_original = match value {
-            Value::String(s) => s,
-            other => other.to_string(),
-        };
-        remember_ccr_hash(summary, &hash);
-        if let Some(store) = store {
-            let _ = store.store_original_with_hash(
-                &hash,
-                &leaf_original,
-                Some(compressed_preview),
-                Some("smart_crusher"),
-            );
-        }
-    }
 }
 
 fn remember_ccr_hash(summary: &mut CompressionSummary, hash: &str) {
@@ -576,27 +584,31 @@ fn lossless_json_compaction(original: &str) -> Option<String> {
 }
 
 /// Persist a dropped original under its CCR hash (fail-open on store errors).
-pub(crate) fn stash(
+fn stash(
     store: Option<&CompressionStore>,
     key: &str,
     original: &str,
     compressed: &str,
     strategy: &str,
     summary: &mut CompressionSummary,
-) -> Result<(), CompressError> {
-    summary.ccr_hashes.push(key.to_string());
-    if let Some(store) = store {
-        let counter = EstimatingTokenCounter::default();
-        let _ = store.store_original(
-            original,
-            compressed,
-            counter.count_text(original) as i64,
-            counter.count_text(compressed) as i64,
-            None,
-            Some(strategy),
-        );
+) -> bool {
+    let Some(store) = store else { return false };
+    let counter = EstimatingTokenCounter::default();
+    let Ok(saved) = store.store_original(
+        original,
+        compressed,
+        counter.count_text(original) as i64,
+        counter.count_text(compressed) as i64,
+        None,
+        Some(strategy),
+    ) else {
+        return false;
+    };
+    if saved != key {
+        return false;
     }
-    Ok(())
+    remember_ccr_hash(summary, &saved);
+    true
 }
 
 fn looks_like_error(text: &str) -> bool {
@@ -697,7 +709,7 @@ fn collect_tool_commands(messages: &[Value], format: WireFormat) -> HashMap<Stri
                                 block.get("id").and_then(Value::as_str),
                                 block
                                     .get("input")
-                                    .and_then(|i| i.get("command"))
+                                    .and_then(|i| i.get("command").or_else(|| i.get("cmd")))
                                     .and_then(Value::as_str),
                             ) {
                                 map.insert(id.to_string(), command.to_string());
@@ -716,7 +728,11 @@ fn collect_tool_commands(messages: &[Value], format: WireFormat) -> HashMap<Stri
                                 .and_then(Value::as_str),
                         ) {
                             if let Ok(v) = serde_json::from_str::<Value>(args) {
-                                if let Some(command) = v.get("command").and_then(Value::as_str) {
+                                if let Some(command) = v
+                                    .get("command")
+                                    .or_else(|| v.get("cmd"))
+                                    .and_then(Value::as_str)
+                                {
                                     map.insert(id.to_string(), command.to_string());
                                 }
                             }
@@ -1265,5 +1281,74 @@ mod tests {
         ));
 
         assert_plain_text_fails_open(&prose, Some(&store));
+        assert_marked_outputs_fail_open(Some(&store));
+    }
+
+    #[test]
+    fn release_046_lossless_mode_refuses_duplicate_keys_and_dotted_collision() {
+        for row in [
+            r#"{"x":1,"\u0078":2,"name":"same shape"}"#,
+            r#"{"x.y":1,"x":{"y":2},"name":"same shape"}"#,
+        ] {
+            let text = format!("[{}]", vec![row; 60].join(","));
+            let mut cfg = compression_test_config();
+            cfg.lossless = true;
+            let mut candidate = text.clone();
+            let mut summary = CompressionSummary::default();
+            assert!(!compress_text_in_place(&mut candidate, "", &cfg, None, &mut summary).unwrap());
+            assert_eq!(candidate, text);
+            assert!(summary.strategies.is_empty());
+        }
+    }
+
+    fn assert_marked_outputs_fail_open(store: Option<&CompressionStore>) {
+        let rows = json!([1, 2, 3, 4, 5, "Abc123+/".repeat(200)]);
+        let log = (0..300)
+            .map(|i| format!("warning: unused variable v{i} in module_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for original in [rows.to_string(), log] {
+            let mut text = original.clone();
+            let mut summary = CompressionSummary::default();
+            let changed = compress_text_in_place(
+                &mut text,
+                "",
+                &compression_test_config(),
+                store,
+                &mut summary,
+            )
+            .unwrap();
+            assert!(!changed, "must not trade data for an unresolvable marker");
+            assert_eq!(text, original);
+            assert!(summary.ccr_hashes.is_empty());
+            assert!(summary.strategies.is_empty());
+        }
+    }
+
+    #[test]
+    fn release_046_never_publish_markers_without_a_store() {
+        assert_marked_outputs_fail_open(None);
+    }
+
+    #[test]
+    fn release_046_abandon_compression_if_later_writes_evict_a_marker() {
+        let mut body = compressible_anthropic_tool_body(&compressible_prose());
+        let mut second = body["messages"][2].clone();
+        second["content"][0]["content"] = json!(format!("Extra. {}", compressible_prose()));
+        body["messages"].as_array_mut().unwrap().insert(3, second);
+        let store = CompressionStore::open(&headroom_store::ccr::StoreConfig {
+            path: Some(":memory:".into()),
+            max_entries: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = compress_request_body(
+            &body,
+            WireFormat::Anthropic,
+            &compression_test_config(),
+            Some(&store),
+        )
+        .unwrap();
+        assert!(matches!(result, CompressOutcome::Unchanged { .. }));
     }
 }

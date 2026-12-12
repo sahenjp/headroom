@@ -163,6 +163,29 @@ pub struct CrushResult {
 }
 
 impl CrushResult {
+    /// Validate each emitted opaque pointer against its stashed leaf before
+    /// the proxy or MCP server advertises it. A row-drop result stores the
+    /// full array and therefore has no separate leaf map.
+    pub fn blob_originals(&self) -> Option<Vec<(String, String)>> {
+        if self.strategy != STRATEGY_BLOB {
+            return Some(Vec::new());
+        }
+        let Value::Object(leaves) = serde_json::from_str(self.ccr_original.as_deref()?).ok()?
+        else {
+            return None;
+        };
+        leaves
+            .into_iter()
+            .map(|(marker, leaf)| {
+                let hash = ccr::extract_ccr_hash(&marker)?;
+                let Value::String(value) = leaf else {
+                    return None;
+                };
+                (ccr::ccr_hash12(&value) == hash).then_some((hash, value))
+            })
+            .collect()
+    }
+
     fn passthrough(items: &[Value]) -> Self {
         Self {
             compressed: Value::Array(items.to_vec()),
@@ -204,7 +227,9 @@ fn protected_row_mask(items: &[Value], config: &SmartCrusherConfig) -> Vec<bool>
 fn query_terms_exact(query: &str) -> Vec<String> {
     query
         .split_whitespace()
-        .map(|term| term.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.'))
+        .map(|term| {
+            term.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+        })
         .filter(|term| !term.is_empty())
         .map(str::to_ascii_lowercase)
         .collect()
@@ -356,11 +381,13 @@ impl SmartCrusher {
         }
 
         let mut kept_values: Vec<Value> = keep.iter().map(|&i| items[i].clone()).collect();
-        let mut blob_stash = Map::new();
-        let blobs_replaced = replace_opaque_blobs(&mut kept_values, &mut blob_stash);
         let dropped = n - keep.len();
 
         if dropped == 0 {
+            // A dropped-row result already uses its stash for the full
+            // array. Only the blob-only strategy can persist a leaf map.
+            let mut blob_stash = Map::new();
+            let blobs_replaced = replace_opaque_blobs(&mut kept_values, &mut blob_stash);
             if blobs_replaced == 0 {
                 return CrushResult::passthrough(items);
             }
@@ -882,4 +909,15 @@ mod tests {
         assert!(result.compressed.to_string().contains("tenant_alpha-42"));
     }
 
+    #[test]
+    fn release_046_row_drop_does_not_lose_an_opaque_leaf_stash() {
+        let mut items = scalar_records(30);
+        items[0] = Value::String("Abc123+/".repeat(150));
+        let result = SmartCrusher::default().crush_array(&items, "", 1.0);
+        assert!(result.was_modified);
+        let body = result.compressed.to_string();
+        let markers = crate::ccr::find_marker_hashes(&body);
+        assert_eq!(markers, vec![result.cache_key.unwrap()]);
+        assert_eq!(result.compressed[0], items[0]);
+    }
 }

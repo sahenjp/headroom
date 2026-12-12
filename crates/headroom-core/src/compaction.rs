@@ -17,8 +17,9 @@
 //!
 //! Column declarations split on the FINAL ':' so dotted names
 //! ('meta.owner', from one-level flattening of uniform nested objects)
-//! survive. Type tags: int, float, bool, string, json, null; an unknown tag
-//! degrades to string; a trailing '?' marks a nullable column.
+//! survive. The encoder writes int, float, bool, string, json, null. The
+//! strict decoder also reads nested table cells and rejects unknown tags;
+//! the legacy header inspector remains permissive. A trailing ? marks nullability.
 //!
 //! Cell-encoding contract (encoder and decoder round-trip):
 //!
@@ -38,14 +39,15 @@
 //! marker ([contains_removal_marker]): a CCR pointer or dropped-row count
 //! means the text alone cannot reconstruct the original.
 
+mod unique_keys;
+pub mod verify;
+pub use unique_keys::parses_faithfully;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
-/// Bare cell for an absent key. '' and 'null' are always CSV-quoted when
-/// they are string *values*, so neither is ambiguous on the wire.
-const MISSING_CELL: &str = "";
 /// Bare cell for JSON null.
 const NULL_TOKEN: &str = "null";
 /// Maximum inner keys for one-level flattening of a uniform nested object.
@@ -195,7 +197,9 @@ pub fn is_compacted(text: &str) -> bool {
 ///
 /// Either signal means the text alone cannot reconstruct the original.
 pub fn contains_removal_marker(text: &str) -> bool {
-    text.contains("<<ccr:") || text.contains("__dropped:")
+    verify::REMOVAL_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 /// Parse the header line '[N]{c:t,c:t?}' with optional ' __dict:K' and
@@ -313,53 +317,6 @@ fn split_data_rows(blob: &str, declared: usize) -> Vec<Vec<(bool, String)>> {
     rows
 }
 
-/// Decode one cell. Returns (present, value); present == false means the key
-/// was absent (bare empty cell).
-fn decode_cell(was_quoted: bool, value: &str, col: &Column) -> (bool, Value) {
-    if was_quoted {
-        if col.ty == ColType::Json {
-            if let Ok(parsed) = serde_json::from_str::<Value>(value) {
-                return (true, parsed);
-            }
-        }
-        // quoted "" -> "", quoted "null" -> "null", etc.
-        return (true, Value::String(value.to_string()));
-    }
-    if value == MISSING_CELL {
-        return (false, Value::Null);
-    }
-    if value == NULL_TOKEN {
-        return (true, Value::Null);
-    }
-    match col.ty {
-        ColType::Int => {
-            if let Ok(i) = value.parse::<i64>() {
-                return (true, Value::from(i));
-            }
-            if let Ok(u) = value.parse::<u64>() {
-                return (true, Value::from(u));
-            }
-            (true, Value::String(value.to_string()))
-        }
-        ColType::Float => {
-            if let Ok(f) = value.parse::<f64>() {
-                if f.is_finite() {
-                    return (true, Value::from(f));
-                }
-            }
-            (true, Value::String(value.to_string()))
-        }
-        ColType::Bool => (true, Value::Bool(value == "true")),
-        ColType::Json => {
-            if let Ok(parsed) = serde_json::from_str::<Value>(value) {
-                return (true, parsed);
-            }
-            (true, Value::String(value.to_string()))
-        }
-        _ => (true, Value::String(value.to_string())),
-    }
-}
-
 /// Reconstruct a cell's exact on-wire text from a parsed (quoted, value).
 fn render_raw(was_quoted: bool, value: &str) -> String {
     if was_quoted {
@@ -369,101 +326,12 @@ fn render_raw(was_quoted: bool, value: &str) -> String {
     }
 }
 
-/// Set 'val' at a possibly dotted 'path', building nested maps on the way.
-fn assign(record: &mut Map<String, Value>, path: &[String], val: Value) {
-    let (last, prefix) = match path.split_last() {
-        Some(split) => split,
-        None => return,
-    };
-    let mut current = record;
-    for key in prefix {
-        let is_object = current.get(key).is_some_and(|v| v.is_object());
-        if !is_object {
-            current.insert(key.clone(), Value::Object(Map::new()));
-        }
-        current = current
-            .get_mut(key)
-            .and_then(Value::as_object_mut)
-            .expect("entry was just inserted as an object");
-    }
-    current.insert(last.clone(), val);
-}
-
-/// Reconstruct the original array of objects from densified 'text'.
-///
-/// Peels a JSON-string wrapper, parses the header, consumes ' __dict:K'
-/// value-factor legend lines, then decodes the CSV rows; dotted column names
-/// re-nest one level. Returns None when 'text' is not a parseable densified
-/// block or carries an irreversible removal marker (CCR / dropped rows).
+/// Strict v0.46 wire decoder. Rejects incomplete rows, ambiguous columns,
+/// malformed scalar values and unresolved CCR markers rather than guessing.
+/// The public header helpers above are for inspecting legacy blocks;
+/// only the verifier may turn a block into data.
 pub fn expand_compacted(text: &str) -> Option<Vec<Value>> {
-    if !is_compacted(text) || contains_removal_marker(text) {
-        return None;
-    }
-    let peeled = peel(text);
-    let (head, mut rest): (&str, &str) = match peeled.split_once('\n') {
-        Some((head, rest)) => (head, rest),
-        None => (peeled.as_ref(), ""),
-    };
-    let (cols, declared, dict_count) = parse_header(head.trim())?;
-
-    // Value-factor legends: '__dict:K' declares K '@col=[...]' lines mapping
-    // a low-cardinality column's integer indices back to values.
-    let mut legends: HashMap<String, Vec<Value>> = HashMap::new();
-    for _ in 0..dict_count {
-        let (line, tail): (&str, &str) = match rest.split_once('\n') {
-            Some((line, tail)) => (line, tail),
-            None => (rest, ""),
-        };
-        rest = tail;
-        let (name, payload) = line.split_once('=')?;
-        if !name.starts_with('@') {
-            return None;
-        }
-        let values: Vec<Value> = serde_json::from_str(payload).ok()?;
-        legends.insert(name[1..].to_string(), values);
-    }
-
-    let mut out: Vec<Value> = Vec::new();
-    for cells in split_data_rows(rest, declared) {
-        if cells.is_empty() {
-            continue;
-        }
-        let mut record = Map::new();
-        for (idx, col) in cols.iter().enumerate() {
-            if idx >= cells.len() {
-                break;
-            }
-            let (was_quoted, value) = &cells[idx];
-            if let Some(legend) = legends.get(&col.name) {
-                if !*was_quoted {
-                    // dict-encoded cell: empty -> missing, bare null -> null,
-                    // else an index into the legend
-                    if value.is_empty() {
-                        continue;
-                    }
-                    if value == NULL_TOKEN {
-                        assign(&mut record, &col.path, Value::Null);
-                        continue;
-                    }
-                    let index: i64 = value.parse::<i64>().ok()?;
-                    let len = legend.len() as i64;
-                    let pos = if index >= 0 { index } else { len + index };
-                    if pos < 0 || pos >= len {
-                        return None;
-                    }
-                    let decoded = legend[pos as usize].clone();
-                    assign(&mut record, &col.path, decoded);
-                    continue;
-                }
-            }
-            let (present, decoded) = decode_cell(*was_quoted, value, col);
-            if present {
-                assign(&mut record, &col.path, decoded);
-            }
-        }
-        out.push(Value::Object(record));
-    }
-    Some(out)
+    verify::decode(text)
 }
 
 /// Look up a (possibly dotted) column path in a row object.
@@ -648,7 +516,8 @@ fn render_cell(value: Option<&Value>, col: &Column) -> String {
 /// MAX_FLATTEN_INNER_KEYS keys); column types are inferred per column
 /// (int / float / bool / string / json / null, nullable when any null or
 /// missing; mixed scalar types collapse to json). Returns None when 'items'
-/// is not a non-empty array of objects.
+/// is not a non-empty array of objects or the candidate cannot round-trip
+/// exactly, including the key order, value types, and number tokens.
 pub fn encode_compacted(items: &[Value]) -> Option<String> {
     if items.is_empty() {
         return None;
@@ -678,7 +547,9 @@ pub fn encode_compacted(items: &[Value]) -> Option<String> {
         out.push_str(&cells.join(","));
         out.push('\n');
     }
-    Some(out)
+    // A dotted literal key, contradictory column order, or a string that
+    // looks like a removal marker must never silently change the payload.
+    verify::decodes_to(&out, items).then_some(out)
 }
 
 /// Dictionary-encode low-cardinality string columns. Lossless and reversible.
@@ -690,6 +561,9 @@ pub fn encode_compacted(items: &[Value]) -> Option<String> {
 /// when nothing benefits, when the input is already factored, or when it is
 /// not a clean densified block. A JSON-string wrapper is preserved.
 pub fn factor_values(text: &str) -> String {
+    let Some(original) = expand_compacted(text) else {
+        return text.to_owned();
+    };
     let wrapped = text.starts_with('"');
     let peeled = peel(text);
     let inner: &str = peeled.as_ref();
@@ -716,7 +590,7 @@ pub fn factor_values(text: &str) -> String {
     // legends: column index -> (distinct values in order, value -> index)
     let mut legends: BTreeMap<usize, (Vec<Value>, HashMap<String, usize>)> = BTreeMap::new();
     for (j, col) in cols.iter().enumerate() {
-        if col.ty != ColType::String {
+        if col.ty != ColType::String || col.name.contains('=') {
             continue;
         }
         let mut order: Vec<Value> = Vec::new();
@@ -794,10 +668,15 @@ pub fn factor_values(text: &str) -> String {
         lines.push(rendered.join(","));
     }
     let factored = lines.join("\n") + "\n";
-    if wrapped {
+    let candidate = if wrapped {
         serde_json::to_string(&Value::String(factored)).expect("factored block is serializable")
     } else {
         factored
+    };
+    if candidate.len() < text.len() && verify::decodes_to(&candidate, &original) {
+        candidate
+    } else {
+        text.to_owned()
     }
 }
 
@@ -1051,11 +930,8 @@ mod tests {
         assert!(expand_compacted("[2]{a:string\nrow\n").is_none());
         // a malformed legend line
         assert!(expand_compacted("[1]{a:string} __dict:1\nnot-a-legend\nx\n").is_none());
-        // fewer rows than declared simply decode fewer records
-        assert_eq!(
-            expand_compacted("[2]{a:string}\nrow-one\n").unwrap(),
-            vec![json!({"a": "row-one"})]
-        );
+        // Never return a partial record set for a truncated wire block.
+        assert!(expand_compacted("[2]{a:string}\nrow-one\n").is_none());
     }
 
     #[test]
@@ -1185,5 +1061,34 @@ mod tests {
         let inner: String = serde_json::from_str(&out).unwrap();
         assert!(inner.contains(" __dict:1"));
         assert!(is_compacted(&inner));
+    }
+
+    #[test]
+    fn release_046_refuses_ambiguous_and_malformed_blocks() {
+        for text in [
+            "[1]{ok:bool}\nnot-a-bool\n",
+            "[1]{v:string}\n\"never closed\n",
+            "[1]{v:int,v:int}\n1,2\n",
+            "[1]{a:string,a.b:string}\na,b\n",
+            "[2]{id:int}\n1\n",
+            "[1]{id:int}\n1\n2\n",
+            "[1]{s:string}\nRetrieve more: hash=0123456789ab\n",
+            "[1]{s:string}\n_ccr_dropped\n",
+            "[1]{s:string} __dict:1\n@s=[\"oops\"]\n-1\n",
+        ] {
+            assert!(expand_compacted(text).is_none(), "must reject {text:?}");
+        }
+    }
+
+    #[test]
+    fn release_046_never_labels_a_changed_value_lossless() {
+        for items in [
+            vec![json!({"name.id":"a","name":{"id":"b"}})],
+            vec![json!({"literal.dot":7})],
+            vec![json!({"x":1,"y":2}), json!({"y":3,"x":4})],
+            vec![json!({"k":1,"payload":"<<ccr:0123456789ab>>"})],
+        ] {
+            assert!(encode_compacted(&items).is_none(), "ambiguous: {items:?}");
+        }
     }
 }

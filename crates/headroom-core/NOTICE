@@ -1,0 +1,12 @@
+Headroom
+Copyright 2025 Headroom Contributors
+
+This product includes software developed by the Headroom Contributors.
+
+The two files src/compaction/verify.rs and src/compaction/unique_keys.rs
+derive from crates/headroom-core/src/transforms/smart_crusher/compaction/
+in https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623
+(v0.46.0). They retain the Apache License, Version 2.0 (LICENSE-APACHE).
+Their module documentation, test integration and run expansion bounds
+have been adapted for the Rust port. The other code in this crate remains under the repository's MIT
+license. No optional Python or frontend components are included.

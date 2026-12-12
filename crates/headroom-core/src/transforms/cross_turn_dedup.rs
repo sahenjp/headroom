@@ -8,6 +8,8 @@
 //! (non-tool-result) text blocks are collected into the seen corpus but
 //! never replaced.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 /// Minimum char count for a text block to be considered a duplicate.
@@ -21,9 +23,29 @@ const MIN_DUP_CHARS: usize = 200;
 pub fn dedupe_messages(messages: &[Value]) -> Vec<Value> {
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut reads = HashSet::new();
     for message in messages {
+        if let Some(blocks) = message["content"].as_array() {
+            for block in blocks {
+                if block["type"] != "tool_use" {
+                    continue;
+                }
+                let Some(id) = block["id"].as_str() else {
+                    continue;
+                };
+                let name = block["name"].as_str().unwrap_or_default();
+                let command = block["input"]["command"]
+                    .as_str()
+                    .or_else(|| block["input"]["cmd"].as_str());
+                if crate::content::is_file_read(name, command) {
+                    reads.insert(id);
+                } else {
+                    reads.remove(id);
+                }
+            }
+        }
         let mut message = message.clone();
-        dedupe_tool_results(&mut message, &seen);
+        dedupe_tool_results(&mut message, &seen, &reads);
         collect_texts(&message, &mut seen);
         out.push(message);
     }
@@ -31,7 +53,7 @@ pub fn dedupe_messages(messages: &[Value]) -> Vec<Value> {
 }
 
 /// Replaces duplicate tool-result texts in one message with pointer notes.
-fn dedupe_tool_results(message: &mut Value, seen: &[String]) {
+fn dedupe_tool_results(message: &mut Value, seen: &[String], reads: &HashSet<&str>) {
     let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
         return;
     };
@@ -40,6 +62,13 @@ fn dedupe_tool_results(message: &mut Value, seen: &[String]) {
             continue;
         };
         if object.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        if object
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| reads.contains(id))
+        {
             continue;
         }
         match object.get_mut("content") {
@@ -189,7 +218,9 @@ mod tests {
         let out = dedupe_messages(&messages);
         assert_eq!(out[0], messages[0]);
         for message in &out[1..] {
-            let body = message["content"][0]["content"][0]["text"].as_str().unwrap();
+            let body = message["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
             assert!(body.starts_with("[Duplicate of earlier tool output"));
         }
     }
@@ -253,4 +284,21 @@ mod tests {
         assert!(duplicate_marker(&text).len() < text.len());
     }
 
+    #[test]
+    fn release_046_fresh_reads_are_not_replaced_by_dedup_pointers() {
+        let text = "source code or exact file contents\n".repeat(20);
+        for (name, input) in [
+            ("read_file", json!({"path":"a.rs"})),
+            ("Read", json!({"file_path":"a.rs"})),
+            ("Bash", json!({"command":"git --no-pager show HEAD:a.rs"})),
+            ("exec_command", json!({"cmd":"git cat-file -p HEAD:a.rs"})),
+        ] {
+            let input = vec![
+                json!({"role":"user","content":text}),
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"a","name":name,"input":input}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":text}]}),
+            ];
+            assert_eq!(dedupe_messages(&input), input, "{name}");
+        }
+    }
 }

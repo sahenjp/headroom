@@ -59,12 +59,10 @@ impl ConfigFormat {
 static YAML_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*(?:-\s+)?[A-Za-z0-9_."'-]+\s*:(\s|$)"#).expect("static regex is valid")
 });
-static SPACED_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*[A-Za-z0-9_."'-]+[ \t]+="#).expect("static regex is valid")
-});
-static TIGHT_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*[A-Za-z0-9_.-]+=\S").expect("static regex is valid")
-});
+static SPACED_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^\s*[A-Za-z0-9_."'-]+[ \t]+="#).expect("static regex is valid"));
+static TIGHT_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[A-Za-z0-9_.-]+=\S").expect("static regex is valid"));
 static SECTION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\[+[^\]]+\]+\s*$").expect("static regex is valid"));
 static SECTION_PATH_RE: LazyLock<Regex> =
@@ -74,6 +72,29 @@ static KV_PATH_RE: LazyLock<Regex> =
 static YAML_SCHEMA_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(\s*)(?:-\s+)?([^:#\[\]{}]+?)\s*:(\s|$)"#).expect("static regex is valid")
 });
+
+// A quote that could start a scalar and is still open at the end of a line.
+// Try *each* possible opener, including flow syntax and tags. An apostrophe
+// in preceding plain text must not swallow a real opener (upstream #5167).
+static OPEN_QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s\[{:?,])(?:"(?:[^"\\]|\\.)*\\?|'(?:[^']|'')*)$"#)
+        .expect("static regex is valid")
+});
+static YAML_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[ \t:])[|>][0-9+-]*[ \t]*(?:#.*)?$").expect("static regex is valid")
+});
+
+/// Guessing where a quoted scalar ends is unsafe. Decline even when an
+/// assignment in its body makes the format detector favor TOML or INI.
+fn may_have_multiline_string(content: &str) -> bool {
+    content.trim_start_matches('\u{feff}').lines().any(|line| {
+        line.contains('\r')
+            || (!line.trim_start().starts_with('#')
+                && (line.contains("\"\"\"")
+                    || line.contains("'''")
+                    || OPEN_QUOTE_RE.is_match(line)))
+    })
+}
 
 /// Detects the config syntax by counting signature lines; the highest score
 /// wins and ties resolve to YAML, the most permissive of the three.
@@ -122,6 +143,17 @@ pub struct ConfigResult {
     pub folded: bool,
 }
 
+impl ConfigResult {
+    fn unchanged(content: &str) -> Self {
+        Self {
+            compressed: content.to_owned(),
+            elided_comments: 0,
+            elided_blank: 0,
+            folded: false,
+        }
+    }
+}
+
 /// Structural compressor for YAML / TOML / INI configuration text.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigCompressor;
@@ -134,28 +166,32 @@ impl ConfigCompressor {
     /// marker counting the elided lines is appended when anything was
     /// dropped.
     pub fn compress(&self, content: &str) -> ConfigResult {
+        if may_have_multiline_string(content) {
+            return ConfigResult::unchanged(content);
+        }
         let format = detect_format(content);
         let mut kept: Vec<&str> = Vec::new();
         let mut elided_comments = 0usize;
         let mut elided_blank = 0usize;
         let mut yaml_scalar_indent: Option<usize> = None;
-        for line in content.lines() {
+        let mut has_block = false;
+        // Keep CRLF intact, including blank lines inside block scalars.
+        for line in content.split_terminator('\n') {
             let trimmed = line.trim();
             let in_yaml_scalar = format == ConfigFormat::Yaml
-                && yaml_scalar_indent.is_some_and(|indent| {
-                    trimmed.is_empty() || indent_of(line) > indent
-                });
+                && yaml_scalar_indent
+                    .is_some_and(|indent| trimmed.is_empty() || indent_of(line) > indent);
             if in_yaml_scalar {
                 kept.push(line);
                 continue;
             }
-            if format == ConfigFormat::Yaml && !trimmed.is_empty() {
-                if yaml_scalar_indent.is_some() {
-                    yaml_scalar_indent = None;
+            yaml_scalar_indent = None;
+            if opens_yaml_block(line) {
+                if format != ConfigFormat::Yaml {
+                    return ConfigResult::unchanged(content);
                 }
-                if let Some(indent) = yaml_block_scalar_indent(line) {
-                    yaml_scalar_indent = Some(indent);
-                }
+                yaml_scalar_indent = Some(indent_of(line));
+                has_block = true;
             }
             if trimmed.is_empty() {
                 elided_blank += 1;
@@ -171,7 +207,12 @@ impl ConfigCompressor {
         }
 
         let elided_total = elided_comments + elided_blank;
-        let (folded_lines, folded) = fold_repeated_blocks(&kept, format);
+        // Lines in a block can resemble repeated keys. Never fold them.
+        let (folded_lines, folded) = if has_block {
+            (kept.into_iter().map(str::to_owned).collect(), false)
+        } else {
+            fold_repeated_blocks(&kept, format)
+        };
         let mut compressed = join_lines(&folded_lines, content);
         if elided_total > 0 {
             compressed.push_str(&ccr::elided_marker(
@@ -196,6 +237,9 @@ impl ConfigCompressor {
     /// Returns `None` when no key paths can be extracted (the text is not
     /// recognized as YAML/TOML/INI).
     pub fn fold_to_schema(&self, content: &str) -> Option<String> {
+        if may_have_multiline_string(content) || content.lines().any(opens_yaml_block) {
+            return None;
+        }
         let format = detect_format(content);
         let paths = match format {
             ConfigFormat::Yaml => yaml_key_paths(content),
@@ -213,22 +257,11 @@ impl ConfigCompressor {
     }
 }
 
-/// Indentation of a YAML key line whose value opens a block scalar.
-fn yaml_block_scalar_indent(line: &str) -> Option<usize> {
-    if !YAML_KEY_RE.is_match(line) {
-        return None;
-    }
-    let (_, value) = line.split_once(':')?;
-    let value = value.trim();
-    let mut chars = value.chars();
-    if !matches!(chars.next(), Some('|' | '>')) {
-        return None;
-    }
-    if chars.all(|c| matches!(c, '+' | '-' | '0'..='9') || c.is_whitespace()) {
-        Some(indent_of(line))
-    } else {
-        None
-    }
+/// Covers tagged values, list items, explicit indentation and chomp
+/// indicators, and trailing comments. A false positive only skips a fold.
+fn opens_yaml_block(line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}').trim_end_matches('\r');
+    !line.trim_start().starts_with('#') && YAML_BLOCK_RE.is_match(line)
 }
 
 /// Splits `lines` into blocks and folds runs of key-identical blocks.
@@ -461,7 +494,9 @@ retries: 3
     fn yaml_block_scalar_contents_are_not_comment_elided() {
         let doc = "service:\n  notes: |\n    # not a comment inside the scalar\n    keep this text\n\n    # still scalar after blank\n  other: value\n# real comment\n";
         let result = ConfigCompressor.compress(doc);
-        assert!(result.compressed.contains("# not a comment inside the scalar"));
+        assert!(result
+            .compressed
+            .contains("# not a comment inside the scalar"));
         assert!(result.compressed.contains("# still scalar after blank"));
         assert!(!result.compressed.contains("# real comment\n"));
         assert_eq!(result.elided_comments, 1);
@@ -472,7 +507,55 @@ retries: 3
         for marker in ["|", ">", "|-", ">-", "|+", ">+"] {
             let doc = format!("key: {marker}\n  # scalar content\nnext: value\n# comment\n");
             let result = ConfigCompressor.compress(&doc);
-            assert!(result.compressed.contains("# scalar content"), "marker {marker}");
+            assert!(
+                result.compressed.contains("# scalar content"),
+                "marker {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_multiline_values_pass_through_byte_exactly() {
+        for (open, close) in [
+            (r#"message: "say \"hello\""#, r#"""#),
+            (r#"message: "continued\"#, r#"""#),
+            ("message: !!str 'it''s", "'"),
+            ("args: [rock 'n, 'next", "']"),
+            (r#"env: {"mode" :"start"#, r#""}"#),
+            ("- 'list item", "'"),
+            ("data: 'unterminated", ""),
+            ("script = \"\"\"start", "\"\"\""),
+        ] {
+            let input = format!("{open}\n  # literal\n\n  end{close}\n# outside\n");
+            for doc in [input.clone(), input.replace('\n', "\r\n")] {
+                let result = ConfigCompressor.compress(&doc);
+                assert_eq!(result.compressed, doc);
+                assert_eq!((result.elided_comments, result.elided_blank), (0, 0));
+                assert!(!result.folded);
+                assert!(ConfigCompressor.fold_to_schema(&doc).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn balanced_yaml_quotes_do_not_disable_comment_elision() {
+        let doc = "name: 'it''s fine'\nargs: [\"a\", 'b']\n# don't keep 'this\n";
+        let result = ConfigCompressor.compress(doc);
+        assert_eq!(result.elided_comments, 1);
+        assert!(result
+            .compressed
+            .starts_with("name: 'it''s fine'\nargs: [\"a\", 'b']\n"));
+    }
+
+    #[test]
+    fn block_values_are_neither_elided_nor_folded_as_keys() {
+        for header in ["- |2-", "key: !!str >+ # note", "説明: &ref |-"] {
+            let doc =
+                format!("{header}\r\n  # literal\r\n\r\n  k: 1\r\n  k: 2\r\n  k: 3\r\n  k: 4\r\n");
+            let result = ConfigCompressor.compress(&doc);
+            assert_eq!(result.compressed, doc);
+            assert!(!result.folded);
+            assert!(ConfigCompressor.fold_to_schema(&doc).is_none());
         }
     }
 
@@ -520,7 +603,9 @@ retries: 3
     fn folds_repeated_toml_sections() {
         let mut doc = String::new();
         for name in ["a", "b", "c"] {
-            doc.push_str(&format!("[[packages]]\nname = \"{name}\"\nversion = \"1\"\n"));
+            doc.push_str(&format!(
+                "[[packages]]\nname = \"{name}\"\nversion = \"1\"\n"
+            ));
         }
         let result = ConfigCompressor.compress(&doc);
         assert!(result.folded);

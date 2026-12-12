@@ -1,16 +1,15 @@
 # headroom (Rust port)
 
-Rust port of [headroom-ai](https://pypi.org/project/headroom-ai/) — the local
-context-optimization layer for LLM applications. The Python original (v0.41.0)
-is ~240k lines; this port re-implements the full product surface in Rust: the
-compression transforms, the local optimization proxy, the CCR
-(Compress-Cache-Retrieve) store, the savings ledger, the memory subsystem, the
-MCP server, and the complete CLI. The port tracks the v0.41.0 feature
-baseline and additionally ports selected upstream v0.42–v0.45+ features and
-fixes (Streamable HTTP MCP transport with Host/Origin validation and bearer
-auth, the model router, project-prefixed proxy routes, selective
-tool-result protection, CCR TTL configuration, and hardening for the
-systemd installer and shell wrappers).
+A local LLM context optimizer targeting [Headroom v0.46.0](https://github.com/headroomlabs-ai/headroom/releases/tag/v0.46.0)
+([headroom-ai on PyPI](https://pypi.org/project/headroom-ai/0.46.0/)).
+The compatibility reference is pinned to
+[`af9f752c802aa9f249aa5be89e10f3f6bccb5623`](https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623)
+(2026-12-09 UTC), not a floating branch.
+
+This is an independent Rust workspace, not a drop-in replacement for every
+Python integration. It started from v0.41 with selected later changes.
+Its package version remains independent of the upstream release. See
+[the compatibility matrix](#v0460-compatibility-matrix) for the tested scope.
 
 ## Scope
 
@@ -107,13 +106,40 @@ PATH passthrough; no telemetry beacon is sent.
 5. **Hash discipline** — CCR hashes are SHA-256 truncated to 24 hex (Python
    store default) or 12 hex (native crusher paths); markers accept 12-24.
 
-## Cross-implementation compatibility (verified)
+## v0.46.0 compatibility matrix
 
-- Rust-encoded densified blocks expand via the Python `expand_compacted()`
-- Rust-generated CCR markers match the Python marker regexes
-- Rust-written CCR store rows are readable by the Python sqlite3 client
-- The Rust `headroom savings` reads the ledger your Python proxy already
-  wrote (schema v2 events)
+The evidence below uses local fixtures and mock upstreams. It does not
+require a live proxy, provider credentials, or a global Python installation.
+
+| Area | Covered here | Boundary |
+| --- | --- | --- |
+| CSV-schema ([#5094](https://github.com/headroomlabs-ai/headroom/pull/5094)) | Strict decoder including ordered buckets, nested tables, dictionaries, and JSON wrappers. The encoder and factoring step verify types, number tokens and key order by decoding the actual candidate. All 193 pinned cases match, including 43 exact reversals. | The local encoder emits flat or dotted tables only. It can decline ambiguous keys or conflicting key order instead of emitting every upstream shape. This is JSON-value fidelity, not preservation of whitespace. |
+| Transform safety | Exact repeated lines, reversible grep headings, preservation of numeric counters, multiline quoted YAML and block contents. File reads are not turned into dedup pointers. | These are core helpers. The gateway’s lossless mode is for verified JSON arrays, not every transform. ANSI cleanup is presentation-only. No directory-listing PathHeading or neural Kompress pipeline. |
+| CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty-printed JSON and missing stores. The proxy also checks write failures and eviction within the same request. A failed save does not authorize a replacement pointer. | TTL and normal capacity eviction still apply after the response. No provider-side batch continuation engine. |
+| HTTP proxy | Numeric vendor base versions, alias and project query strings, original encodings on raw fallback, ambiguous JSON passthrough, content-length regeneration and 6to4 override filtering. | Provider-specific routing is limited to the endpoints above. No transparent Bedrock model discovery, Gemini batch adapter or Copilot subscription routing. |
+| OpenAI Responses | HTTP function outputs follow call IDs, configured exclusions, shell-read guards, cached prefix and recent-tail protection. | String outputs only. No Responses WebSocket or Kiro-specific savings attribution. |
+| SSE and accounting | CR / LF / CRLF, fragmented UTF-8 and BOM, compact data fields, distinct Anthropic / OpenAI cache accounting, unchanged forwarded bytes. | One JSON object per data line. Observation skips malformed or over-1-MiB lines without truncating the stream. |
+| MCP | Local stdio dispatch, mock HTTP transport, protected reads, store-backed compression, and `HEADROOM_MCP_STATS=off` for both tool discovery and calls. | No desktop app installation or client-cache management. |
+| Savings | Built-in Fable and Mythos input estimates follow [the pinned provider table](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/providers/anthropic.py). | Estimates only, not a live tariff or invoice. No LiteLLM registration or full replay-pricing engine. |
+
+Python-only framework integrations (for example ASGI middleware and LangChain
+message adapters), editor extensions and the upstream ML runtime are outside
+this Rust workspace. This table is not a claim of whole-product parity.
+
+### Reproduce the codec check
+
+Download the pinned data fixture, verify its checksum, then run the local
+decoder. The example reads data only; it does not execute upstream code.
+
+```sh
+ref=af9f752c802aa9f249aa5be89e10f3f6bccb5623
+mkdir -p target
+curl -fsSL "https://raw.githubusercontent.com/headroomlabs-ai/headroom/$ref/tests/parity/fixtures/compaction_codec/cases.json" -o target/headroom-cases.json
+cargo run --locked -p headroom-core --example verify_046 -- target/headroom-cases.json
+```
+
+The adapted verifier and JSON key checks retain [Apache-2.0](crates/headroom-core/LICENSE-APACHE);
+see [NOTICE](crates/headroom-core/NOTICE). The port's own code remains MIT.
 
 ## Build
 
@@ -137,12 +163,13 @@ Client wiring (same as Python headroom):
 
 ## Tests
 
-    cargo test --workspace          # full unit + integration suite
-    python3 scripts/golden.py       # cross-implementation checks (after
+    cargo test --workspace --locked # full unit + integration suite
+    python3 scripts/golden.py       # optional Python interop smoke test (after
                                     # cargo test -p headroom-core --test golden)
 
 `cargo test --workspace` runs every crate's suite (core, store, proxy,
-mcp, cli); the exact test count grows with the port, so run the command
+mcp, cli). The optional golden script requires a compatible Python install;
+it is separate from the pinned codec check. The exact test count grows with the port, so run the command
 for the current number rather than relying on a fixed figure.
 
 ## Layout
@@ -151,5 +178,5 @@ for the current number rather than relying on a fixed figure.
     crates/headroom-store     CCR SQLite store, savings ledger, memory DB
     crates/headroom-proxy     axum proxy: routes, compression, upstream,
                               rate limit, budget, metrics, sessions, SSE
-    crates/headroom-mcp       stdio JSON-RPC MCP server
+    crates/headroom-mcp       stdio and HTTP JSON-RPC MCP server
     crates/headroom-cli       the headroom binary (28 commands)

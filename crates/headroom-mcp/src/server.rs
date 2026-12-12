@@ -102,10 +102,12 @@ fn start_parent_death_watchdog() {
 /// True when `HEADROOM_MCP_STATS` is set to a falsy value (#4954).
 fn stats_disabled() -> bool {
     std::env::var("HEADROOM_MCP_STATS")
-        .map(|v| matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no"
-        ))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -157,7 +159,9 @@ pub fn handle_raw_json(ctx: &McpContext, body: &str) -> Option<String> {
         if responses.is_empty() {
             None
         } else {
-            Some(serde_json::to_string(&responses).expect("RpcResponse serialization is infallible"))
+            Some(
+                serde_json::to_string(&responses).expect("RpcResponse serialization is infallible"),
+            )
         }
     } else {
         match serde_json::from_value::<RpcRequest>(value) {
@@ -187,10 +191,7 @@ fn dispatch(ctx: &McpContext, req: &RpcRequest) -> RpcResponse {
             }),
         ),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => RpcResponse::ok(
-            id,
-            json!({"tools": tools_for(!stats_disabled())}),
-        ),
+        "tools/list" => RpcResponse::ok(id, json!({"tools": tools_for(!stats_disabled())})),
         "tools/call" => {
             let name = req
                 .params
@@ -276,54 +277,57 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
     let counter = EstimatingTokenCounter::default();
     let tokens_before = counter.count_text(content) as i64;
 
+    let unchanged = || {
+        json!({
+            "compressed": content,
+            "hash": null,
+            "original_tokens": tokens_before,
+            "compressed_tokens": tokens_before,
+            "tokens_saved": 0,
+            "savings_percent": 0.0,
+            "transforms": ["none"],
+            "note": "No compression applied; original returned unchanged.",
+        })
+        .to_string()
+    };
+    if headroom_core::ccr::contains_ccr_marker(content) {
+        return unchanged();
+    }
+    let mut originals = Vec::new();
+    let mut array_key = None;
     let (transforms, compressed) = match detect_content_type(content) {
         ContentType::JsonArray => {
-            match serde_json::from_str::<Value>(content.trim()) {
-                Ok(Value::Array(items)) => {
-                    if let Some(densified) =
-                        headroom_core::compaction::encode_compacted(&items)
-                    {
-                        ("compaction".to_string(), densified)
-                    } else {
-                        let r = SmartCrusher::default().crush_array(&items, "", 1.0);
-                        if let Some(orig) = &r.ccr_original {
-                            // Opaque-blob stashes: store each leaf under its
-                            // marker hash so `<<ccr:HASH,...>>` pointers in
-                            // the compressed output are retrievable.
-                            stash_blob_leaves(ctx, orig);
-                            if let Some(key) = &r.cache_key {
-                                stash(ctx, key, orig, "", "smart_crusher");
-                            }
-                        }
-                        (
-                            "smart_crusher".to_string(),
-                            serde_json::to_string(&r.compressed)
-                                .unwrap_or_else(|_| content.to_string()),
-                        )
-                    }
+            if !headroom_core::compaction::parses_faithfully(content) {
+                return unchanged();
+            }
+            let Ok(Value::Array(items)) = serde_json::from_str(content.trim()) else {
+                return unchanged();
+            };
+            if let Some(densified) = headroom_core::compaction::encode_compacted(&items) {
+                ("compaction".to_string(), densified)
+            } else {
+                let result = SmartCrusher::default().crush_array(&items, "", 1.0);
+                if !result.was_modified {
+                    return unchanged();
                 }
-                _ => ("none".to_string(), content.to_string()),
+                let Some(leaves) = result.blob_originals() else {
+                    return unchanged();
+                };
+                originals = leaves;
+                array_key = result.cache_key;
+                ("smart_crusher".to_string(), result.compressed.to_string())
             }
         }
         ContentType::SearchResults => {
             let r = SearchCompressor::default().compress(content, "", 1.0);
-            if let Some(key) = &r.cache_key {
-                stash(ctx, key, content, &r.compressed, "search_compressor");
-            }
             ("search_compressor".to_string(), r.compressed)
         }
         ContentType::BuildOutput => {
             let r = LogCompressor::default().compress(content, "", 1.0);
-            if let Some(key) = &r.cache_key {
-                stash(ctx, key, content, &r.compressed, "log_compressor");
-            }
             ("log_compressor".to_string(), r.compressed)
         }
         ContentType::GitDiff => {
             let r = DiffCompressor::default().compress(content, "");
-            if let Some(key) = &r.cache_key {
-                stash(ctx, key, content, &r.compressed, "diff_compressor");
-            }
             ("diff_compressor".to_string(), r.compressed)
         }
         ContentType::PlainText => {
@@ -339,27 +343,57 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
 
     // Only stash + report when something was actually saved.
     let tokens_after = counter.count_text(&compressed) as i64;
-    if tokens_after >= tokens_before || compressed == content {
-        return json!({
-            "compressed": content,
-            "hash": null,
-            "original_tokens": tokens_before,
-            "compressed_tokens": tokens_before,
-            "tokens_saved": 0,
-            "savings_percent": 0.0,
-            "transforms": [transforms],
-            "note": "No compression applied (content not compressible or already small).",
-        })
-        .to_string();
+    if tokens_after >= tokens_before || compressed.len() >= content.len() {
+        return unchanged();
     }
 
-    let _ = transforms;
+    // Each emitted hash must resolve to the actual original. SmartCrusher's
+    // 12-hex-character key is computed on compact JSON and need not be a
+    // prefix of the hash of the client's pretty-printed bytes.
     let hash = if let Some(store) = &ctx.store {
-        store
-            .store_original(content, &compressed, tokens_before, tokens_after, None, Some("mcp"))
-            .unwrap_or_else(|_| headroom_core::ccr::ccr_hash(content))
+        let mut keys = Vec::new();
+        for (key, value) in originals {
+            if store
+                .store_original_with_hash(&key, &value, None, Some("smart_crusher"))
+                .is_err()
+            {
+                return unchanged();
+            }
+            keys.push(key);
+        }
+        if let Some(key) = array_key {
+            if store
+                .store_original_with_hash(&key, content, Some(&compressed), Some("smart_crusher"))
+                .is_err()
+            {
+                return unchanged();
+            }
+            keys.push(key);
+        }
+        let Ok(saved) = store.store_original(
+            content,
+            &compressed,
+            tokens_before,
+            tokens_after,
+            None,
+            Some("mcp"),
+        ) else {
+            return unchanged();
+        };
+        keys.push(saved.clone());
+        if !store.all_live(&keys) {
+            return unchanged();
+        }
+        Some(saved)
+    } else if transforms == "compaction" {
+        None
     } else {
-        headroom_core::ccr::ccr_hash(content)
+        return unchanged();
+    };
+    let note = if hash.is_some() {
+        "Original stored. Use headroom_retrieve with the returned hash."
+    } else {
+        "Lossless compaction; no CCR entry created."
     };
     let savings_percent = if tokens_before > 0 {
         (1.0 - tokens_after as f64 / tokens_before as f64) * 100.0
@@ -383,47 +417,9 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
         "tokens_saved": tokens_before - tokens_after,
         "savings_percent": (savings_percent * 10.0).round() / 10.0,
         "transforms": [transforms],
-        "note": "Original stored with hash=... Use mcp__headroom__headroom_retrieve to get it back.",
+        "note": note,
     })
     .to_string()
-}
-
-fn stash(ctx: &McpContext, key: &str, original: &str, compressed: &str, strategy: &str) {
-    if let Some(store) = &ctx.store {
-        let counter = headroom_core::tokens::EstimatingTokenCounter::default();
-        let _ = store.store_original(
-            original,
-            compressed,
-            counter.count_text(original) as i64,
-            counter.count_text(compressed) as i64,
-            None,
-            Some(strategy),
-        );
-        let _ = key;
-    }
-}
-
-/// SmartCrusher opaque-blob stashes: `ccr_original` is a JSON object mapping
-/// `<<ccr:HASH,...>>` marker strings to the original leaf strings. Store
-/// each leaf under its exact marker hash so `headroom_retrieve` can resolve
-/// the markers left behind in the compressed output. Non-object stashes
-/// (e.g. the lossy path's full-original string) are ignored.
-fn stash_blob_leaves(ctx: &McpContext, ccr_original: &str) {
-    let Some(store) = &ctx.store else {
-        return;
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ccr_original) else {
-        return;
-    };
-    for (marker, leaf) in &map {
-        let Value::String(leaf) = leaf else {
-            continue;
-        };
-        let Some(hash) = headroom_core::ccr::extract_ccr_hash(marker) else {
-            continue;
-        };
-        let _ = store.store_original_with_hash(&hash, leaf, Some(marker), Some("smart_crusher"));
-    }
 }
 
 /// Max file size headroom_read will load (#4525): keeps a rogue
@@ -775,10 +771,8 @@ mod tests {
 
     /// Fresh temp workspace directory for headroom_read confinement tests.
     fn temp_workspace(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "headroom-mcp-ws-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("headroom-mcp-ws-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create workspace dir");
         dir
@@ -861,7 +855,10 @@ mod tests {
         let result = resp.result.unwrap();
         assert_eq!(result["isError"], true);
         let text = result["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("disabled by HEADROOM_MCP_STATS"), "got: {text}");
+        assert!(
+            text.contains("disabled by HEADROOM_MCP_STATS"),
+            "got: {text}"
+        );
     }
 
     #[test]
@@ -1039,7 +1036,14 @@ mod tests {
         let ctx = test_context();
         let store = ctx.store.as_ref().unwrap();
         let hash = store
-            .store_original("original payload text", "compressed", 100, 10, None, Some("mcp"))
+            .store_original(
+                "original payload text",
+                "compressed",
+                100,
+                10,
+                None,
+                Some("mcp"),
+            )
             .unwrap();
         assert_eq!(hash.len(), 24);
 
@@ -1203,12 +1207,12 @@ mod tests {
 
     // ---- proxy retrieval fallback (Advocate P1-4) ----
 
-    use std::sync::{Arc, Mutex};
     use axum::extract::{Path as AxumPath, State as AxumState};
     use axum::http::{header, HeaderMap, StatusCode};
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
     use axum::Router;
+    use std::sync::{Arc, Mutex};
 
     /// Hash the mock proxy answers with 200 + content; others get 404/410.
     const PROXY_FOUND_HASH: &str = "111111111111111111111111";
@@ -1225,17 +1229,13 @@ mod tests {
         headers: HeaderMap,
         AxumPath(hash): AxumPath<String>,
     ) -> Response {
-        state
-            .auth_headers
-            .lock()
-            .unwrap()
-            .push(
-                headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-            );
+        state.auth_headers.lock().unwrap().push(
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+        );
         let (status, body) = if hash == PROXY_FOUND_HASH {
             (
                 StatusCode::OK,
@@ -1267,7 +1267,9 @@ mod tests {
         std::thread::Builder::new()
             .name("headroom-mcp-mock-proxy".to_string())
             .spawn(move || {
-                listener.set_nonblocking(true).expect("nonblocking listener");
+                listener
+                    .set_nonblocking(true)
+                    .expect("nonblocking listener");
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1278,7 +1280,9 @@ mod tests {
                     let app = Router::new()
                         .route("/v1/retrieve/{hash}", get(mock_proxy_retrieve))
                         .with_state(app_state);
-                    axum::serve(listener, app).await.expect("mock proxy serving");
+                    axum::serve(listener, app)
+                        .await
+                        .expect("mock proxy serving");
                 });
             })
             .expect("spawn mock proxy thread");
@@ -1413,8 +1417,12 @@ mod tests {
             proxy_url: String::new(),
             read_cache: Default::default(),
         };
-        ctx.ledger
-            .record(&SavingsEvent::new_proxy("claude-sonnet-4-5-20250929", "mcp", 1000, 200));
+        ctx.ledger.record(&SavingsEvent::new_proxy(
+            "claude-sonnet-4-5-20250929",
+            "mcp",
+            1000,
+            200,
+        ));
         ctx.store
             .as_ref()
             .unwrap()
@@ -1470,5 +1478,44 @@ mod tests {
         // The test process has a parent (the test harness) while it runs.
         let ppid = current_ppid().expect("/proc/self/stat must be readable");
         assert!(ppid > 0);
+    }
+
+    #[test]
+    fn release_046_mcp_no_phantom_store_or_duplicate_key_loss() {
+        let _env = env_guard();
+        let mut ctx = test_context();
+        let row = r#"{"external_id":1,"external_id":2,"state":"available"}"#;
+        let raw = format!("[{}]", vec![row; 60].join(","));
+        let out = parse(&compress_tool(&ctx, &raw));
+        assert_eq!(out["compressed"], raw);
+        assert!(out["hash"].is_null());
+        ctx.store = None;
+        let raw = json!([1, 2, 3, 4, 5, "Abc123+/".repeat(200)]).to_string();
+        let out = parse(&compress_tool(&ctx, &raw));
+        assert_eq!(out["compressed"], raw);
+        assert!(out["hash"].is_null());
+        assert_eq!(out["tokens_saved"], 0);
+    }
+
+    #[test]
+    fn release_046_mcp_pretty_json_drop_marker_resolves_original_bytes() {
+        let _env = env_guard();
+        let ctx = test_context();
+        let rows: Vec<Value> = (0..50)
+            .map(|i| json!(format!("row {i}: {}", "word ".repeat(20))))
+            .collect();
+        let raw = serde_json::to_string_pretty(&rows).unwrap();
+        let out = parse(&compress_tool(&ctx, &raw));
+        let compressed = out["compressed"].as_str().unwrap();
+        let key = headroom_core::ccr::extract_ccr_hash(compressed).expect("row drop marker");
+        let store = ctx.store.as_ref().unwrap();
+        assert_eq!(store.retrieve(&key).unwrap().original_content, raw);
+        assert_eq!(
+            store
+                .retrieve(out["hash"].as_str().unwrap())
+                .unwrap()
+                .original_content,
+            raw
+        );
     }
 }

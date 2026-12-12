@@ -10,11 +10,16 @@ pub struct SseUsage {
     pub cache_creation_input_tokens: i64,
 }
 
+// Limit observer memory only. The forwarding path always returns every byte.
+const MAX_OBSERVED_LINE: usize = 1024 * 1024;
+
 /// Incremental SSE accumulator. Feed raw chunks; events may split across
 /// chunk boundaries (a trailing partial line is buffered).
 #[derive(Debug, Default)]
 pub struct SseAccumulator {
-    pending: String,
+    pending: Vec<u8>,
+    discard_line: bool,
+    anthropic: bool,
     usage: SseUsage,
     started: bool,
 }
@@ -24,26 +29,52 @@ impl SseAccumulator {
         Self::default()
     }
 
-    /// Feed one raw chunk of the stream.
+    /// Compatibility helper for callers with decoded text.
     pub fn feed(&mut self, chunk: &str) {
-        let mut chunk = chunk;
-        if !self.started {
-            self.started = true;
-            chunk = chunk.strip_prefix('\u{feff}').unwrap_or(chunk);
-        }
-        self.pending.push_str(chunk);
-        let pending = std::mem::take(&mut self.pending);
-        let mut lines: Vec<&str> = pending.split('\n').collect();
-        let trailing = lines.pop().unwrap_or("").to_string();
-        self.pending = trailing;
-        for line in lines {
-            self.parse_line(line);
+        self.feed_bytes(chunk.as_bytes());
+    }
+
+    /// Decode only after a line is complete: a transport chunk can split
+    /// the BOM or any UTF-8 character. CR, LF and CRLF all delimit lines;
+    /// parsing the empty second half of CRLF is a harmless no-op.
+    pub fn feed_bytes(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+            let complete = matches!(part.last(), Some(b'\r' | b'\n'));
+            let data = &part[..part.len() - usize::from(complete)];
+            if !self.discard_line {
+                if data.len() > MAX_OBSERVED_LINE - self.pending.len() {
+                    self.discard_line = true;
+                    self.pending.clear();
+                } else {
+                    self.pending.extend_from_slice(data);
+                }
+            }
+            if complete {
+                self.end_line();
+            }
         }
     }
 
+    fn end_line(&mut self) {
+        let mut line = std::mem::take(&mut self.pending);
+        if !self.discard_line {
+            if let Ok(text) = std::str::from_utf8(&line) {
+                let text = if self.started {
+                    text
+                } else {
+                    text.strip_prefix('\u{feff}').unwrap_or(text)
+                };
+                self.parse_line(text);
+            }
+        }
+        self.started = true;
+        self.discard_line = false;
+        line.clear();
+        self.pending = line;
+    }
+
     fn parse_line(&mut self, line: &str) {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        // RFC 6202 permits zero or one spaces after `data:`. Strip at most one;
+        // SSE permits zero or one spaces after `data:`. Strip at most one;
         // compact `data:{...}` frames are valid and must not be dropped (#4306).
         let Some(data) = line
             .strip_prefix("data:")
@@ -98,6 +129,7 @@ impl SseAccumulator {
     }
 
     fn observe_anthropic_usage(&mut self, u: &serde_json::Value) {
+        self.anthropic = true;
         if let Some(n) = u["input_tokens"].as_i64() {
             self.usage.input_tokens = self.usage.input_tokens.max(n);
         }
@@ -110,12 +142,25 @@ impl SseAccumulator {
     }
 
     /// Finish and return the accumulated usage.
-    pub fn finish(mut self) -> SseUsage {
+    pub fn finish(self) -> SseUsage {
+        self.finish_with_new_input().0
+    }
+
+    // Anthropic reports fresh input separately from cache reads/writes;
+    // OpenAI reports the cached prefix as a subset of total input.
+    pub(crate) fn finish_with_new_input(mut self) -> (SseUsage, u64) {
         if !self.pending.is_empty() {
-            let last = std::mem::take(&mut self.pending);
-            self.parse_line(&last);
+            self.end_line();
         }
-        self.usage
+        let u = self.usage;
+        let new_input = if self.anthropic {
+            u.input_tokens as u64 + u.cache_creation_input_tokens as u64
+        } else {
+            u.input_tokens
+                .saturating_sub(u.cache_read_input_tokens)
+                .max(0) as u64
+        };
+        (u, new_input)
     }
 }
 
@@ -196,5 +241,51 @@ mod tests {
         acc.feed("data: {\"type\":\"message_de");
         acc.feed("lta\",\"usage\":{\"output_tokens\":9}}\n");
         assert_eq!(acc.finish().output_tokens, 9);
+    }
+
+    #[test]
+    fn release_046_cr_only_and_mixed_line_endings() {
+        for separator in ["\r", "\n", "\r\n"] {
+            let mut acc = SseAccumulator::new();
+            acc.feed("");
+            acc.feed("\u{feff}data:{\"usage\":{\"prompt_tokens\":99}}");
+            acc.feed(separator);
+            acc.feed("data:{\"usage\":{\"completion_tokens\":8}}\r");
+            acc.feed("\ndata:[DONE]\n");
+            let usage = acc.finish();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (99, 8));
+        }
+    }
+
+    #[test]
+    fn split_utf8_bom_and_json_survive_every_byte_boundary() {
+        let wire = "\u{feff}data:{\"x\":\"日本語\",\"usage\":{\"prompt_tokens\":12}}\r\ndata:{\"usage\":{\"completion_tokens\":3}}";
+        for at in 0..=wire.len() {
+            let mut acc = SseAccumulator::new();
+            acc.feed_bytes(&wire.as_bytes()[..at]);
+            acc.feed_bytes(&wire.as_bytes()[at..]);
+            let u = acc.finish();
+            assert_eq!((u.input_tokens, u.output_tokens), (12, 3), "split {at}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_observation_recovers_on_the_next_line() {
+        let mut acc = SseAccumulator::new();
+        acc.feed_bytes(b"data:\xff\n");
+        acc.feed_bytes(&vec![b'x'; MAX_OBSERVED_LINE + 1]);
+        acc.feed("data:{\"usage\":{\"prompt_tokens\":999}}\r");
+        acc.feed("data:{\"usage\":{\"prompt_tokens\":7}}\r");
+        assert_eq!(acc.finish().input_tokens, 7);
+    }
+
+    #[test]
+    fn counts_only_new_input_for_each_provider() {
+        let mut acc = SseAccumulator::new();
+        acc.feed(ANTHROPIC_STREAM);
+        assert_eq!(acc.finish_with_new_input().1, 131);
+        let mut acc = SseAccumulator::new();
+        acc.feed("data:{\"usage\":{\"prompt_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":30}}}");
+        assert_eq!(acc.finish_with_new_input().1, 20);
     }
 }
