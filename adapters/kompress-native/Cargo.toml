@@ -1,0 +1,20 @@
+[package]
+name = "headroom-kompress-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "api-24"] }
+tokenizers = "=0.23.2"
+regex = "=1.13.2"
+thiserror = "=2.0.21"
+tracing = { version = "=0.1.44", features = ["log"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+sha2 = "=0.11.1"

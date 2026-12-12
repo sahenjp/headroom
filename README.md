@@ -90,7 +90,9 @@ validated), `headroom wrap --1m` (Claude 1M-context beta), and
 `HEADROOM_MODEL_ROUTES` / `HEADROOM_CCR_TTL_SECONDS` as above.
 
 **Documented deviations** (deterministic Rust replacements for ML/network
-features): Kompress (ModernBERT ONNX) -> TextCrusher; trafilatura HTML
+features): the default proxy uses TextCrusher, with
+[local Kompress ONNX](adapters/kompress-native/README.md) available separately;
+trafilatura HTML
 extraction -> heuristic extraction; litellm pricing -> built-in price table
 with the same $3/1M fallback; bundled tool binaries (difft/scc/ast-grep) ->
 PATH passthrough; no telemetry beacon is sent.
@@ -118,6 +120,7 @@ require a live proxy, provider credentials, or a global Python installation.
 | --- | --- | --- |
 | CSV-schema ([#5094](https://github.com/headroomlabs-ai/headroom/pull/5094)) | All 193 pinned decoder cases, including 43 exact reversals. Encoder: flat, dotted, nullable, nested `[N+]`, ordered buckets and explicit dictionary factoring. Actual wire candidates must recover types, numeric tokens and key order. | Ambiguous inputs can fall back to the original. Optional factoring declines growth even where Python emits a larger representation. JSON-value fidelity is not whitespace preservation. |
 | Transform safety | Exact line runs, reversible grep and directory headings, counter preservation, multiline YAML. `PathHeading` handles POSIX paths; `fold_listing` can retain backslash metadata. | Core helpers, not blanket proxy rewrites. Gateway lossless mode targets verified JSON arrays. ANSI cleanup is presentation-only. |
+| [Native Kompress](adapters/kompress-native/README.md) | Independent CPU worker. In a local run against the 30 pinned v0.46.0 fixtures, compressed text and both word counts matched exactly (22 neural outputs, 8 short inputs unchanged); ratio tolerance 1e-6. Two local SQLite recovery round trips were also checked. | Explicit JSON-lines process only, not started by the proxy. Linux x86-64 with AVX2, pinned ONNX Runtime 1.24.4, tokenizer and int8 weights required. No artifacts are bundled or fetched by the worker. |
 | RemoteKompress | Opt-in `transforms::kompress_wire::KompressRequest` implements the relative `POST /compress` JSON contract, a response cap, recovery read-back and inflation checks with an injected exchange, store and token counter. | No default HTTP client, built-in model, network inference or credential lookup. The host controls egress, deadlines and transport limits. TextCrusher remains the local default. |
 | CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty JSON and missing stores. A failed write or eviction in the same request cannot authorize a new marker. | TTL and normal capacity eviction still apply after delivery. |
 | HTTP proxy | Numeric vendor base versions, raw project escapes and query order, raw content encodings, ambiguous JSON fallback, listener-token separation, body limits and 6to4 override filtering. | No automatic subscription routing. `x-headroom-bypass: true` skips body rewrites; it does not disable access checks. |
@@ -129,12 +132,12 @@ require a live proxy, provider credentials, or a global Python installation.
 | MCP | Local stdio dispatch, mock HTTP transport, protected reads, store-backed compression, and `HEADROOM_MCP_STATS=off` for both tool discovery and calls. | No desktop app installation or client-cache management. |
 | Savings | Built-in Fable and Mythos input estimates follow [the pinned provider table](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/providers/anthropic.py). | Estimates only, not a live tariff or invoice. No LiteLLM registration or full replay-pricing engine. |
 
-Python-only framework integrations (for example ASGI middleware and LangChain
-message adapters), editor extensions and the upstream ML runtime are outside
-this Rust workspace. In particular, upstream native Kompress requires model
-and tokenizer artifacts plus a compatible ONNX Runtime (the pinned bindings
-target API 24, not 21). No weights are included or fetched. This table is
-not a claim of whole-product parity.
+Python framework integrations (for example ASGI middleware and LangChain
+message adapters) and editor extensions remain outside this workspace.
+The optional Kompress adapter has its [own lockfile](adapters/kompress-native/Cargo.lock)
+and [Apache-2.0 notices](adapters/kompress-native/NOTICE). Its neural checks
+are separate from the main test suite and do not establish whole-product
+parity.
 
 ### Provider wiring and safety boundaries
 

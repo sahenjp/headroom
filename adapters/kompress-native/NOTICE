@@ -1,0 +1,15 @@
+Headroom
+Copyright 2025 Headroom Contributors
+
+This product includes software developed by the Headroom Contributors.
+
+The Kompress engine in src/kompress.rs and the CPU capability gate in
+src/onnx_cpu.rs are adapted under the Apache License, Version 2.0, from:
+https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623/crates/headroom-core/src
+
+Changes: use an explicit hash-checked local loader, bound session thread
+counts, remove Hub/download/cache constructors and unrelated detectors,
+and add a standalone JSON-lines interface and strict fixture verification.
+
+ONNX Runtime, the model weights, tokenizer and reference fixtures are not
+distributed in this adapter. The operator supplies these separately.
