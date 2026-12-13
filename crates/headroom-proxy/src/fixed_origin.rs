@@ -89,6 +89,35 @@ impl FixedOrigin {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        self.run_profile(shutdown, requested, interceptor, false)
+            .await
+    }
+
+    /// Local, independently reversible flat tables only. Never a remote
+    /// destination, a provider dispatch or the full live_zone algorithm.
+    pub async fn run_with_local_tables<F>(
+        self,
+        shutdown: F,
+        requested: bool,
+        interceptor: Interceptor,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.run_profile(shutdown, requested, Some(interceptor), true)
+            .await
+    }
+
+    async fn run_profile<F>(
+        self,
+        shutdown: F,
+        requested: bool,
+        interceptor: Option<Interceptor>,
+        tables: bool,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         if !self.listen.ip().is_loopback() {
             return Err(invalid(
                 "the fixed-origin listener requires a loopback address",
@@ -97,7 +126,7 @@ impl FixedOrigin {
         if self.max_body_bytes == 0 || self.max_body_bytes > 128 * 1024 * 1024 {
             return Err(invalid("max body must be between 1 byte and 128 MiB"));
         }
-        let interceptor = interceptor
+        let mut interceptor = interceptor
             .map(|config| Policy::new(config, self.max_body_bytes))
             .transpose()?;
         let ws = websocket::Settings::fixed(self.max_body_bytes, &self.upstream)
@@ -106,6 +135,20 @@ impl FixedOrigin {
             .map_err(|_| invalid("upstream must be HTTPS or loopback HTTP"))?;
         if !matches!(base.scheme(), "http" | "https") {
             return Err(invalid("upstream must be HTTPS or loopback HTTP"));
+        }
+        if tables {
+            let local = match base.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+            if !local {
+                return Err(invalid("tables-046 requires a literal loopback upstream"));
+            }
+            interceptor
+                .as_mut()
+                .ok_or_else(|| invalid("tables-046 requires an interceptor"))?
+                .local_tables = true;
         }
         let mut builder = Client::builder()
             .no_proxy()

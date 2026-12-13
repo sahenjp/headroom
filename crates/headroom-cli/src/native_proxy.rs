@@ -53,7 +53,7 @@ pub struct Options {
     /// Intercept LLM JSON POSTs. Off mode still handles admission and cache metadata.
     #[arg(long, env = "HEADROOM_PROXY_COMPRESSION", default_value_t = false)]
     compression: bool,
-    /// Only the metadata-only off profile is implemented. No lossy or live-zone changes.
+    /// Off handles metadata. tables-046 adds local, reversible flat tool tables only.
     #[arg(
         long,
         env = "HEADROOM_PROXY_COMPRESSION_MODE",
@@ -80,6 +80,8 @@ pub struct Options {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CompressionMode {
     Off,
+    #[value(name = "tables-046")]
+    Tables046,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -137,7 +139,7 @@ impl StableRollout {
 impl Options {
     fn interceptor(&self) -> Option<Interceptor> {
         self.compression.then_some(match self.compression_mode {
-            CompressionMode::Off => Interceptor::Off {
+            CompressionMode::Off | CompressionMode::Tables046 => Interceptor::Off {
                 max_body_bytes: self.compression_max_body_bytes,
                 beta_header_sticky: matches!(self.beta_header_sticky, Sticky::Enabled),
             },
@@ -162,9 +164,17 @@ impl Options {
             connect_timeout: self.upstream_connect_timeout,
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
-        settings
-            .run_with_interceptor(shutdown(), self.enable_responses_streaming, interceptor)
-            .await?;
+        if matches!(self.compression_mode, CompressionMode::Tables046) {
+            let interceptor =
+                interceptor.ok_or_else(|| anyhow::anyhow!("tables-046 requires --compression"))?;
+            settings
+                .run_with_local_tables(shutdown(), self.enable_responses_streaming, interceptor)
+                .await?;
+        } else {
+            settings
+                .run_with_interceptor(shutdown(), self.enable_responses_streaming, interceptor)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -245,6 +255,12 @@ mod tests {
             })
         ));
         assert!(parse(&["--compression", "--compression-mode", "live_zone"]).is_err());
+        let parsed = parse(&["--compression", "--compression-mode", "tables-046"]).unwrap();
+        assert!(matches!(
+            parsed.compression_mode,
+            CompressionMode::Tables046
+        ));
+        assert!(parsed.interceptor().is_some());
         assert!(parse(&["--compression", "--compression-max-body-bytes", "0B"]).is_err());
     }
 

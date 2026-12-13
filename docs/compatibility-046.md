@@ -15,9 +15,9 @@ headroom native-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8788
 
 This explicit profile forwards HTTP and WebSocket traffic to **one trusted
 origin**, not the provider selected from the incoming path. By default
-it does not modify request bodies. Unlike `headroom proxy`, it never
-compresses message history, injects tools, signs, discovers accounts
-or chooses an alternative destination. Use only a
+it does not modify request bodies. Only the optional local table profile
+can compact a tool result. This listener never injects tools, signs,
+discovers accounts or chooses an alternative destination. Use only a
 destination that should receive the callers' provider credentials.
 It accepts HTTPS or loopback HTTP, pins the origin and optional path
 prefix, rejects per-request overrides, rewrites Host to that origin, does
@@ -100,6 +100,58 @@ does not enable any rewrites. The environment equivalents are
   including limits, model normalization, cache metadata and beta
   unions. It does not prove equivalence for all header shapes, profile
   discovery, other modes or provider-side cache effects.
+
+### Optional local table subset
+
+```sh
+headroom native-proxy --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:8788 \
+  --compression --compression-mode tables-046
+```
+
+This port-specific mode requires an **explicit master switch** and a
+**literal loopback upstream**. It keeps off-mode admission, metadata and
+integrity guards. It is **not** an alias for native `live_zone`. Use a
+trusted local receiver that understands the quoted CSV-schema format:
+rewriting a tool result can change a model's answer even when its data
+is recoverable. It makes no additional network calls and stores no rows.
+
+- The only candidate is the final plain Chat tool result following at
+  most 32 plain text messages, a sole Responses `function_call_output`,
+  or a sole Anthropic user `tool_result` block. Only simple envelopes
+  are recognized, with `gpt-4o` (also the synthetic Messages fixture)
+  or `claude-3-5-sonnet-20241022` (Messages only). Unknown fields,
+  parallel Chat choices, frozen cache controls and user text do not
+  enter the table path. The previous metadata rules still apply.
+- The request limit for this transform is 192 KiB. The slot must hold
+  512 bytes to 128 KiB of compact or two-space pretty JSON in the
+  encoder's normal forms: two to 2,048 records, at most 16 identical
+  ordered column names, ASCII letters, digits or underscores in names,
+  signed 64-bit integers and control-free strings only. Keys are at most
+  64 bytes and string cells at most 4,096 bytes.
+- The port re-decodes the **actual JSON-quoted** table before accepting
+  it. Row order, keys, types and numeric spelling must round-trip. The
+  slot must shrink both in bytes and by the local token estimate. Input
+  formatting is not retained. Neither provider tokenization nor savings
+  on a live bill are established.
+
+After building the binaries below, run this separate offline comparison:
+
+```sh
+python3 -IB scripts/verify_tables_046.py \
+  --candidate "$port_target/debug/headroom" \
+  --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
+  --upstream "$PINNED_SOURCE"
+```
+
+It checks whole forwarded request bodies on all three routes. Of 55
+synthetic cases, the raw default preserves all 55 and 33 changed table
+bodies match native byte-for-byte. The optional profile matches 52/55
+native `live_zone` bodies overall. Three deliberate differences remain:
+a user prompt, an unrecoverable log summary and an explicit bypass on
+an unknown model. The latter also differs in off mode. All 18 additional
+negative cases retain their original tool strings. These bounded checks
+do not replace or relax the complete release gate.
 
 ## Reproduce the gate
 

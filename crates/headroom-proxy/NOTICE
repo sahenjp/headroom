@@ -27,3 +27,10 @@ crates/headroom-proxy/src/{proxy.rs,compression/mod.rs,cache_stabilization/
 {openai_cache_key,beta_sticky}.rs} and crates/headroom-core/src/auth_mode.rs
 (Apache-2.0). Changes preserve signed and ambiguous bytes, require explicit
 credential-scoped sessions and bound the local working set.
+
+src/fixed_tables.rs implements a limited, independently reversible table
+profile using v0.46.0's live-zone tool-slot and wire conventions from
+crates/headroom-core/src/transforms/live_zone.rs. The offline comparator
+in scripts/verify_tables_046.py adapts the synthetic row shape from
+crates/headroom-proxy/tests/integration_chat_completions.rs at the
+same revision (Apache-2.0), with local test data and additional controls.

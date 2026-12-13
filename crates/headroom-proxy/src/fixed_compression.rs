@@ -5,6 +5,9 @@
 // The off interceptor does not run a compressor. It still has a body admission
 // policy, Anthropic CLI model normalization and OpenAI cache metadata.
 
+#[path = "fixed_tables.rs"]
+mod fixed_tables;
+
 use super::{HeaderMap, Method};
 use axum::body::Bytes;
 use axum::http::HeaderValue;
@@ -27,6 +30,7 @@ pub enum Interceptor {
 pub(super) struct Policy {
     pub(super) max: usize,
     ceiling: usize,
+    pub(super) local_tables: bool,
     sessions: Option<Arc<Mutex<VecDeque<Session>>>>,
 }
 
@@ -50,6 +54,7 @@ impl Policy {
         Ok(Self {
             max,
             ceiling,
+            local_tables: false,
             sessions: beta_header_sticky.then(Default::default),
         })
     }
@@ -250,11 +255,13 @@ impl Policy {
                 }
             }
         };
+        let transformed =
+            self.local_tables && original.len() <= 196_608 && fixed_tables::apply(lane, &mut body);
         let model = body
             .get("model")
             .and_then(Value::as_str)
             .map(super::fixed_observability::RequestModel::new);
-        let bytes = if changed {
+        let bytes = if changed || transformed {
             match serde_json::to_vec(&body) {
                 Ok(wire) if wire.len() <= self.ceiling => Bytes::from(wire),
                 _ => return (original, None),
