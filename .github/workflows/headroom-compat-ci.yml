@@ -19,7 +19,9 @@ jobs:
          !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
            github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') &&
          !(github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
-           github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574') }}
+           github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574') &&
+         !(github.event.before == '2225913e4993e1c33438358e56de5ddbecd0c473' &&
+           github.event.head_commit.message == 'ci: trial SDK regression ab80f4d3 2225913e 587df574') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -7208,4 +7210,358 @@ jobs:
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
           [[ "$report" =~ ^SDK-NATIVE-046/1\ [a-z0-9:=\ ]+$ ]] || exit 2
+          printf '%s\n' "$report"
+
+  sdk_regress:
+    name: SDK / locked workspace and import guards (${{ matrix.rust }})
+    if: >-
+      github.event.before == '2225913e4993e1c33438358e56de5ddbecd0c473' &&
+      github.event.head_commit.message == 'ci: trial SDK regression ab80f4d3 2225913e 587df574'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+      REG_RUST: ${{ matrix.rust }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        rust: ["1.89.0", "1.100.1"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the exact SDK job shape
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          case "$REG_RUST" in 1.89.0|1.100.1) ;; *) exit 2;; esac
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Require exactly one workflow-only child; preserve the public product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
+          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
+          parent=2225913e4993e1c33438358e56de5ddbecd0c473
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial SDK regression ab80f4d3 2225913e 587df574'
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = a5ed0949ae3ce9544321545f0fd1144a97ad6e66
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 58dc4645cd228ba20e2a94d33fb151f188e397d5c5ffa700a69a15a2d9d0e262
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test "$(git rev-parse "$parent:$workflow")" = 1acc0460e3ffdf8f9f59cd7ceabc619feb6da8d1
+          test "$(git ls-tree HEAD -- "$workflow" | cut -d ' ' -f1)" = 100644
+          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum "$workflow"
+      - name: Require exact scratch, independent imports and all 803 locked tests
+        timeout-minutes: 34
+        run: |
+          set -euo pipefail
+          umask 022
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
+            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          rc=0
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            /usr/bin/timeout -k 70s 1850s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$setup" "$REG_RUST" 2>/dev/null <<'SDK_REGRESSION'
+          """Trial only. Use the deployed parent scratch and owner primitives without editing them."""
+          import hashlib, os, re, shutil, subprocess, sys, time
+          from pathlib import Path
+          from types import ModuleType
+
+          PARENT = "2225913e4993e1c33438358e56de5ddbecd0c473"
+          PRE = "58dc4645cd228ba20e2a94d33fb151f188e397d5c5ffa700a69a15a2d9d0e262"
+          WF = ".github/workflows/headroom-compat-ci.yml"
+          REVS = {
+              "1.89.0": ("29483883eed69d5fb4db01964cdf2af4d86e9cb2","c24e1064277fe51ab72011e2612e556ac56addf7"),
+              "1.100.1": ("20ddd01716a87c0fcf06ae4752d85a4abc15bcdf","3acc79c0c841844675bc53a605922dbfc441e750"),
+          }
+          OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
+          CLI = "cf34ed90a353bc94b65d391ed69eb6130574b6ad789bfcad7ac564f7220ee2cd"
+          EXTRA = {"expand_046::tests::exact_wire_and_numeric_tokens","expand_046::tests::byte_limits_and_framing"}
+          stage = "preflight"
+          owner = None
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def module(label,raw):
+              m = ModuleType(label)
+              exec(compile(raw,label,"exec"),m.__dict__)
+              return m
+
+          def sealed():
+              raw = subprocess.run(["/usr/bin/git","show",PARENT+":"+WF],check=True,timeout=15,
+                                   stdin=subprocess.DEVNULL,stdout=subprocess.PIPE).stdout
+              need(len(raw)==403412 and sha(raw)==PRE)
+              lines = raw.split(b"\n")
+              def body(begin,end,pin):
+                  need(lines.count(begin)==1)
+                  i = lines.index(begin)+1
+                  block = lines[i:lines.index(end,i)]
+                  need(block and all(not row or row.startswith(b" "*10) for row in block))
+                  content = b"".join(row[10:]+b"\n" for row in block)
+                  need(sha(content)==pin)
+                  return content
+              def literal(name,pin):
+                  return body(b"          : <<'"+name+b"'", b"          "+name, pin)
+              owner = body(b'            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "" 2>/dev/null <<\'SDK_CONTROLLER\'',
+                           b'          role = "calibrate"',
+                           "27cac5fa7cdd6c05ef148674ebc179d885691f84be3390556b399b5e0a28b793")
+              helpers = literal(b"SDK_BUILD","841d2329816ecc85184defa24c34a9b6605ca02d8e5f17695fdd94d545133938")
+              a = literal(b"SDK_PATCH_A","1afd6b4da1d031bff6a373095bec660c93d4d21f93ad84d5ed357e1168f84b52")
+              b = literal(b"SDK_PATCH_B","45e5cc55a0642aefd819016c1ec723af792823d7f4987785d9b1e3c4a1c8f75c")
+              return module("sdk_owner",owner),module("sdk_build",helpers),a+b
+
+          def names_pin(names):
+              return sha("".join(n+"\n" for n in sorted(names)).encode())
+
+          def validate(log):
+              # Each original name exactly once; no invented summary or replacement.
+              text = log.decode("utf-8")
+              summary = r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              tests = r"^test (.+) \.\.\. ok$"
+              groups,all_names,pos = [],[],0
+              for m in re.finditer(summary,text,re.M):
+                  names = re.findall(tests,text[pos:m.start()],re.M)
+                  need(len(names)==int(m[1]))
+                  groups.append(set(names))
+                  all_names.extend(names)
+                  pos = m.end()
+              need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
+              need(len(all_names)==len(set(all_names))==803)
+              cli, = [g for g in groups if g & EXTRA]
+              need(EXTRA<=cli and len(cli)==19 and names_pin(cli-EXTRA)==CLI)
+              kept = set(all_names)-EXTRA
+              need(len(kept)==801 and names_pin(kept)==OLD)
+              # Re-run the original locked graph helper's two historical subset seals too.
+              prefix = "transforms::text_crusher::"
+              added = {"tests::"+n for n in (
+                  "short_segments_are_penalized_but_never_merged",
+                  "cjk_release_capture_preserves_selection_and_all_counts",
+                  "dense_dispatch_is_based_on_content_not_the_query",
+                  "dense_limits_and_retrieval_markers_precede_segmentation",
+                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
+                  "dense_sparse_lines_and_exact_byte_limits",
+                  "dense_segment_limit_includes_sparse_fallback_pieces",
+              )}|{"dense::reference_unicode::tests::"+n for n in (
+                  "native_profile_is_transparent","reference_casing_and_word_properties")}
+              kept = kept-{prefix+n for n in added}
+              need(len(kept)==792 and names_pin(kept)==
+                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
+              # The former private helper merged short segments. Its replacement must not.
+              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
+              need(names_pin(prior)==
+                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
+              return len(groups),len(all_names),names_pin(all_names)
+
+          IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
+          import importlib, os, sys
+          from pathlib import Path
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def guard(event, args):
+              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec")) or event in {
+                      "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
+                  denied.append(event)
+                  raise PermissionError()
+
+          def module(name):
+              m = importlib.import_module(name)
+              need(Path(m.__file__).resolve(strict=True) == root / (name + ".py"))
+              return m
+
+          def optional():
+              c = module("headroom_codec")
+              need(callable(c.bind_cli) and not hasattr(c, "expand_compacted"))
+              need(c.__all__ == ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"])
+              return c
+
+          def defaults():
+              old = module("headroom_rust_compat")
+              local = module("headroom_local")
+              names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
+              exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
+              need(all(map(callable, exports)))
+              for target in (old, local):
+                  need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
+              need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
+              try:
+                  importlib.import_module("headroom_rust_sdk")
+              except RuntimeError as error:
+                  need(str(error) == "use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
+              else:
+                  raise ValueError()
+              return (old, local, *exports)
+
+          _, path, order = sys.argv
+          root = Path(path)
+          need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__)
+          need(sys.version_info[:3] == (3,12,3) and not os.environ.get("HEADROOM_OFFLINE"))
+          need(root.resolve(strict=True) == root and root.is_dir() and order in ("default","optional"))
+          need(not any(k.startswith("headroom") for k in sys.modules))
+          denied = []
+          sys.addaudithook(guard)
+          sys.path.insert(0, str(root))
+          start = (sys.path[:], dict(os.environ), os.getcwd())
+          if order == "default":
+              first = defaults()
+              need("headroom_codec" not in sys.modules)
+              codec = optional()
+          else:
+              codec = optional()
+              need(not any(k.startswith("headroom") and k != "headroom_codec" for k in sys.modules))
+              first = defaults()
+          need(optional() is codec)
+          need(all(x is y for x,y in zip(first,defaults(),strict=True)))
+          need(not any(k == "headroom" or k.startswith("headroom.") for k in sys.modules))
+          need("headroom_rust_sdk" not in sys.modules and not denied)
+          need(start == (sys.path, dict(os.environ), os.getcwd()))
+          print("import046:" + order)
+          '''
+
+          def work(roots,transport,end):
+              global stage
+              need(transport is None and b.W==Path.cwd() and b.S==owner.S and b.D==owner.D)
+              need(Path(sys.executable)==b.PY and os.getuid()!=0 and shutil.disk_usage(b.T).free>=10*1024**3)
+              need(not os.path.lexists(b.W/"target") and not list(b.D.iterdir()))
+              roots.both()
+              b.roots = roots
+              b.TOOL = b.S/"rustup/toolchains"/(rust+"-x86_64-unknown-linux-gnu")
+              b.BIN = b.TOOL/"bin"
+              for d in (b.S/"home",b.S/"bootstrap",b.S/"tmp",b.R):
+                  d.mkdir(mode=0o700)
+              stage = "scratch"
+              b.checked(commit,True)
+              old = b.source(False)
+              need(encoded.count(b"\n=ctx=\n")==4)
+              data = encoded.replace(b"\n=ctx=\n",b"\n \n")
+              need(len(data)==24666 and sha(data)==b.PATCH)
+              patch = b.S/"codec.patch"
+              with patch.open("xb") as f:
+                  f.write(data)
+              for flags in (["--check"],[]):
+                  need(b.digest(patch)==b.PATCH)
+                  b.invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
+              updated = b.source()
+              need(old.keys()<=updated.keys() and len(old)==300 and len(updated)==303)
+              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in b.CHANGES.items()})
+
+              stage = "imports"
+              need(sha(IMPORTS.encode())=="8a702b515d33f3b3d57048126ab859f4d8cc54f364a13a8d2000842fd70d540f")
+              orders = ("default","optional")
+              for order in orders:
+                  out = b.invoke(b.PY,"-IBS","-c",IMPORTS,b.R/"adapters/python-compat",order,
+                                 cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8"},timeout=15,collect=True)
+                  need(out==("import046:"+order+"\n").encode())
+              b.source()
+
+              stage = "compiler"
+              need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
+              b.invoke(setup,"toolchain","install",rust,"--profile","minimal","--no-self-update",timeout=150,
+                       cwd=b.S,env=dict(PATH="/usr/bin:/bin",HOME=str(b.S/"home"),LANG="C.UTF-8",
+                                        RUSTUP_HOME=str(b.S/"rustup"),CARGO_HOME=str(b.S/"bootstrap")))
+              need(b.TOOL.resolve(strict=True)==b.TOOL)
+              for name,revision in zip(("rustc","cargo"),REVS[rust],strict=True):
+                  exe = b.BIN/name
+                  need(exe.resolve(strict=True)==exe and os.access(exe,os.X_OK))
+                  lines = b.invoke(exe,"-Vv",collect=True).decode().splitlines()
+                  need(lines[0].startswith(name+" "+rust+" (") and "commit-hash: "+revision in lines
+                       and "host: x86_64-unknown-linux-gnu" in lines)
+
+              stage = "locked-graph"
+              probe = b.S/"graph"
+              shutil.copytree(b.R,probe,symlinks=True,copy_function=shutil.copy)
+              b.source(base=probe)
+              b.clean(probe)
+              b.invoke(b.PY,"-IBS",probe/".github/ci/verify_dense_cargo_046.py","prepare",rust,b.D,b.BIN,
+                       timeout=840,cwd=probe)
+              b.source(base=probe,built=True)
+              b.source()
+              need(not os.path.lexists(b.R/"target"))
+              stage = "workspace"
+              need(end-time.monotonic()>490)
+              log = b.invoke(b.BIN/"cargo","test","--locked","--offline","--workspace","--no-fail-fast",
+                             env=b.clean()|{"TMPDIR":str(b.S/"tmp")},timeout=480,collect=True)
+              stage = "names"
+              suites,count,digest = validate(log)
+              stage = "post"
+              b.source(built=True)
+              b.checked(commit)
+              roots.both()
+              return ":".join(("sdkreg046",rust,commit,b.TREE,b.PATCH,b.LOCK,*REVS[rust],
+                               str(suites),str(count),digest,OLD,CLI,str(len(orders)),sha(IMPORTS.encode())))
+
+          try:
+              _, commit, setup_text, rust = sys.argv
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+              need(sys.version_info[:3]==(3,12,3) and rust in REVS and re.fullmatch("[0-9a-f]{40}",commit))
+              setup = Path(setup_text)
+              owner,b,encoded = sealed()
+              owner.cleanup_error = None
+              report = owner.guarded("calibrate",None,work)
+              need(len(report)<1024 and re.fullmatch(r"sdkreg046:[0-9a-f:.]+",report))
+          except BaseException:
+              label = getattr(owner,"cleanup_error",None) or stage
+              if label not in ("preflight","scratch","imports","compiler","locked-graph","workspace",
+                               "names","post","local-cleanup","transport-cleanup"):
+                  label = "invalid"
+              print("SDK regression stopped:"+label)
+              sys.exit(2)
+          print(report)
+          SDK_REGRESSION
+          ) || rc=$?
+          if [[ "$rc" != 0 ]]; then
+            if [[ "$report" =~ ^SDK\ regression\ stopped:[a-z-]+$ ]]; then
+              printf '%s\n' "$report"
+            else
+              echo 'SDK regression guard failed'
+            fi
+            exit 2
+          fi
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
+            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          done
+          [[ "$report" =~ ^sdkreg046:[0-9a-f:.]+$ ]] || exit 2
           printf '%s\n' "$report"
