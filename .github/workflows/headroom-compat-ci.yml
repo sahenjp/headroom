@@ -198,13 +198,23 @@ jobs:
                   item = json.loads(line)
                   if (item.get("reason") == "compiler-artifact"
                           and item["target"]["name"] == "headroom-bedrock-native"
-                          and item["profile"]["test"] and item.get("executable")):
+                          and item["profile"]["test"] is True and item.get("executable")):
+                      adapter = project / "adapters/bedrock-native"
+                      require(item["target"]["kind"] == ["bin"], "Unexpected test target kind")
+                      require(item["target"]["src_path"] == str(adapter / "src/main.rs"),
+                              "Unexpected adapter test source")
+                      require(item.get("manifest_path") == str(adapter / "Cargo.toml"),
+                              "Unexpected adapter manifest")
+                      require(item["executable"] in item["filenames"], "Unlisted test executable")
                       candidates.append(P(item["executable"]))
               require(len(candidates) == 1, "Expected one adapter test executable")
               test = candidates[0]
-              require(regular(test, target / "debug/deps")
-                      and re.fullmatch(r"headroom_bedrock_native-[0-9a-f]+", test.name),
-                      "Invalid test executable")
+              # Cargo 1.100 changed its internal layout. Trust the exact compiler
+              # artifact identity above, confined to this fresh, private target only.
+              require(regular(test, target), "Invalid adapter test file")
+              with test.open("rb") as f:
+                  require(f.read(4) == b"\x7fELF", "Unexpected adapter executable format")
+              print("Verified exact adapter test target from Cargo JSON")
               hashes = {"headroom": digest(cli), "adapter_tests": digest(test)}
               with tempfile.TemporaryDirectory() as tmp:
                   env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "LANG": "C"}
@@ -266,7 +276,7 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' 'f63f046af357420bb15ff774a8bfab70478cffb8366b1787cc899cc70bb160f0' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '4492270c01009ad0277a19b8dd5460d10ce6c4679ba251fc061b877f1dedb02f' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
