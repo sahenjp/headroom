@@ -31,7 +31,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: never
-      PRODUCT_TREE: "eb581f7f2ea6122d124a1c24bfd790e0a17af4a2"
+      PRODUCT_TREE: "7c4cc47968be0899e09c9b29914c6e859592b80b"
       RUNTIME_TREE: "9df65108e1d2cc93328747d15ec927c45e8e480c"
     defaults:
       run:
@@ -69,7 +69,7 @@ jobs:
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "eb581f7f2ea6122d124a1c24bfd790e0a17af4a2"
+          test "$source_tree" = "7c4cc47968be0899e09c9b29914c6e859592b80b"
           git diff --quiet HEAD --
           test "$PRODUCT_TREE" = "$source_tree"
           echo "source_tree=$source_tree"
@@ -77,11 +77,11 @@ jobs:
             echo "Calibration only. Historical pricing and MCP SDK 2.3.0 are pinned to a prior CLI and not tested in this run."
           fi
           sha256sum --check --strict <<'SHA256'
-          31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81  Cargo.lock
+          85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
-          32bac323d51b93bd4279af7e60a6397c47d56f7cafe76cee5049ad149447f3dc  .github/ci/strict_native_046.py
+          cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329  .github/ci/strict_native_046.py
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
-          9c7750abd3f58adc7c773aca6db1bd912f7a4bfadb5bb5b3d8a5ce9eb381fe31  .github/ci/verify_text_crusher_bridge_046.py
+          09daf7ec000a2922529bc20647e6e45ccd153b49e5aa4d73557366b596311e84  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
           4c73affb009470ff70e85ba425d87a14bb70eed21830c4084237caf83ee97106  .github/ci/verify_pricing_046.py
@@ -96,9 +96,9 @@ jobs:
           a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f  .github/ci/icu046-git/Cargo.toml
           98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce  .github/ci/verify_icu046_git.py
           8ffa037dca256e881a484d98c566b05e4cd69f5a75aca5eccd957b72a23b6017  .github/ci/dense_046.rs
-          6a0fab12b63ccb28a5c19c4a34a245a2081b1ffade36ab59366257365388002d  .github/ci/verify_dense_cargo_046.py
-          6fc8e04ae817f450aa85ed19316fb59f67f59aa5e55a4683998eb256c24fe56d  .github/ci/verify_dense_raw_046.py
-          38d623e311702aa18b667e21a10d1bec48ea5e6e88fde8c78177093fd6628607  .github/ci/verify_dense_routes_046.py
+          aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43  .github/ci/verify_dense_cargo_046.py
+          4014b025ac199e4a1789684d35504532ce4a5135fff35c88dcacbcaec67974bf  .github/ci/verify_dense_raw_046.py
+          a911c1fe7958678d6f6341b29d45c4f9eed8beb936a534f09e69b711f93315d9  .github/ci/verify_dense_routes_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -178,8 +178,8 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "eb581f7f2ea6122d124a1c24bfd790e0a17af4a2"
-          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81"
+          test "$source_tree" = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
           """Isolated Bedrock harness, process startup and standard-library SDK checks."""
@@ -205,7 +205,7 @@ jobs:
               "messages::tests::invoke_json::cli_first_frame_before_corrupt_tail_and_binary_identity",
           }
           LOCK = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
-          WORKSPACE_LOCK = "31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81"
+          WORKSPACE_LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
 
 
           def require(ok, label):
@@ -470,7 +470,7 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' '0e2f18230871e99938f1266cf6877a1dc81427a52f9c76c42770d6b7e58b58a2' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
@@ -536,7 +536,7 @@ jobs:
           done
           git diff --quiet HEAD --
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
-          printf '%s  %s\n' '0e2f18230871e99938f1266cf6877a1dc81427a52f9c76c42770d6b7e58b58a2' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" "$RUSTUP_TOOLCHAIN" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json
@@ -659,7 +659,7 @@ jobs:
               else:  # ldd reports "statically linked" for dependency-free extensions.
                   files[dest] = path
           routes = ".github/ci/verify_dense_routes_046.py"
-          require(digest(root/routes)=="38d623e311702aa18b667e21a10d1bec48ea5e6e88fde8c78177093fd6628607",
+          require(digest(root/routes)=="a911c1fe7958678d6f6341b29d45c4f9eed8beb936a534f09e69b711f93315d9",
                   "Wrong route verifier")
           tracked = subprocess.check_output(["git", "ls-files", "--", src, check, routes, "Cargo.lock",
                                              "adapters/text-crusher-046", "scripts/verify_proxy_046.py"],
@@ -931,7 +931,7 @@ jobs:
             cargo fetch --locked
             cargo build --locked --offline -p headroom-proxy --bin headroom-proxy
           )
-          printf '%s  %s\n' 0e2f18230871e99938f1266cf6877a1dc81427a52f9c76c42770d6b7e58b58a2 \
+          printf '%s  %s\n' 213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179 \
             "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" <<'PY'
           """Compare two independently pinned clients against one historical binary."""
@@ -1079,7 +1079,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --quiet HEAD --
           setup="$RUNNER_TEMP/mcp-sdk-230"
-          printf '%s  %s\n' 0e2f18230871e99938f1266cf6877a1dc81427a52f9c76c42770d6b7e58b58a2 \
+          printf '%s  %s\n' 213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179 \
             "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict --status
           printf '%s  %s\n' 071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8 \
             .github/ci/run_mcp_sdk_230.py | sha256sum --check --strict --status
@@ -1206,6 +1206,7 @@ jobs:
             if [[ "$PRODUCT_TREE" != "$RUNTIME_TREE" ]]; then
               echo '[Previous CLI checks](https://github.com/sahenjp/headroom/actions/runs/49147027895) only: pricing and MCP SDK are not recalibrated by this build.'
             fi
+            echo '[First dense trial](https://github.com/sahenjp/headroom/actions/runs/49150316839) stopped during locked dependency fetch before either compiler built this candidate.'
             echo 'Prior-lock controls are separate from the default product and unflagged route checks.'
             echo '[Previous native comparison](https://github.com/sahenjp/headroom/actions/runs/49133076301) exited 2: three checks errored. This run does not establish compatibility.'
             if [[ -s "$RUNNER_TEMP/headroom-tests.log" ]]; then

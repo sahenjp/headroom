@@ -6,8 +6,8 @@ import json, re, sys, tomllib
 
 ROOT = Path.cwd()
 CI = ROOT/".github/ci"
-LOCK = "31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81"
-PRODUCT = "eb581f7f2ea6122d124a1c24bfd790e0a17af4a2"
+LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
+PRODUCT = "7c4cc47968be0899e09c9b29914c6e859592b80b"
 GIT = "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce"
 HELPER = "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b"
 phase = "inputs"
@@ -25,6 +25,42 @@ def load(name, pin):
     exec(compile(raw,str(file),"exec"),module.__dict__)
     return module
 
+def project_and_reverse(old, git, raw, rows):
+    # Cargo's lock for the prior 46-node co-link pilot is independently pinned.
+    # Project only for a byte comparison. Neither projection is used by cargo.
+    chunks = raw.decode().split("[[package]]")
+    selected = [chunks[0]]
+    inverse = [chunks[0]]
+    required = {
+        "potential_utf": ("serde_core","writeable"),
+        "tinystr": ("serde_core",),
+        "zerotrie": ("zerovec",),
+        "zerovec": ("serde",),
+    }
+    for block,pkg in zip(chunks[1:],rows,strict=True):
+        n,v,s = pkg["name"],pkg["version"],pkg.get("source")
+        if s==git.SOURCE or (s==old.REGISTRY and n in old.VENDOR and v==old.VENDOR[n][0]):
+            # Only one syn version is selected by the pilot.
+            selected.append(block.replace(' "syn 3.0.9",\n',' "syn",\n'))
+        if n in required:
+            check(s==old.REGISTRY and v==old.VENDOR[n][0])
+            for name in required.pop(n):
+                line = f' "{name}",\n'
+                check(block.count(line)==1 and pkg["dependencies"].count(name)==1)
+                block = block.replace(line,"",1)
+        inverse.append(block)
+    check(not required and len(selected)==46)
+    before = "[[package]]".join(inverse)
+    check(old.digest(before.encode())=="31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81")
+    selected.insert(2,'\nname = "cjk046-proof"\nversion = "0.0.0"\ndependencies = [\n'
+                      ' "icu_segmenter",\n "idna",\n "regex",\n]\n\n')
+    projection = "[[package]]".join(selected).removesuffix("\n").encode()
+    check(old.digest(projection)==git.GIT_LOCK)
+    line = f'source = "{git.SOURCE}"\n'.encode()
+    check(projection.count(line)==7 and old.digest(projection.replace(line,b""))==git.PILOT_LOCK)
+    print("Five registry edges; projected Git:",git.GIT_LOCK,"path:",git.PILOT_LOCK,flush=True)
+    return inverse
+
 def lock_audit(old, git, work):
     raw = old.read(ROOT/"Cargo.lock")
     check(old.digest(raw)==LOCK)
@@ -40,7 +76,7 @@ def lock_audit(old, git, work):
     manifest = tomllib.loads(old.read(ROOT/"Cargo.toml").decode())
     check(manifest["patch"]=={git.URL:{n:"="+old.VENDOR[n][0] for n in git.PATCHES}})
     # Reconstruct a separate, byte-identical prior lock, never a fallback for the product.
-    blocks = raw.decode().split("[[package]]")
+    blocks = project_and_reverse(old,git,raw,rows)
     previous = "[[package]]".join(b for b in blocks if git.SOURCE not in b)
     check(previous.count(' "icu_segmenter",\n')==1)
     previous = previous.replace(' "icu_segmenter",\n',"")
@@ -165,11 +201,14 @@ def main():
     if action=="prepare":
         phase = "lock"
         ids,rows = lock_audit(old,git,work)
-        phase = "pinned_fetch"
         fetch = env.copy()
         del fetch["CARGO_NET_OFFLINE"]
-        for path in (ROOT,old.ADAPTER):
+        for path,label,pin in ((ROOT,"root",LOCK),(old.ADAPTER,"adapter",old.ADAPTER_LOCK)):
+            phase = "pinned_fetch_"+label
+            print("Locked fetch:",label,pin,flush=True)
+            old.locked(path/"Cargo.lock",pin)
             git.run(["cargo","fetch","--locked","--manifest-path",str(path/"Cargo.toml")],fetch,ROOT,timeout=360)
+            old.locked(path/"Cargo.lock",pin)
         phase = "checkout"
         bases = source_check(old,git,work,env,rows)
         phase = "frozen_metadata"
