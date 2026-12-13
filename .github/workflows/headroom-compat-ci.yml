@@ -16,8 +16,8 @@ jobs:
     if: >-
       ${{ !(github.event.before == 'd763ecd597cf738173614d166c91b8cc30ff101d' &&
             github.event.head_commit.message == 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179') &&
-         !(github.event.before == 'eafa668eb3e5c0514807e3e71804682129e84c04' &&
-           github.event.head_commit.message == 'ci: trial isolated release AB 5e783ee 7c4cc479 eafa668e v2') }}
+         !(github.event.before == '96d3385a60c0c8f57087d1a6d50767676037dd5c' &&
+           github.event.head_commit.message == 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -3922,8 +3922,8 @@ jobs:
   normal-ab:
     name: Release-profile default CJK, isolated paired screen (not a release)
     if: >-
-      github.event.before == 'eafa668eb3e5c0514807e3e71804682129e84c04' &&
-      github.event.head_commit.message == 'ci: trial isolated release AB 5e783ee 7c4cc479 eafa668e v2'
+      github.event.before == '96d3385a60c0c8f57087d1a6d50767676037dd5c' &&
+      github.event.head_commit.message == 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -3972,15 +3972,15 @@ jobs:
       - name: Bind one workflow-only child to the two approved products
         run: |
           set -euo pipefail
-          parent=eafa668eb3e5c0514807e3e71804682129e84c04
+          parent=96d3385a60c0c8f57087d1a6d50767676037dd5c
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git -C A rev-parse HEAD)" = 5e783ee79e914b9a3dc15c1a9271cd7a4e10ce8b
           test "$(git -C A rev-parse HEAD^{tree})" = 9df65108e1d2cc93328747d15ec927c45e8e480c
           test "$(git -C B rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C B show -s --format=%B HEAD)" = 'ci: trial isolated release AB 5e783ee 7c4cc479 eafa668e v2'
+          test "$(git -C B show -s --format=%B HEAD)" = 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a'
           test "$(git -C B show -s --format=%P HEAD)" = "$parent"
           test "$(git -C B diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git -C B show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 08dafb596814b53e14a8a241a3ea08c38432817676f317aa9e4286d9be44f7b5
+          test "$(git -C B show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a4b77b75797dfafa01939483355310e54d195c5e05543a3959b272840f566ecc
           test "$(git -C B ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git -C B mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git -C A status --porcelain --untracked-files=all)"
           test -z "$(git -C B status --porcelain --untracked-files=all)"
@@ -4375,9 +4375,9 @@ jobs:
           M = 1<<20
           T = "x86_64-unknown-linux-gnu"
           PY = P("/usr/bin/python3.12")
-          TRIAL = "eafa668eb3e5c0514807e3e71804682129e84c04"
+          TRIAL = "96d3385a60c0c8f57087d1a6d50767676037dd5c"
           WF = ".github/workflows/headroom-compat-ci.yml"
-          PRE = "08dafb596814b53e14a8a241a3ea08c38432817676f317aa9e4286d9be44f7b5"
+          PRE = "a4b77b75797dfafa01939483355310e54d195c5e05543a3959b272840f566ecc"
           BASE = "5e783ee79e914b9a3dc15c1a9271cd7a4e10ce8b"
           TREES = dict(A="9df65108e1d2cc93328747d15ec927c45e8e480c",
                        B="7c4cc47968be0899e09c9b29914c6e859592b80b",
@@ -4416,6 +4416,43 @@ jobs:
                       GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1")
           stage_files = {}
           hashes = {}
+
+          # Oracle only. No command text, paths, raw process output or exception strings.
+          evidence = {"point":"entry","check":"initial"}
+          def mark(check,**values):
+              prev = evidence["check"]
+              if stage=="oracle":
+                  evidence.update(check=check,**values)
+              return prev
+
+          def point(name,**values):
+              mark("gate",point=name,**values)
+
+          def stopped(error):
+              if stage=="oracle":
+                  points = (
+                      "probe_file readelf elf_header elf_paths elf_libs probe_copy target_create "
+                      "compiler_check source_before cargo cargo_json cargo_finish core_row core_manifest "
+                      "core_features core_rlib icu_features artifact_paths artifact_digests core_count "
+                      "core_hash abi_hash driver_source rustc_link core_after source_after target_erase "
+                      "environment cache_erase entry core_path").split()
+                  checks = (
+                      "gate space free_threshold du_target spawn command_time pipe output_limit command_exit "
+                      "command_ok row_count profile features alarm initial du_total signal").split()
+                  report = {k:evidence[k] if evidence[k] in allowed else "other"
+                            for k,allowed in (("point",points),("check",checks))}
+                  for k in ("free_mib","delta_mib","du_mib","du_rc","exit","out_bytes","units","rows","libs","needed"):
+                      n = evidence.get(k)
+                      if type(n) is int and -2147483648<=n<=2147483647:
+                          report[k] = n
+                  for k in ("coreO","abiO","official-probe"):
+                      if re.fullmatch("[0-9a-f]{64}",hashes.get(k,"")):
+                          report[k] = hashes[k]
+                  report["kind"] = ("timeout" if isinstance(error,sp.TimeoutExpired) else
+                                    "interrupt" if isinstance(error,KeyboardInterrupt) else
+                                    "io" if isinstance(error,OSError) else "check")
+                  line = json.dumps(report,sort_keys=True,separators=(",",":"))
+                  print("Oracle diagnostic:",line if len(line)<=768 else "other")
 
           def need(ok):
               if not ok:
@@ -4465,24 +4502,31 @@ jobs:
               budget(True)
 
           def budget(full=False):
+              previous = mark("space")
               identity(tmp)
               free = shutil.disk_usage(tmp).free
+              mark("free_threshold",free_mib=free//M,delta_mib=(initial-free)//M)
               need(free>=3*G and initial-free<=8*G and time.monotonic()<deadline)
               if full:
                   paths = [tmp] if target is None else [target,tmp]
                   for d,cap in zip(paths,([8] if target is None else [4,8]),strict=True):
+                      mark("du_target" if d==target else "du_total")
                       identity(d)
                       for _ in range(2):
                           s = sp.run(["/usr/bin/du","-sx","-B1",d],env=base,stdin=sp.DEVNULL,timeout=12,
                                      stdout=sp.PIPE,stderr=sp.DEVNULL)
+                          if stage=="oracle":
+                              mark(evidence["check"],du_rc=s.returncode,du_mib=int(s.stdout.split(b"\t")[0])//M)
                           need(int(s.stdout.split(b"\t")[0])<=cap*G)
                           if s.returncode==0:
                               break
                       need(s.returncode==0)
+              mark(previous)
 
           def execute(*args,cwd=tmp,env=base,seconds=30,cap=65536,stdin=sp.DEVNULL):
               end = min(time.monotonic()+seconds,deadline)
               budget()
+              mark("spawn")
               with selectors.DefaultSelector() as sel, sp.Popen(args,env=env,cwd=cwd,stdin=stdin,
                       stdout=sp.PIPE,stderr=sp.DEVNULL,start_new_session=True) as p:
                   try:
@@ -4491,7 +4535,9 @@ jobs:
                       next_scan = time.monotonic()+3
                       while True:
                           now = time.monotonic()
+                          mark("command_time")
                           need(now<end)
+                          mark("pipe")
                           budget(now>=next_scan)
                           if now>=next_scan:
                               next_scan = time.monotonic()+3
@@ -4501,9 +4547,17 @@ jobs:
                           if not data:
                               break
                           out.extend(data)
+                          if len(out)>cap:
+                              mark("output_limit",out_bytes=len(out))
                           need(len(out)<=cap)
+                      mark("command_exit",out_bytes=len(out))
                       need(p.wait(timeout=end-time.monotonic())==0)
+                      mark("command_ok")
                       return bytes(out)
+                  except BaseException:
+                      if stage=="oracle" and type(p.returncode) is int:
+                          evidence["exit"] = p.returncode
+                      raise
                   finally:
                       if p.poll() is None:
                           os.killpg(p.pid,signal.SIGKILL)
@@ -4766,7 +4820,7 @@ jobs:
               need(identity_before==snapshot(src,keys))
 
           PY
-          echo 'b4f590deae618b71c0ff27baa152ecb5285c333f8ade04e1e592bc666298731f  host.py' | (cd "$tmp" && sha256sum --check --status --strict)
+          echo '25072222a1221037fc789499d19ebbf1b1bd700608fdddc7f89ff7dff8b6aaad  host.py' | (cd "$tmp" && sha256sum --check --status --strict)
       - name: Prepare sealed release screen 3 of 3
         run: |
           set -euo pipefail
@@ -4774,16 +4828,22 @@ jobs:
           test -f "$tmp/host.py" && test ! -L "$tmp/host.py" || exit 2
           cat >> "$tmp/host.py" <<'PY'
           def add_binary(name,p):
+              point("probe_file")
               need(p.stat().st_size<=96*M and os.access(p,os.X_OK))
+              point("readelf")
               elf = execute("/usr/bin/readelf","-W","-h","-l","-d",p,cap=128*1024).decode("ascii")
+              point("elf_header")
               need(re.search(r"Class:\s+ELF64",elf) and re.search(r"Machine:\s+Advanced Micro Devices X86-64",elf))
               need(re.findall(r"\[Requesting program interpreter: ([^]]+)\]",elf)==["/lib64/ld-linux-x86-64.so.2"])
+              point("elf_paths")
               need(not any("("+tag+")" in elf for tag in ("RPATH","RUNPATH","FILTER","AUXILIARY","AUDIT","DEPAUDIT")))
               dep = re.findall(r"\(NEEDED\)\s+Shared library: \[([^]]+)\]",elf)
               allowed = {"libc.so.6","libgcc_s.so.1","libm.so.6","ld-linux-x86-64.so.2"}
               if name=="official-probe":
                   allowed.add("libstdc++.so.6")
+              point("elf_libs",needed=len(dep))
               need(len(dep)==elf.count("(NEEDED)")==len(set(dep)) and "libc.so.6" in dep and set(dep)<=allowed)
+              point("probe_copy")
               hashes[name] = digest(p)
               file = tmp/name
               need(not os.path.lexists(file))
@@ -4794,10 +4854,13 @@ jobs:
           def build(k,env):
               global target
               oracle = k=="O"
+              point("target_create")
               target = make(tmp/("oracle" if oracle else "target"+k))
               repo = root[k]
+              point("compiler_check")
               for name in REVS:
                   seal(tools/name,hashes[name])
+              point("source_before")
               source(k)
               if oracle:
                   flags = ["--frozen","--lib","-p","headroom-core","--target-dir",str(target)]
@@ -4805,28 +4868,40 @@ jobs:
               else:
                   flags = ["--release","--locked","--offline","-p","headroom-cli","--bin","headroom"]
                   env = env|dict(CARGO_TARGET_DIR=str(target))
+              point("cargo")
               stream = execute(tools/"cargo","build",*flags,"--message-format=json-render-diagnostics",
                                env=env,cwd=repo,seconds=480 if oracle else 1000,cap=16*M)
               budget(True)
+              point("cargo_json")
               rows = [json.loads(l) for l in stream.splitlines()]
+              point("cargo_finish",rows=len(rows))
               need(rows[-1]==dict(reason="build-finished",success=True))
               units = [r for r in rows if r["reason"]=="compiler-artifact"]
               def unit(name):
+                  mark("row_count")
                   r, = [r for r in units if r["target"]["name"]==name]
+                  mark("profile")
                   need(not r["fresh"] and not r["profile"]["test"])
+                  mark("features")
                   if not oracle:
                       need(r["profile"]["opt_level"]=="3" and not r["profile"]["debug_assertions"])
                   return r
+              point("core_row",units=len(units))
               row = unit("headroom_core")
               src = repo/"crates/headroom-core"
+              point("core_manifest")
               need(row["manifest_path"]==str(src/"Cargo.toml") and row["target"]["src_path"]==str(src/"src/lib.rs"))
+              point("core_features")
               need(row["target"]["kind"]==["lib"] and row["features"]==(["default","ml"] if oracle else []))
+              point("core_rlib")
               lib, = [P(p) for p in row["filenames"] if p.endswith(".rlib")]
               if k=="A":
                   need(not any(r["target"]["name"]=="icu_segmenter" for r in units))
               else:
+                  point("icu_features")
                   need(set(unit("icu_segmenter")["features"])==(
                        {"compiled_data","default","auto","lstm"} if oracle else {"compiled_data"}))
+              point("artifact_paths")
               libraries = {}
               paths = set()
               for r in units:
@@ -4836,12 +4911,16 @@ jobs:
                           need(key not in libraries and not r["profile"]["test"])
                           libraries[key] = digest(p)
                           paths.add(p.parent)
+              point("artifact_digests",libs=len(libraries))
               hashes["core"+k] = digest(lib)
               hashes["abi"+k] = sha(json.dumps(libraries,separators=(",",":"),sort_keys=True).encode())
               need(paths and lib.is_relative_to(target))
               if oracle:
+                  point("core_count" if len(libraries)!=273 else "core_path")
                   need(len(libraries)==273 and lib==target/"debug/libheadroom_core.rlib")
+                  point("core_hash")
                   need(hashes["coreO"]=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
+                  point("abi_hash")
                   need(hashes["abiO"]=="30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053")
               else:
                   key = lib.relative_to(target).as_posix()
@@ -4856,15 +4935,20 @@ jobs:
                   need(cli["manifest_path"]==str(src/"Cargo.toml") and cli["target"]["src_path"]==str(src/"src/main.rs"))
                   need(cli["target"]["kind"]==["bin"] and cli["executable"]==str(exe) and cli["filenames"]==[str(exe)])
                   add_binary("headroom"+k,exe)
+              point("driver_source")
               seal(tmp/"dense.rs",DRIVER)
               out = target/"probe"
               opt = [] if oracle else ["-C","lto=fat","-C","opt-level=3","-C","codegen-units=1"]
+              point("rustc_link")
               execute(tools/"rustc","--edition=2021",tmp/"dense.rs","--extern","headroom_core="+str(lib),
                       *("-Ldependency="+str(p) for p in sorted(paths)),*opt,"-o",out,env=env,seconds=110)
               add_binary("official-probe" if oracle else "probe"+k,out)
+              point("core_after")
               seal(lib,hashes["core"+k])
+              point("source_after")
               source(k)
               budget(True)
+              point("target_erase")
               erase(target)
               target = None
 
@@ -5117,7 +5201,9 @@ jobs:
               budget(True)
               # The stock dev oracle consumes part of A's 18 minutes, never extra time.
               change("oracle",1080)
+              point("environment")
               build("O",clean(root["O"],tmp))
+              point("cache_erase")
               erase(tmp/"cargo-home")
               stage = "build-A"
               arm("A",frozen)
@@ -5155,6 +5241,7 @@ jobs:
               if guarding and sig in (signal.SIGTERM,signal.SIGINT):
                   interrupted = True
                   return
+              mark("alarm" if sig==signal.SIGALRM else "signal")
               raise KeyboardInterrupt()
 
           if __name__=="__main__":
@@ -5167,6 +5254,9 @@ jobs:
                       result,status = main()
                   finally:
                       protect_cleanup()
+                      oldstage = stage
+                      if stage=="oracle":
+                          stage = "oracle-scratch-erase"
                       if tmp in dirs:
                           identity(tmp)
                           need(tmp.parent==P(sys.argv[1]) and tmp.name=="phase-a" and shutil.rmtree.avoids_symlink_attacks)
@@ -5177,8 +5267,10 @@ jobs:
                               os.close(fd)
                           need(not os.path.lexists(tmp))
                       need(not interrupted)
-              except BaseException:
+                      stage = oldstage
+              except BaseException as error:
                   print("Release screen stopped:",stage)
+                  stopped(error)
                   sys.exit(2)
               print(result.decode("ascii"))
               sys.exit(status)
@@ -5192,7 +5284,7 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          a6e62838ad939793b896bbd3d10095da76fa1b29c318efd7546987a63dc82f91  host.py
+          5c7e226a0ea8d09299620045062f75ad07950968ca796dc3e694a49baa7d7a17  host.py
           168b94d4410bcba635ef64989d0a9099c790aa0bb8603e33de77a5fadb2507e2  bench.py
           SHA
           )
