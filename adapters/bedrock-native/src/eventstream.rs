@@ -255,9 +255,7 @@ fn frame(
     ) {
         return Ok(None);
     }
-    if messages.is_some()
-        && (kind != "chunk" || string_header(msg, ":message-type") != Some("event"))
-    {
+    if messages.is_some() && string_header(msg, ":message-type") != Some("event") {
         return Err(MALFORMED);
     }
     let mut payload = msg.payload().clone();
@@ -275,12 +273,17 @@ fn frame(
         }
     }
     if let Some(stream) = messages {
-        let event = stream.translate(json.ok_or(MALFORMED)?).ok_or(MALFORMED)?;
-        usage.observe(&event);
-        let name = event["type"].as_str().ok_or(MALFORMED)?;
-        return Ok(Some(Bytes::from(format!(
-            "event: {name}\ndata: {event}\n\n"
-        ))));
+        use std::fmt::Write;
+        let events = stream
+            .translate(kind, json.ok_or(MALFORMED)?)
+            .ok_or(MALFORMED)?;
+        let mut frames = String::new();
+        for event in events {
+            usage.observe(&event);
+            let name = event["type"].as_str().ok_or(MALFORMED)?;
+            write!(&mut frames, "event: {name}\ndata: {event}\n\n").map_err(|_| MALFORMED)?;
+        }
+        return Ok((!frames.is_empty()).then(|| Bytes::from(frames)));
     }
     if let Some(v) = json.as_ref() {
         usage.observe(v);

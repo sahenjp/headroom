@@ -1,6 +1,8 @@
 //! SSE usage extraction (read-only: responses still stream through
 //! untouched; this only observes tokens for the savings ledger).
 
+use crate::sse::{SseEvent, SseFramer};
+
 /// Accumulated usage from a streamed response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SseUsage {
@@ -10,18 +12,39 @@ pub struct SseUsage {
     pub cache_creation_input_tokens: i64,
 }
 
-// Limit observer memory only. The forwarding path always returns every byte.
+// This bound applies to the JSON observation, never to forwarded bytes.
 const MAX_OBSERVED_LINE: usize = 1024 * 1024;
 
-/// Incremental SSE accumulator. Feed raw chunks; events may split across
-/// chunk boundaries (a trailing partial line is buffered).
+/// Media type without optional parameters. Match a complete type, not
+/// a prefix or an unrelated parameter that happens to contain this text.
+pub fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Incremental observation only. No output text, arguments, response IDs
+/// or free-form provider strings are retained after parsing a frame.
 #[derive(Debug, Default)]
 pub struct SseAccumulator {
-    pending: Vec<u8>,
-    discard_line: bool,
+    framer: SseFramer,
     anthropic: bool,
     usage: SseUsage,
-    started: bool,
+    status: Option<&'static str>,
+    tier: Option<&'static str>,
+}
+
+pub(crate) fn tier_label(tier: &str) -> &'static str {
+    match tier {
+        "auto" => "auto",
+        "default" => "default",
+        "flex" => "flex",
+        "on_demand" => "on_demand",
+        "priority" => "priority",
+        "scale" => "scale",
+        _ => "other",
+    }
 }
 
 impl SseAccumulator {
@@ -29,65 +52,74 @@ impl SseAccumulator {
         Self::default()
     }
 
-    /// Compatibility helper for callers with decoded text.
     pub fn feed(&mut self, chunk: &str) {
         self.feed_bytes(chunk.as_bytes());
     }
 
-    /// Decode only after a line is complete: a transport chunk can split
-    /// the BOM or any UTF-8 character. CR, LF and CRLF all delimit lines;
-    /// parsing the empty second half of CRLF is a harmless no-op.
     pub fn feed_bytes(&mut self, chunk: &[u8]) {
-        for part in chunk.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
-            let complete = matches!(part.last(), Some(b'\r' | b'\n'));
-            let data = &part[..part.len() - usize::from(complete)];
-            if !self.discard_line {
-                if data.len() > MAX_OBSERVED_LINE - self.pending.len() {
-                    self.discard_line = true;
-                    self.pending.clear();
-                } else {
-                    self.pending.extend_from_slice(data);
+        // Drain large transport chunks in bounded pieces. No transcript is
+        // needed for usage accounting, even when the response is very long.
+        for bytes in chunk.chunks(32 * 1024) {
+            self.framer.push(bytes);
+            while let Some(event) = self.framer.next_event() {
+                if let Ok(event) = event {
+                    self.observe(event, false);
                 }
             }
-            if complete {
-                self.end_line();
+        }
+    }
+
+    fn observe(&mut self, event: SseEvent, eof: bool) {
+        if event.is_done_sentinel() {
+            return;
+        }
+        let name = event.event_name.as_deref();
+        if event.data.len() <= MAX_OBSERVED_LINE {
+            if let Ok(v) = serde_json::from_slice(&event.data) {
+                self.snapshot(name, v);
+                return;
+            }
+        }
+        // Legacy data-only senders sometimes omit *all* event
+        // terminators. Keep this recovery confined to the residual EOF
+        // tail; never parse the interior of a malformed framed event.
+        if eof && name.is_none() && event.data.contains(&b'\n') {
+            for line in event.data.split(|b| *b == b'\n') {
+                if line.len() <= MAX_OBSERVED_LINE {
+                    if let Ok(v) = serde_json::from_slice(line) {
+                        self.snapshot(None, v);
+                    }
+                }
             }
         }
     }
 
-    fn end_line(&mut self) {
-        let mut line = std::mem::take(&mut self.pending);
-        if !self.discard_line {
-            if let Ok(text) = std::str::from_utf8(&line) {
-                let text = if self.started {
-                    text
-                } else {
-                    text.strip_prefix('\u{feff}').unwrap_or(text)
-                };
-                self.parse_line(text);
+    fn snapshot(&mut self, name: Option<&str>, v: serde_json::Value) {
+        if !v.is_object() {
+            return;
+        }
+        let payload = v["type"].as_str();
+        let kind = match name {
+            Some("" | "message") | None => payload,
+            Some(kind) if payload.is_some_and(|ty| ty != kind) => return,
+            Some(kind) => Some(kind),
+        };
+        self.status = match kind {
+            Some("response.completed" | "response.done") => Some("completed"),
+            Some("response.incomplete") => Some("incomplete"),
+            Some("response.failed") => Some("failed"),
+            _ => self.status,
+        };
+        if matches!(
+            kind,
+            Some(
+                "response.completed" | "response.done" | "response.incomplete" | "response.failed"
+            )
+        ) {
+            if let Some(tier) = v["response"]["service_tier"].as_str() {
+                self.tier = Some(tier_label(tier));
             }
         }
-        self.started = true;
-        self.discard_line = false;
-        line.clear();
-        self.pending = line;
-    }
-
-    fn parse_line(&mut self, line: &str) {
-        // SSE permits zero or one spaces after `data:`. Strip at most one;
-        // compact `data:{...}` frames are valid and must not be dropped (#4306).
-        let Some(data) = line
-            .strip_prefix("data:")
-            .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
-        else {
-            return;
-        };
-        if data.trim() == "[DONE]" {
-            return;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-            return;
-        };
         // Native Gemini snapshots are cumulative. Cloud Code adds one
         // response envelope; never sum intermediate frames or subtract
         // cache reads more than once.
@@ -100,20 +132,17 @@ impl SseAccumulator {
             self.usage.output_tokens = self.usage.output_tokens.max(google.output_tokens);
         }
         // Anthropic: message_start carries usage.input_tokens (+cache).
-        if v["type"] == "message_start" {
+        if kind == Some("message_start") {
             let u = &v["message"]["usage"];
             self.observe_anthropic_usage(u);
         }
         // Anthropic: message_delta carries usage.output_tokens (cumulative).
-        if v["type"] == "message_delta" {
-            if let Some(n) = v["usage"]["output_tokens"].as_i64() {
-                self.usage.output_tokens = self.usage.output_tokens.max(n);
-            }
+        if kind == Some("message_delta") {
             // Some providers include a cumulative cache/input snapshot here too.
             self.observe_anthropic_usage(&v["usage"]);
         }
         // OpenAI Responses API terminal events (#4695).
-        if v["type"] == "response.completed" || v["type"] == "response.done" {
+        if matches!(kind, Some("response.completed" | "response.done")) {
             let u = &v["response"]["usage"];
             if let Some(n) = u["input_tokens"].as_i64() {
                 self.usage.input_tokens = self.usage.input_tokens.max(n);
@@ -141,6 +170,9 @@ impl SseAccumulator {
 
     fn observe_anthropic_usage(&mut self, u: &serde_json::Value) {
         self.anthropic = true;
+        if let Some(n) = u["output_tokens"].as_i64() {
+            self.usage.output_tokens = self.usage.output_tokens.max(n);
+        }
         if let Some(n) = u["input_tokens"].as_i64() {
             self.usage.input_tokens = self.usage.input_tokens.max(n);
         }
@@ -159,9 +191,34 @@ impl SseAccumulator {
 
     // Anthropic reports fresh input separately from cache reads/writes;
     // OpenAI reports the cached prefix as a subset of total input.
-    pub(crate) fn finish_with_new_input(mut self) -> (SseUsage, u64) {
-        if !self.pending.is_empty() {
-            self.end_line();
+    pub(crate) fn finish_with_new_input(self) -> (SseUsage, u64) {
+        self.complete(None)
+    }
+
+    pub(crate) fn record(self, metrics: &crate::metrics::Metrics) {
+        let (usage, new_input) = self.complete(Some(metrics));
+        if usage.input_tokens > 0 || usage.output_tokens > 0 || new_input > 0 {
+            metrics.inc("headroom_sse_usage_observed", &[]);
+            metrics.add("headroom_new_input_tokens", &[], new_input);
+            metrics.add(
+                "headroom_output_tokens",
+                &[],
+                usage.output_tokens.max(0) as u64,
+            );
+        }
+    }
+
+    fn complete(mut self, metrics: Option<&crate::metrics::Metrics>) -> (SseUsage, u64) {
+        if let Ok(Some(event)) = self.framer.take_tail() {
+            self.observe(event, true);
+        }
+        if let Some(metrics) = metrics {
+            if let Some(status) = self.status {
+                metrics.inc("proxy_response_status_count_total", &[("status", status)]);
+            }
+            if let Some(tier) = self.tier {
+                metrics.inc("proxy_service_tier_count_total", &[("tier", tier)]);
+            }
         }
         let u = self.usage;
         let new_input = if self.anthropic {
@@ -348,5 +405,65 @@ mod tests {
         let mut acc = SseAccumulator::new();
         acc.feed("data:{\"usage\":{\"prompt_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":30}}}");
         assert_eq!(acc.finish_with_new_input().1, 20);
+    }
+}
+
+#[cfg(test)]
+mod release_046_events {
+    use super::*;
+    use crate::metrics::Metrics;
+
+    #[test]
+    fn event_name_and_multiline_payload_survive_every_split() {
+        for sep in ["\n", "\r", "\r\n"] {
+            let wire = ["\u{feff}: ping", "event: message_start","data:{\"message\":{",
+                "data: \"model\":\"日本語\", \"usage\":{\"input_tokens\":50,",
+                "data:\"output_tokens\":4,\"cache_read_input_tokens\":15,\"cache_creation_input_tokens\":5}}}",
+                "", "event:message_delta", "data:{\"usage\":", "data:{\"output_tokens\":3}}", "", ""].join(sep);
+            for at in 0..=wire.len() {
+                let mut acc = SseAccumulator::new();
+                acc.feed_bytes(&wire.as_bytes()[..at]);
+                acc.feed_bytes(&wire.as_bytes()[at..]);
+                let (u, new) = acc.finish_with_new_input();
+                assert_eq!(
+                    (u.cache_read_input_tokens, u.output_tokens, new),
+                    (15, 4, 55),
+                    "split {at}, {sep:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn event_metrics_bound_cardinality_and_count_a_single_terminal() {
+        let metrics = Metrics::new();
+        for status in ["incomplete", "failed", "completed"] {
+            let mut acc = SseAccumulator::new();
+            let s = format!("event: response.{status}\ndata: {{\"response\":\ndata:{{\"service_tier\":\"untrusted-private-value\"}}}}\n\n");
+            acc.feed(&s);
+            acc.feed(&s);
+            acc.record(&metrics);
+        }
+        let exposed = metrics.render();
+        for state in ["incomplete", "failed", "completed"] {
+            assert!(exposed.contains(&format!(
+                "proxy_response_status_count_total{{status=\"{state}\"}} 1"
+            )));
+        }
+        assert!(exposed.contains("proxy_service_tier_count_total{tier=\"other\"} 3"));
+        assert!(!exposed.contains("untrusted-private-value"));
+    }
+
+    #[test]
+    fn malformed_named_frames_and_mime_lookalikes_do_not_count() {
+        assert!(is_event_stream("  Text/Event-Stream ; charset=UTF-8"));
+        assert!(!is_event_stream("application/json; x=text/event-stream"));
+        assert!(!is_event_stream("text/event-stream-data"));
+        let mut acc = SseAccumulator::new();
+        acc.feed("event: ping\ndata:{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":999}}}\n\n");
+        acc.feed("data:oops\ndata:{\"usage\":{\"prompt_tokens\":999}}\n\n");
+        acc.feed("event: response.completed\ndata: {\"response\":{\ndata:\"usage\":{\"input_tokens\":50,\ndata:\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":7}}}\n\n");
+        let (u, fresh) = acc.finish_with_new_input();
+        assert_eq!((u.input_tokens, u.output_tokens, fresh), (50, 7, 10));
     }
 }

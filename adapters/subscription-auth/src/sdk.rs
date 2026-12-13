@@ -22,22 +22,45 @@ use super::{Runtime, Session};
 use crate::{oidc, Error, Result};
 
 impl Session {
-    /// Run one inference with the caller-supplied verified runtime. A fresh
-    /// grant and process are required for every invocation. No credential is
+    /// Run one inference with the caller-supplied verified runtime.
+    /// The session is consumed by this one-shot method. No credential is
     /// placed in a command line, environment variable, profile, or HTTP proxy.
     pub async fn prompt(self, runtime: Runtime, model: &str, input: &str) -> Result<String> {
+        Runner::new(self, runtime).turn(model, input).await
+    }
+}
+
+// Only an explicitly bounded proxy plan can reuse a grant across turns.
+// The SDK callback gets a weak reference, never the renewable credential.
+pub(crate) struct Runner {
+    session: Arc<Mutex<Session>>,
+    runtime: Runtime,
+}
+
+impl Runner {
+    pub(crate) fn new(session: Session, runtime: Runtime) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(session)),
+            runtime,
+        }
+    }
+
+    pub(crate) async fn turn(&mut self, model: &str, input: &str) -> Result<String> {
         if !crate::valid_prompt(model, input) {
             return Err(Error::InvalidRequest);
         }
-        let mut process = runtime
-            .command()
+        let work =
+            tempfile::tempdir_in(self.runtime.dir()).map_err(|_| Error::InvalidConfiguration)?;
+        let mut process = self
+            .runtime
+            .command(work.path())
             .spawn()
             .map_err(|_| Error::InvalidConfiguration)?;
         let reader = process.stdout.take().ok_or(Error::Transport)?;
         let writer = process.stdin.take().ok_or(Error::Transport)?;
         let answer = timeout(
             Duration::from_secs(180),
-            self.invoke(reader, writer, runtime.dir(), model, input),
+            Self::invoke(&self.session, reader, writer, work.path(), model, input),
         )
         .await
         .unwrap_or(Err(Error::Transport));
@@ -51,7 +74,7 @@ impl Session {
     }
 
     async fn invoke(
-        self,
+        active: &Arc<Mutex<Session>>,
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
         cwd: &Path,
@@ -72,10 +95,10 @@ impl Session {
         let provider = {
             let id = id.clone();
             let issued = Arc::clone(&issued);
-            let grant = Arc::new(Mutex::new(Some(self)));
+            let grant = Arc::downgrade(active);
             Arc::new(move |args: GitHubTokenProviderArgs| {
                 let id = id.clone();
-                let grant = Arc::clone(&grant);
+                let grant = grant.clone();
                 let issued = Arc::clone(&issued);
                 async move {
                     let cancel = GitHubTokenProviderResult::Cancelled;
@@ -85,9 +108,13 @@ impl Session {
                     {
                         return Ok(cancel);
                     }
-                    let Some(mut session) = grant.lock().await.take() else {
+                    let Some(grant) = grant.upgrade() else {
                         return Ok(cancel);
                     };
+                    let mut session = grant.lock().await;
+                    if issued.load(Ordering::Acquire) {
+                        return Ok(cancel);
+                    }
                     let Ok(credential) = session.credential().await else {
                         return Ok(cancel);
                     };
@@ -138,9 +165,11 @@ impl Session {
             if event.event_type != "assistant.message" {
                 return Err(Error::InvalidResponse);
             }
+            let account = active.lock().await;
+            let grant = account.0.grant.as_ref().ok_or(Error::Reauthorize)?;
             event.data["content"]
                 .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4 * 1024 * 1024)
+                .filter(|s| !s.is_empty() && s.len() <= 4 * 1024 * 1024 && !grant.reflected_text(s))
                 .map(str::to_owned)
                 .ok_or(Error::InvalidResponse)
         }

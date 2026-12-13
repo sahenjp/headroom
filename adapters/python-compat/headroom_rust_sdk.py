@@ -7,19 +7,23 @@ an isolated environment and set HEADROOM_OFFLINE=1 before importing it.
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import replace
 from importlib.metadata import version
+from types import SimpleNamespace
 
 from headroom_rust_compat import RustCompressor, _decode, _edits
 
 if os.environ.get("HEADROOM_OFFLINE") != "1" or version("headroom-ai") != "0.46.0":
     raise RuntimeError("use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
 
-from headroom import CompressConfig, CompressResult, MessageDecision, expand_compacted, is_compacted
+from headroom import (
+    CompressConfig, CompressResult, MessageDecision, SimulationResult, expand_compacted, is_compacted,
+)
 from headroom.tokenizers.estimator import EstimatingTokenCounter
 from headroom.transforms.compaction_codec import contains_removal_marker, factor_values, same_json
 
-__all__ = ["RustSDK", "CompressConfig", "CompressResult", "MessageDecision",
+__all__ = ["RustSDK", "RustSession", "SimulationResult", "CompressConfig", "CompressResult", "MessageDecision",
            "expand_compacted", "is_compacted"]
 
 _MODEL = "claude-sonnet-4-5-20250929"
@@ -126,4 +130,60 @@ class RustSDK:
             compression_ratio=(before - after) / before if before else 0.0,
             transforms_applied=transforms, diagnostics=diagnostics, lossless=lossless,
             reverted_messages=reverted,
+        )
+
+
+class RustSession(RustSDK):
+    """Opt-in aggregate counters and dry runs. No provider transport or history store."""
+
+    def __init__(self, *, port: int):
+        super().__init__(port=port)
+        self._lock = threading.Lock()
+        self._stats = dict(requests_total=0, requests_optimized=0, requests_audit=0,
+                           tokens_saved_total=0, cache_hits=0)
+        self.messages = SimpleNamespace(simulate=self.simulate)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(simulate=self.simulate))
+
+    def compress(self, messages, model=_MODEL, model_limit=200000, optimize=True,
+                 hooks=None, config=None, **kwargs) -> CompressResult:
+        result = super().compress(messages, model, model_limit, optimize, hooks, config, **kwargs)
+        with self._lock:
+            self._stats["requests_total"] += 1
+            self._stats["requests_optimized" if optimize else "requests_audit"] += 1
+            self._stats["tokens_saved_total"] += result.tokens_saved
+        return result
+
+    def get_stats(self):
+        with self._lock:
+            return {
+                "session": dict(self._stats),
+                "config": dict(mode="optimize", provider="rust-loopback",
+                               cache_optimizer=None, semantic_cache=False),
+                "transforms": dict(smart_crusher_enabled=True, cache_aligner_enabled=False),
+            }
+
+    def simulate(self, *, model, messages, headroom_mode="optimize",
+                 headroom_output_buffer_tokens=None, headroom_tool_profiles=None,
+                 **kwargs) -> SimulationResult:
+        """Dry run only. Never count a projection as a realized saving."""
+        if (headroom_mode != "optimize" or headroom_output_buffer_tokens is not None
+                or headroom_tool_profiles is not None or kwargs):
+            raise ValueError("only local optimization simulation is supported")
+        from headroom import CacheAligner, Tokenizer
+        from headroom.parser import parse_messages
+        from headroom.utils import compute_prefix_hash
+
+        result = super().compress(messages, model=model, verify_lossless=True)
+        if messages and result.lossless is not True:
+            raise RuntimeError("could not verify a local simulation")
+        tokenizer = Tokenizer(EstimatingTokenCounter(), model)
+        _, breakdown, waste = parse_messages(messages, tokenizer)
+        before = tokenizer.count_messages(messages)
+        after = tokenizer.count_messages(result.messages)
+        return SimulationResult(
+            tokens_before=before, tokens_after=after, tokens_saved=before - after,
+            transforms=result.transforms_applied, estimated_savings="N/A per request",
+            messages_optimized=result.messages, block_breakdown=breakdown,
+            waste_signals=waste.to_dict(), stable_prefix_hash=compute_prefix_hash(result.messages),
+            cache_alignment_score=CacheAligner().get_alignment_score(messages),
         )

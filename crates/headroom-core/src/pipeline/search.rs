@@ -39,7 +39,7 @@ pub(super) fn contains_clock(text: &str) -> bool {
     ANY_CLOCK.is_match(text)
 }
 
-fn timestamp(line: &str) -> bool {
+pub(crate) fn timestamp(line: &str) -> bool {
     let trimmed = line.trim_start();
     let s = trimmed.strip_prefix('[').unwrap_or(trimmed);
     TIMESTAMP.is_match(s)

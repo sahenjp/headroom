@@ -65,6 +65,8 @@ fn authorization_request_uses_bound_loopback_and_fresh_pkce_state_nonce() {
     assert_ne!(login.nonce, second.nonce);
     assert_ne!(login.verifier, second.verifier);
     assert!(Login::start(&listener, "not-a-stable-host", None).is_err());
+    assert!(Login::start(&listener, &HOST.replace("-431d-", "-131d-"), None).is_err());
+    assert!(Login::start(&listener, &HOST.replace("-948a-", "-f48a-"), None).is_err());
 }
 
 #[test]
@@ -165,6 +167,9 @@ async fn mock_callback_signed_identity_rotating_refresh_and_sse() {
     );
     assert!(mock.requests.try_recv().is_err());
     let reg = session.registration();
+    assert_eq!(reg.label(), session.registration().label());
+    assert!(!reg.label().contains(&reg.client));
+    assert!(!reg.label().contains(&reg.subject_binding));
     let (_listener, login) = fresh(Some(reg));
     assert!(!login
         .authorization_url()
@@ -403,4 +408,187 @@ async fn browser_link_only_uses_original_listener() {
         .continue_in_browser(other, |_| panic!("must not display a link"))
         .await;
     assert!(matches!(result, Err(Error::InvalidConfiguration)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_proxy_signed_identity_two_turns_with_refresh_and_revocation() {
+    use crate::proxy::{
+        tests::{body as request, client, Stock},
+        Plan,
+    };
+    use tokio::sync::mpsc;
+    let catalog = || {
+        reply(json!({"models":[
+            {"slug":"fixture","visibility":"list","display_name":"Fixture"}
+        ]}))
+    };
+    let complete = || {
+        let end = json!({"type":"response.completed","response":{"status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],
+            "usage":{"input_tokens":8,"output_tokens":3}}});
+        ([("content-type","text/event-stream"),("set-cookie","do-not-forward")],
+            format!(": private diagnostic\r\n\r\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}}\n\nevent: response.completed\ndata: {end}\n\ndata: private trailer\n\n")
+        ).into_response()
+    };
+    let mut mock = Mock::new(vec![
+        reply(initial()),
+        reply(fixture()["jwks"].clone()),
+        reply(refreshed()),
+        catalog(),
+        complete(),
+        catalog(),
+        complete(),
+        reply(
+            json!({"issuer":oidc::ISSUER,"revocation_endpoint":"https://auth.openai.com/revoke"}),
+        ),
+        ().into_response(),
+    ])
+    .await;
+    let mut session = finish(&mock, None).await.unwrap();
+    let plan = Plan::new("fixture", 2).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let proxy = plan.chatgpt(
+        &mut session,
+        |addr, ticket, left| {
+            tx.send((addr, ticket.to_owned(), left)).unwrap();
+            Ok(())
+        },
+        std::future::pending(),
+    );
+    let rows = json!((0..180)
+        .map(|v| json!({"index":v,"value":true}))
+        .collect::<Vec<_>>());
+    let original = serde_json::to_string_pretty(&rows).unwrap();
+    let mut history = request();
+    history["input"] = json!([
+        {"type":"function_call","name":"stats","call_id":"fx","arguments":"{}"},
+        {"type":"function_call_output","call_id":"fx","output":original},
+        {"role":"user","content":"one"},{"role":"assistant","content":"two"},
+        {"role":"user","content":"three"},{"role":"assistant","content":"four"},
+        {"role":"user","content":"summarize"}
+    ]);
+    let caller = async {
+        let (addr, first, left) = rx.recv().await.unwrap();
+        assert_eq!(left, 2);
+        let mut stock = Stock::start(addr).await;
+        let selected = stock.addr;
+        let post = |ticket: &str, payload: &Value| {
+            client()
+                .post(format!("http://{selected}/v1/responses"))
+                .header("x-client-secret", "never forward")
+                .bearer_auth(ticket)
+                .json(payload)
+                .send()
+        };
+        let answer = post(&first, &history).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.headers()["cache-control"], "no-store");
+        assert!(!answer.headers().contains_key("set-cookie"));
+        let text = answer.text().await.unwrap();
+        assert!(text.contains("response.completed") && text.contains("response.output_text.delta"));
+        assert!(!text.contains("private") && !text.contains("mock-") && !text.contains(&first));
+        let (again, second, left) = rx.recv().await.unwrap();
+        assert_eq!(again, addr);
+        assert_eq!(left, 1);
+        assert_ne!(first, second);
+        assert_eq!(post(&first, &request()).await.unwrap().status(), 403);
+        let answer = post(&second, &request()).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        assert!(answer.text().await.unwrap().contains("response.completed"));
+        stock.finish(&[&first, &second]);
+        addr != selected
+    };
+    let (result, via_proxy) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(proxy, caller)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Ok(2));
+    session.sign_out().await.unwrap();
+    mock.next(PUBLIC_TOKEN);
+    mock.next(KEYS);
+    assert_eq!(
+        mock.next(PUBLIC_TOKEN).form()["refresh_token"],
+        "mock-refresh"
+    );
+    for idx in 0..2 {
+        assert_eq!(
+            mock.next("/v1/models").headers["authorization"],
+            "Bearer mock-next"
+        );
+        let posted = mock.next("/v1/responses");
+        assert_eq!(posted.headers["authorization"], "Bearer mock-next");
+        assert!(!posted.headers.contains_key("x-client-secret"));
+        let actual: Value = serde_json::from_slice(&posted.body).unwrap();
+        if idx == 0 {
+            let output = actual["input"][1]["output"].as_str().unwrap();
+            if via_proxy {
+                // Stock --lossless represents this repeated record array as
+                // a JSON-quoted table. Validate every row, not just its size.
+                let mut expected = String::from("[180]{index:int,value:bool}\n");
+                for i in 0..180 {
+                    expected.push_str(&format!("{i},true\n"));
+                }
+                assert_eq!(serde_json::from_str::<String>(output).unwrap(), expected);
+                assert!(
+                    output.len() < original.len(),
+                    "stock proxy did not compact the tool result"
+                );
+            } else {
+                assert_eq!(serde_json::from_str::<Value>(output).unwrap(), rows);
+            }
+        } else {
+            assert_eq!(actual, request());
+        }
+    }
+    mock.next("/.well-known/openid-configuration");
+    assert_eq!(mock.next("/revoke").form()["token"], "mock-next-refresh");
+    assert!(mock.requests.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_never_returns_partial_failed_or_credential_bearing_sse() {
+    use crate::proxy::{
+        tests::{body as request, client},
+        Plan,
+    };
+    let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}
+    ]}});
+    for stream in [
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private\"}\n\n".to_string(),
+        "data: {\"type\":\"response.failed\",\"error\":\"private\"}\n\n".to_string(),
+        format!("data: {{\"type\":\"response.created\",\"field\":\"mock-next\"}}\n\ndata: {terminal}\n\n"),
+        format!("data: {{\"type\":\"response.created\",\"field\":\"mock-\\u006eext-refresh\"}}\n\ndata: {terminal}\n\n"),
+    ] {
+        let mut mock = Mock::new(vec![
+            reply(initial()), reply(fixture()["jwks"].clone()), reply(refreshed()),
+            reply(json!({"models":[{"slug":"fixture","visibility":"list","display_name":"Fixture"}]})),
+            ([("content-type","text/event-stream")], stream).into_response()
+        ]).await;
+        let mut session = finish(&mock, None).await.unwrap();
+        let plan = Plan::new("fixture", 2).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = plan.chatgpt(&mut session, |addr, ticket, left| {
+            assert_eq!(left, 2);
+            tx.send((addr, ticket.to_owned())).unwrap();
+            Ok(())
+        }, std::future::pending());
+        let caller = async {
+            let (addr, ticket) = rx.recv().await.unwrap();
+            let response = client().post(format!("http://{addr}/v1/responses")).bearer_auth(ticket).json(&request()).send().await.unwrap();
+            assert_eq!(response.status(), 502);
+            assert_eq!(response.text().await.unwrap(), "");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(proxy, caller)
+        }).await.unwrap();
+        assert!(matches!(result, Err(Error::Denied | Error::InvalidResponse)));
+        for path in [PUBLIC_TOKEN, KEYS, PUBLIC_TOKEN, "/v1/models", "/v1/responses"] {
+            mock.next(path);
+        }
+        assert!(mock.requests.try_recv().is_err());
+    }
 }

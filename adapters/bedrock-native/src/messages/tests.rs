@@ -16,6 +16,12 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+mod converse_fixtures;
+
+const PROFILE: &str =
+    "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/testprofile";
+const WRONG_REGION: &str =
+    "arn:aws:bedrock:eu-west-1:000000000000:application-inference-profile/testprofile";
 const LATEST: &str = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
 const PRIOR: &str = "us.anthropic.claude-haiku-4-5-20250601-v1:0";
 const SONNET: &str = "global.anthropic.claude-sonnet-4-6";
@@ -37,6 +43,10 @@ impl Drop for Test {
 
 impl Test {
     async fn start(enabled: bool, responses: Vec<Response>) -> Self {
+        Self::setup(enabled, false, responses).await
+    }
+
+    async fn setup(enabled: bool, converse: bool, responses: Vec<Response>) -> Self {
         let (tx, requests) = mpsc::unbounded_channel();
         let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
         let aws = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -58,10 +68,11 @@ impl Test {
         let fake = tokio::spawn(async move { axum::serve(aws, mock).await.unwrap() });
         let mut signer = configure(|key| match key {
             "HEADROOM_BEDROCK_NATIVE_MESSAGES" if enabled => Some("true".into()),
+            "HEADROOM_BEDROCK_NATIVE_CONVERSE_MESSAGES" if converse => Some("true".into()),
             "HEADROOM_BEDROCK_NATIVE_COUNT_TOKENS" => Some("true".into()),
-            "HEADROOM_BEDROCK_NATIVE_MODELS" => Some(format!("{LATEST},{PRIOR},{SONNET},other.model,us.anthropic.claude-disabled")),
+            "HEADROOM_BEDROCK_NATIVE_MODELS" => Some(format!("{LATEST},{PRIOR},{SONNET},other.model,us.anthropic.claude-disabled,{PROFILE},{WRONG_REGION}")),
             "HEADROOM_BEDROCK_MODEL_MAP" => Some(format!(
-                "ops-local=bedrock/invoke/{SONNET},converse-only=bedrock/converse/{SONNET},claude-disabled=mantle/anthropic.claude-disabled"
+                "ops-local=bedrock/invoke/{SONNET},converse-only=bedrock/converse/{SONNET},claude-disabled=mantle/anthropic.claude-disabled,claude-local-20260101={PROFILE},bad-region={WRONG_REGION},wrong-vendor=converse/other.model"
             )),
             _ => fixture(key),
         }).await.unwrap();
@@ -116,14 +127,37 @@ impl Test {
             assert!(!h.contains_key(key));
         }
         assert_eq!(h["content-type"], "application/json");
-        if stream {
-            assert_eq!(h["accept"], eventstream::BINARY);
+        let converse = expected.ends_with("/converse") || expected.ends_with("/converse-stream");
+        assert_eq!(
+            h["accept"],
+            if stream {
+                eventstream::BINARY
+            } else {
+                "application/json"
+            }
+        );
+        if stream && !converse {
             assert_eq!(h["x-amzn-bedrock-accept"], "application/json");
         } else {
-            assert_eq!(h["accept"], "application/json");
+            assert!(!h.contains_key("x-amzn-bedrock-accept"));
         }
-        assert!(body.starts_with(br#"{"anthropic_version":"bedrock-2023-05-31","#));
-        serde_json::from_slice(&body).unwrap()
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if converse {
+            for key in [
+                "model",
+                "anthropic_version",
+                "stream",
+                "api_key",
+                "endpoint",
+                "guardrailConfig",
+                "requestMetadata",
+            ] {
+                assert!(value.get(key).is_none());
+            }
+        } else {
+            assert!(body.starts_with(br#"{"anthropic_version":"bedrock-2023-05-31","#));
+        }
+        value
     }
 
     async fn stats(&self) -> Value {
@@ -201,6 +235,7 @@ async fn off_by_default_auth_and_model_pins_fail_before_inference() {
         "other.model",
         "claude-disabled",
         "converse-only",
+        "claude-local",
         "unlisted",
         "eu.anthropic.claude-sonnet-4-6",
         "anthropic.claude-sonnet-4-6",
@@ -466,12 +501,15 @@ async fn messages_only_uses_local_pins_without_enabling_counting_or_falling_back
     let resolve = |name: &'static str| {
         signer
             .metadata
-            .claude_target(&signer, name, metadata::ClaudeOp::Invoke)
+            .claude_target(&signer, name, metadata::ClaudeOp::Messages)
     };
-    assert_eq!(resolve("ops").await.unwrap(), SONNET);
+    assert_eq!(resolve("ops").await.unwrap().id, SONNET);
     assert_eq!(resolve("claude-haiku-4-5").await, Err(BAD));
     assert_eq!(resolve("restricted").await, Err(BAD));
-    assert_eq!(resolve("claude-haiku-4-5-20250601").await.unwrap(), PRIOR);
+    assert_eq!(
+        resolve("claude-haiku-4-5-20250601").await.unwrap().id,
+        PRIOR
+    );
 
     use tower::ServiceExt;
     let mut signer = signer;
@@ -486,31 +524,15 @@ async fn messages_only_uses_local_pins_without_enabling_counting_or_falling_back
     );
 }
 
-#[tokio::test]
-#[ignore = "set HEADROOM_TEST_PROXY_BINARY to a trusted local headroom CLI"]
-async fn proxy_messages_needs_explicit_selection_and_two_independent_tokens() {
-    struct Proxy(std::process::Child);
-    impl Drop for Proxy {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Proxy(std::process::Child);
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let mut bytes = start();
-    for event in [
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}),
-        json!({"type":"content_block_stop","index":0}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}),
-        json!({"type":"message_stop"}),
-    ] {
-        bytes.extend(chunk(event));
-    }
-    let mut t = Test::start(
-        true,
-        vec![Json(message()).into_response(), streaming(bytes)],
-    )
-    .await;
+}
+
+async fn launch_proxy(t: &Test) -> (Proxy, std::net::SocketAddr, &'static str) {
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -550,6 +572,28 @@ async fn proxy_messages_needs_explicit_selection_and_two_independent_tokens() {
         assert!(proxy.0.try_wait().unwrap().is_none());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    (proxy, addr, listener)
+}
+
+#[tokio::test]
+#[ignore = "set HEADROOM_TEST_PROXY_BINARY to a trusted local headroom CLI"]
+async fn proxy_messages_needs_explicit_selection_and_two_independent_tokens() {
+    let mut bytes = start();
+    for event in [
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}),
+        json!({"type":"message_stop"}),
+    ] {
+        bytes.extend(chunk(event));
+    }
+    let mut t = Test::start(
+        true,
+        vec![Json(message()).into_response(), streaming(bytes)],
+    )
+    .await;
+    let (_proxy, addr, listener) = launch_proxy(&t).await;
     let data = serde_json::to_string(&vec![json!({"id":123,"value":"ordinary data"}); 80]).unwrap();
     let mut input = json!({"model":"ops-local","max_tokens":128,"messages":[
         {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"list","input":{}}]},

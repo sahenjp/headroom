@@ -1,18 +1,18 @@
 # Subscription authorization: optional CLI and Rust library
 
-This separate workspace is a **one-shot text client**, not a change to
-`headroom proxy`, its routing, or the default `headroom` CLI. It never
-discovers existing credentials. Supply the text you want to send on
-stdin, for example a reviewed tool result prepared by Headroom. No
-credential goes through the proxy. Use a private local Unix terminal:
-the browser handoff and device code go only to the controlling terminal,
-not stdout or stderr. Never share the handoff link or user code.
+This separate workspace provides a one-shot text client and an optional
+[local upstream for the stock proxy](#use-with-headroom-proxy). Neither
+mode discovers existing credentials or changes the stock CLI. Use a
+private Unix terminal on the same trusted, single-user host. Browser
+handoffs, device codes and one-use local tickets go to the controlling
+terminal, never stdout or stderr. Do not share them or record the terminal.
 
 No sign-in or runtime download occurs at build time. **Only
-`--allow-inference` sends a prompt; it can consume plan usage or credits.**
-Use UTF-8 stdin up to 1 MiB. A successful text answer is one JSON object
-with a `text` field on stdout. Errors are deliberately generic. Do not
-blindly retry an ambiguous failure; check provider usage first.
+`--allow-inference` can send a prompt; each request may consume plan
+usage or credits.** One-shot commands read up to 1 MiB of reviewed UTF-8
+from stdin and print one JSON object with a `text` field. Errors are
+deliberately generic. Never retry an ambiguous failure without checking
+provider usage first.
 
 ## ChatGPT: eligible open-source, locally hosted apps
 
@@ -37,7 +37,7 @@ profile="$HOME/.headroom-profiles/work.json"
 Use the single-use loopback link in your own browser on the same host
 within five minutes. The listener accepts only its own Host, a one-time
 start URL and a state-bound GET callback. Identity, PKCE, nonce, granted
-scopes and returning-account binding are verified before use. The CLI
+scopes and returning-account binding are verified before use. The one-shot CLI
 looks up the selected account's visible models, then sends one public
 Responses request with `stream: true` and `store: false`. It requires a
 complete `response.completed` event with final assistant text, not just
@@ -49,7 +49,7 @@ Keep profiles together on this installation. Use an absolute path in a
 user-owned 0700 directory; metadata files are private 0600 files. No
 existing profile is replaced. Files contain only the opaque host ID,
 issued client ID and a pseudonymous subject binding, **not tokens**.
-The selected profile path identifies the active account. Each command
+A stable, pseudonymous label on the terminal identifies the selected registration. Each command
 reauthorizes and attempts remote revocation on normal completion, even
 after a failed inference. If interrupted or revocation is unconfirmed,
 disconnect the app in ChatGPT Settings. Revocation does not erase the
@@ -85,14 +85,108 @@ package="$HOME/Downloads/github-copilot-1.0.125-linux-x64.tgz"
 ```
 
 Each command verifies the supplied archive before staging the two runtime
-files. Only the inference command starts the pinned runtime. The SDK uses
+files. Only a permitted inference starts the pinned runtime. The SDK uses
 a private stdio transport and an initial token callback bound to the new
 session and `github.com`. It does not pass grants in argv, environment,
 startup configuration or profile files. Ambient login, config discovery,
 tools and permission approvals are disabled. Runtime state is isolated
 in a temporary directory removed on normal exit; this is not an OS sandbox.
 The local grant is dropped, not remotely revoked: review or revoke GitHub
-App access in GitHub Settings. No persistence or session resumption.
+App access in GitHub Settings. No persisted login or session resumption.
+
+## Use with `headroom proxy`
+
+This is an explicit, temporary upstream for **one account and one model**.
+The normal proxy handles compression; only this adapter talks to the
+authorized provider. Use a dedicated local proxy and a trusted client.
+Do not expose the ports, override the upstream in a request, log headers
+or use browser clients. A local ticket authorizes one attempt, not access
+to the provider account. It is **not** a provider token, API key, or the
+proxy's own listener credential.
+
+1. In the adapter's private terminal, choose **one** command below.
+   Complete sign-in yourself. ChatGPT requires a previously registered
+   profile on this installation. Copilot requires the SDK build, your
+   own GitHub App and the verified runtime archive described above.
+
+   ```sh
+   "$auth" chatgpt proxy --allow-inference "$profile" MODEL_SLUG 2
+   # OR
+   "$auth" copilot proxy --allow-inference APP_CLIENT_ID "$package" MODEL 2
+   ```
+
+2. In another terminal start the stock CLI with the **loopback URL**
+   printed by the adapter. Substitute its port for PORT, not the ticket.
+   Point both targets there so a mistaken Messages request cannot reach
+   an unrelated provider. Use a clean environment without other route
+   overrides. The stock proxy can still write local savings metadata.
+
+   ```sh
+   upstream=http://127.0.0.1:PORT
+   headroom proxy --host 127.0.0.1 --port 8787 --stateless --lossless --mode token \
+     --openai-api-url "$upstream" --anthropic-api-url "$upstream"
+   ```
+
+3. Submit a reviewed JSON request to **the stock port** with
+   `Content-Type: application/json` and `Authorization: Bearer <local-ticket>`.
+   Use the same model as step 1. Example bodies, one per provider:
+
+   ```json
+   {"model":"MODEL_SLUG","input":"Summarize the reviewed text.","store":false,"stream":true}
+   ```
+
+   ```json
+   {"model":"MODEL","messages":[{"role":"user","content":"Summarize the reviewed text."}],"stream":false}
+   ```
+
+   In Bash, set `route=/v1/responses` for ChatGPT or
+   `route=/v1/chat/completions` for Copilot. Put only the reviewed body
+   in `request.json`. This example reads the **current local ticket**
+   without echo, passes it to curl over stdin, and disables curl's startup
+   file, proxy settings and retries. Do not use a shell recording session.
+
+   ```bash
+   (
+     set +x +a
+     unset ticket
+     IFS= read -rs -p 'One-use local ticket: ' ticket </dev/tty || exit 1
+     builtin printf '\n' >/dev/tty
+     [[ $ticket =~ ^hr-local-[A-Za-z0-9_-]{43}$ ]] || exit 1
+     [[ $route == /v1/responses || $route == /v1/chat/completions ]] || exit 1
+     builtin printf 'Authorization: Bearer %s\n' "$ticket" |
+       command curl -q --noproxy '*' --retry 0 --fail --silent --show-error \
+         --header @- --header 'Content-Type: application/json' \
+         --data-binary @request.json "http://127.0.0.1:8787$route"
+   )
+   ```
+
+4. Use a fresh displayed ticket for each subsequent request. Stop the
+   adapter with Ctrl-C; stop the stock proxy separately. A successfully
+   closed adapter prints the completed request count. The adapter
+   stops admitting requests after 15 minutes, 1–16 configured attempts,
+   Ctrl-C, TERM or HUP. A request already admitted may finish. A failed
+   authenticated payload or ambiguous provider result closes the session.
+   The CLI attempts ChatGPT revocation on normal shutdown and drops
+   Copilot grants locally. A forced kill can prevent cleanup.
+
+**Scope.** Only length-delimited HTTP/1.1 JSON POSTs up to 1 MiB at
+the exact route are accepted on the adapter hop. Incoming URL overrides,
+credentials and headers are never used to construct provider requests.
+The stock CLI may normalize aliases before this hop.
+
+- **ChatGPT** accepts text, text messages, optional instructions and
+  matched function-call/output history. No executable tools or remote
+  resources. `store:false`, `stream:true` and the selected visible model
+  are required. The adapter consumes the public SSE through completion
+  before returning re-encoded data events (16 MiB cap). This deliberately
+  does **not** provide live deltas. Incomplete streams and provider errors
+  do not return partial text. See
+  [usage guidance](https://developers.openai.com/siwc/ui-ux-guidelines).
+- **Copilot** accepts one user text message per non-streaming request.
+  Each attempt starts a fresh SDK session with tools disabled. It returns
+  a local Chat Completions envelope around the final assistant text,
+  without invented usage counts. No multi-turn SDK history or API emulation
+  beyond this text shape.
 
 ## Verification and scope
 
@@ -102,9 +196,17 @@ cargo clippy --locked --all-targets -- -D warnings
 # On a toolchain supporting the optional SDK:
 cargo test --locked --features copilot-sdk
 cargo clippy --locked --all-targets --features copilot-sdk -- -D warnings
+# Also exercise the real stock binary built from this checkout:
+HEADROOM_TEST_PROXY_BIN=/absolute/path/to/headroom cargo test --locked
+HEADROOM_TEST_PROXY_BIN=/absolute/path/to/headroom cargo test --locked --features copilot-sdk
 ```
 
-Tests use only synthetic grants and loopback or in-memory peers. The
+Tests use only synthetic grants and loopback or in-memory peers. Set
+`HEADROOM_TEST_PROXY_BIN` only to a trusted local build. This starts the
+stock binary in a temporary home with an empty inherited environment and
+checks two-turn behavior, ticket replay rejection, stock table compaction
+and absence of synthetic secrets in its output. Without the variable the
+same requests go directly to the temporary upstream. The
 ChatGPT test follows a real local redirect and callback through signed
 identity verification, model choice, complete SSE and revocation. The
 RS256 fixture has only a synthetic signed identity and public key. The
@@ -128,7 +230,7 @@ live Copilot runtime or billing was tested.
   hands a user grant to the official SDK. This library does not assume a
   built-in application identity, imitate an editor, or use a private
   exchange service. It does not implement VS Code, Copilot CLI wrappers,
-  enterprise domains or a subscription reverse proxy.
+  enterprise domains or transparent subscription routing.
 
 ## Embedding
 

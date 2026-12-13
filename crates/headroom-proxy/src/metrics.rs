@@ -23,7 +23,8 @@ impl Metrics {
     pub fn add(&self, name: &str, labels: &[(&str, &str)], amount: u64) {
         let key = series_key(name, labels);
         let mut counters = self.counters.lock().unwrap();
-        *counters.entry(key).or_insert(0) += amount;
+        let counter = counters.entry(key).or_insert(0);
+        *counter = counter.saturating_add(amount);
     }
 
     /// Read one unlabelled counter (diagnostics and /stats).
@@ -41,6 +42,15 @@ impl Metrics {
         for (key, value) in counters.iter() {
             let (base, labels) = key.split_once('|').unwrap_or((key, ""));
             if base != last_base {
+                match base {
+                    "proxy_response_status_count_total" => out.push_str(
+                        "# HELP proxy_response_status_count_total Observed terminal Responses outcomes.\n",
+                    ),
+                    "proxy_service_tier_count_total" => out.push_str(
+                        "# HELP proxy_service_tier_count_total Observed Responses service tiers.\n",
+                    ),
+                    _ => {}
+                }
                 out.push_str(&format!("# TYPE {base} counter\n"));
                 last_base = base.to_string();
             }
@@ -98,4 +108,12 @@ mod tests {
         let out = m.render();
         assert!(out.contains("m{k=\"a\\\"b\\\\c\"} 1"), "got: {out}");
     }
+}
+
+#[test]
+fn provider_counts_saturate_without_poisoning_the_registry() {
+    let m = Metrics::new();
+    m.add("observed", &[], u64::MAX);
+    m.inc("observed", &[]);
+    assert_eq!(m.get("observed"), u64::MAX);
 }

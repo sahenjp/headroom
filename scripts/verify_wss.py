@@ -1,4 +1,4 @@
-"""Check a local CLI against an ephemeral, TLS-only WebSocket peer.
+"""Check a local CLI against ephemeral WSS and fixed HTTPS peers.
 
 Requires Python 3.10+ and OpenSSL. No live provider or installed certificates:
 the test uses an isolated home, ephemeral keys and literal loopback sockets.
@@ -7,6 +7,7 @@ the test uses an isolated home, ephemeral keys and literal loopback sockets.
 import argparse
 import base64
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import socket
@@ -101,6 +102,49 @@ def probe(binary, home, ctx, bundle, allowed):
                 proxy.wait(timeout=5)
 
 
+def fixed_http(binary, home, ctx, bundle, allowed):
+    with listen() as reservation:
+        port = reservation.getsockname()[1]
+    with listen() as server:
+        upstream = f"127.0.0.1:{server.getsockname()[1]}"
+        env = {"HOME": str(home), "HEADROOM_PROXY_TOKEN": "listener-test",
+               "HEADROOM_PROXY_UPSTREAM": f"https://{upstream}/base"}
+        if bundle:
+            env["HEADROOM_CA_BUNDLE"] = str(bundle)
+        args = [binary, "native-proxy", "--listen", f"127.0.0.1:{port}"]
+        with subprocess.Popen(args, cwd=home, env=env, stderr=subprocess.DEVNULL) as proxy:
+            try:
+                with connect(port, proxy) as client:
+                    client.sendall((f"GET /event?q=%2F HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                                    "X-Headroom-Proxy-Token: listener-test\r\n"
+                                    "Authorization: Bearer provider-test\r\n\r\n").encode("ascii"))
+                    raw, _ = server.accept()
+                    with raw:
+                        raw.settimeout(4)
+                        try:
+                            peer = ctx.wrap_socket(raw, server_side=True)
+                        except ssl.SSLError:
+                            assert not allowed, "trusted fixed origin rejected"
+                        else:
+                            with peer:
+                                assert allowed, "incorrect HTTPS identity accepted"
+                                path, fields = headers(peer)
+                                assert path == "GET /base/event?q=%2F HTTP/1.1"
+                                assert fields["authorization"] == "Bearer provider-test"
+                                assert fields["host"] == upstream
+                                assert "x-headroom-proxy-token" not in fields
+                                peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes")
+                    reply = http.client.HTTPResponse(client)
+                    reply.begin()
+                    assert reply.status == (200 if allowed else 502)
+                    if allowed:
+                        assert reply.read() == b"yes"
+                    reply.close()
+            finally:
+                proxy.terminate()
+                proxy.wait(timeout=5)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("assertions must be enabled")
@@ -130,8 +174,10 @@ def main():
             ctx.load_cert_chain(home / "server.pem", home / "server.key")
             if address == "127.0.0.1":
                 probe(binary, home, ctx, None, False)
+                fixed_http(binary, home, ctx, None, False)
             probe(binary, home, ctx, home / "ca.pem", address == "127.0.0.1")
-    print("3/3 WSS handshakes: unknown root rejected, trusted root accepted, bad name rejected")
+            fixed_http(binary, home, ctx, home / "ca.pem", address == "127.0.0.1")
+    print("3/3 WSS and 3/3 fixed HTTPS handshakes: unknown root rejected, trusted root accepted, bad name rejected")
 
 
 if __name__ == "__main__":

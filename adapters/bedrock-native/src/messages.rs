@@ -1,5 +1,5 @@
-//! Direct, explicitly enabled Anthropic Messages endpoint. Only native Claude
-//! InvokeModel bodies go through this path, never Converse or a caller's URL.
+//! Explicitly enabled Claude Messages endpoint. Only operator-selected
+//! profiles can use the separate Converse translator. Never a caller's URL.
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -10,7 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use super::metadata::Wire;
 use super::{eventstream, metadata, Signer};
+
+mod converse;
 
 const MAX_BYTES: usize = 25_000_000;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -20,7 +23,7 @@ fn error(status: StatusCode) -> Response {
     let (kind, text) = match status {
         BAD | StatusCode::UNSUPPORTED_MEDIA_TYPE | StatusCode::UNPROCESSABLE_ENTITY => (
             "invalid_request_error",
-            "Invalid or unsupported Claude Invoke request or model.",
+            "Invalid or unsupported Claude Messages request or model.",
         ),
         StatusCode::PAYLOAD_TOO_LARGE => (
             "request_too_large",
@@ -45,7 +48,7 @@ fn error(status: StatusCode) -> Response {
 struct Invocation {
     model: String,
     stream: bool,
-    body: Bytes,
+    body: Value,
 }
 
 impl Invocation {
@@ -94,10 +97,6 @@ impl Invocation {
         // Only the Invoke fields survive: no model, stream flag, endpoint,
         // first-party context_management, caller version or beta flags.
         metadata::invoke_fields(fields);
-        let body = Bytes::from(serde_json::to_vec(&body).map_err(|_| BAD)?);
-        if body.len() > MAX_BYTES {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
         Ok(Self {
             model,
             stream,
@@ -106,25 +105,37 @@ impl Invocation {
     }
 }
 
-async fn send(signer: &Signer, call: Invocation, target: &str) -> Result<Response, StatusCode> {
-    let action = if call.stream {
-        "invoke-with-response-stream"
-    } else {
-        "invoke"
+async fn send(
+    signer: &Signer,
+    call: Invocation,
+    target: metadata::ClaudeTarget,
+) -> Result<Response, StatusCode> {
+    let action = match (target.wire, call.stream) {
+        (Wire::Invoke, false) => "invoke",
+        (Wire::Invoke, true) => "invoke-with-response-stream",
+        (Wire::Converse, false) => "converse",
+        (Wire::Converse, true) => "converse-stream",
     };
-    let url = signer.destination(target, action, None)?;
+    let url = signer.destination(&target.id, action, None)?;
+    let body = Bytes::from(serde_json::to_vec(&call.body).map_err(|_| BAD)?);
+    if body.len() > MAX_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    drop(call.body);
     // Construct all AWS headers locally, never from the incoming SDK request.
     let mut headers = HeaderMap::new();
     let json_type = HeaderValue::from_static("application/json");
     headers.insert("content-type", json_type.clone());
     if call.stream {
         headers.insert("accept", HeaderValue::from_static(eventstream::BINARY));
-        headers.insert("x-amzn-bedrock-accept", json_type);
+        if target.wire == Wire::Invoke {
+            headers.insert("x-amzn-bedrock-accept", json_type);
+        }
     } else {
         headers.insert("accept", json_type);
     }
     let request = signer
-        .signed(Method::POST, url, headers, call.body, SystemTime::now())
+        .signed(Method::POST, url, headers, body, SystemTime::now())
         .await
         .map_err(|_| UPSTREAM)?;
     let mut response = signer.http.execute(request).await.map_err(|_| UPSTREAM)?;
@@ -146,7 +157,7 @@ async fn send(signer: &Signer, call: Invocation, target: &str) -> Result<Respons
             mode,
             false,
             signer.stats.clone(),
-            Some(MessageStream::new(call.model)),
+            Some(MessageStream::new(call.model, target.wire)),
         );
         return Ok((
             [
@@ -168,6 +179,9 @@ async fn send(signer: &Signer, call: Invocation, target: &str) -> Result<Respons
         bytes.extend_from_slice(&chunk);
     }
     let mut message: Value = serde_json::from_slice(&bytes).map_err(|_| UPSTREAM)?;
+    if target.wire == Wire::Converse {
+        message = converse::response(&message).ok_or(UPSTREAM)?;
+    }
     normalize_message(&mut message, &call.model).ok_or(UPSTREAM)?;
     signer.stats.record_json(Some(&message));
     Ok(Json(message).into_response())
@@ -196,22 +210,30 @@ pub(super) async fn invoke(State(signer): State<Arc<Signer>>, request: Request) 
     let Ok(bytes) = to_bytes(request.into_body(), MAX_BYTES).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE);
     };
-    let call = match Invocation::parse(&bytes) {
+    let mut call = match Invocation::parse(&bytes) {
         Ok(call) => call,
         Err(status) => return error(status),
     };
     drop(bytes);
     let target = match signer
         .metadata
-        .claude_target(&signer, &call.model, metadata::ClaudeOp::Invoke)
+        .claude_target(&signer, &call.model, metadata::ClaudeOp::Messages)
         .await
     {
         Ok(id) => id,
         Err(status) => return error(status),
     };
+    if target.wire == Wire::Converse {
+        let Some(body) = converse::request(&call.body) else {
+            return error(BAD);
+        };
+        call.body = body;
+    } else if native_history(&mut call.body).is_none() {
+        return error(BAD);
+    }
     // Bound time to a complete JSON response or to streaming headers. Once
     // streaming, the signed client's per-read timeout applies to the body.
-    let response = tokio::time::timeout(Duration::from_secs(360), send(&signer, call, &target))
+    let response = tokio::time::timeout(Duration::from_secs(360), send(&signer, call, target))
         .await
         .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT));
     response.unwrap_or_else(|status| {
@@ -226,12 +248,64 @@ const INPUT_FIELDS: [&str; 3] = [
     "cache_creation_input_tokens",
 ];
 
+// Native Invoke supports typed content blocks directly. Preserve their order,
+// signatures, cache marks, and arbitrary tool JSON; only wrap bare result text.
+fn native_history(body: &mut Value) -> Option<()> {
+    for msg in body.get_mut("messages")?.as_array_mut()? {
+        let assistant = msg["role"] == "assistant";
+        let Some(blocks) = msg.get_mut("content")?.as_array_mut() else {
+            continue;
+        };
+        for block in blocks {
+            match block["type"].as_str()? {
+                "tool_use" if assistant => valid_tool(block)?,
+                "tool_result" if !assistant => {
+                    if block["tool_use_id"].as_str()?.is_empty() {
+                        return None;
+                    }
+                    match block.get_mut("content") {
+                        None | Some(Value::String(_)) => (),
+                        Some(Value::Array(parts)) => {
+                            for part in parts {
+                                if part.is_string() {
+                                    *part = json!({"type":"text","text":part.take()});
+                                } else if part["type"] == "image" {
+                                    converse::image_source(part)?;
+                                } else {
+                                    part["type"].as_str()?;
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                "image" if !assistant => {
+                    converse::image_source(block)?;
+                }
+                "tool_use" | "tool_result" | "image" => return None,
+                _ => (),
+            }
+        }
+    }
+    Some(())
+}
+
 fn normalize_message(value: &mut Value, model: &str) -> Option<()> {
     if value["type"] != "message"
         || value["role"] != "assistant"
         || value["id"].as_str().is_none_or(str::is_empty)
         || !value["content"].is_array()
     {
+        return None;
+    }
+    let mut saw_tool = false;
+    for block in value.get("content")?.as_array()? {
+        if block["type"].as_str()? == "tool_use" {
+            valid_tool(block)?;
+            saw_tool = true;
+        }
+    }
+    if value["stop_reason"] == "tool_use" && !saw_tool {
         return None;
     }
     let usage = &value["usage"];
@@ -258,11 +332,26 @@ fn normalize_message(value: &mut Value, model: &str) -> Option<()> {
     Some(())
 }
 
+fn valid_tool(block: &Value) -> Option<()> {
+    if block["id"].as_str()?.is_empty() || block["name"].as_str()?.is_empty() {
+        return None;
+    }
+    block["input"].as_object()?;
+    Some(())
+}
+
+#[derive(PartialEq)]
+enum Block {
+    Text,
+    Tool(String),
+    Other,
+}
+
 #[derive(PartialEq)]
 enum Phase {
     Start,
     Ready,
-    Block(u64),
+    Block(u64, Block),
     Stopping,
     Complete,
 }
@@ -275,14 +364,20 @@ pub(super) struct MessageStream {
     model: String,
     phase: Phase,
     input: [u64; 3],
+    next_index: u64,
+    saw_tool: bool,
+    converse: Option<converse::Stream>,
 }
 
 impl MessageStream {
-    fn new(model: String) -> Self {
+    fn new(model: String, wire: Wire) -> Self {
         Self {
             model,
             phase: Phase::Start,
             input: [0; 3],
+            next_index: 0,
+            saw_tool: false,
+            converse: (wire == Wire::Converse).then(converse::Stream::default),
         }
     }
 
@@ -290,7 +385,19 @@ impl MessageStream {
         self.phase == Phase::Complete
     }
 
-    pub(super) fn translate(&mut self, mut event: Value) -> Option<Value> {
+    pub(super) fn translate(&mut self, kind: &str, event: Value) -> Option<Vec<Value>> {
+        let events = match &mut self.converse {
+            Some(state) => state.events(kind, &event, &self.phase)?,
+            None if kind == "chunk" => vec![event],
+            None => return None,
+        };
+        events
+            .into_iter()
+            .map(|event| self.normalize(event))
+            .collect()
+    }
+
+    fn normalize(&mut self, mut event: Value) -> Option<Value> {
         match event["type"].as_str()? {
             "ping" => return Some(json!({"type":"ping"})),
             "message_start" if self.phase == Phase::Start => {
@@ -300,17 +407,73 @@ impl MessageStream {
                 self.phase = Phase::Ready;
             }
             "content_block_start" if self.phase == Phase::Ready => {
-                event["content_block"]["type"].as_str()?;
-                self.phase = Phase::Block(event["index"].as_u64()?);
+                let index = event["index"].as_u64()?;
+                if index != self.next_index {
+                    return None;
+                }
+                let block = &event["content_block"];
+                let active = match block["type"].as_str()? {
+                    "text" => {
+                        block["text"].as_str()?;
+                        Block::Text
+                    }
+                    "tool_use" => {
+                        valid_tool(block)?;
+                        if !block["input"].as_object()?.is_empty() {
+                            return None;
+                        }
+                        Block::Tool(String::new())
+                    }
+                    _ => Block::Other,
+                };
+                self.phase = Phase::Block(index, active);
             }
-            "content_block_delta" if self.phase == Phase::Block(event["index"].as_u64()?) => {
-                event["delta"]["type"].as_str()?;
+            "content_block_delta" => {
+                let Phase::Block(index, active) = &mut self.phase else {
+                    return None;
+                };
+                if event["index"].as_u64()? != *index {
+                    return None;
+                }
+                let delta = &event["delta"];
+                match (active, delta["type"].as_str()?) {
+                    (Block::Tool(fragments), "input_json_delta") => {
+                        let next = delta["partial_json"].as_str()?;
+                        if next.len() > MAX_BYTES - fragments.len() {
+                            return None;
+                        }
+                        fragments.push_str(next);
+                    }
+                    (Block::Tool(_), _) | (_, "input_json_delta") => return None,
+                    (Block::Text, "text_delta") => {
+                        delta["text"].as_str()?;
+                    }
+                    // Other native Claude delta types are kept intact.
+                    _ => (),
+                }
             }
-            "content_block_stop" if self.phase == Phase::Block(event["index"].as_u64()?) => {
+            "content_block_stop" => {
+                let Phase::Block(index, active) = &self.phase else {
+                    return None;
+                };
+                if event["index"].as_u64()? != *index {
+                    return None;
+                }
+                if let Block::Tool(fragments) = active {
+                    if !fragments.is_empty() {
+                        // The wire fragments stay byte-for-byte intact. A
+                        // partial/malformed object cannot end a successful turn.
+                        serde_json::from_str::<serde_json::Map<String, Value>>(fragments).ok()?;
+                    }
+                    self.saw_tool = true;
+                }
+                self.next_index = index.checked_add(1)?;
                 self.phase = Phase::Ready;
             }
             "message_delta" if self.phase == Phase::Ready => {
-                event["delta"]["stop_reason"].as_str()?;
+                if event["delta"]["stop_reason"].as_str()? == "tool_use" && !self.saw_tool {
+                    return None;
+                }
                 let usage = event.get_mut("usage")?.as_object_mut()?;
                 usage.get("output_tokens")?.as_u64()?;
                 for (key, first) in INPUT_FIELDS.into_iter().zip(self.input) {

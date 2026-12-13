@@ -11,6 +11,7 @@ pub mod rate_limit;
 pub mod responses;
 pub mod server;
 pub mod session;
+pub mod sse;
 pub mod streaming;
 pub mod upstream;
 

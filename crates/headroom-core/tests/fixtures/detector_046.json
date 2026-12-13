@@ -1,0 +1,1443 @@
+{
+  "capture-247811aecfdec556": {
+    "input": "diff --combined merged.py\nindex aaa..bbb..ccc 100644\n--- a/merged.py\n+++ b/merged.py\n@@@ -1,4 -1,4 +1,5 @@@\n  unchanged\n- branch_a_only\n -branch_b_only\n++merge_added\n",
+    "expected": {
+      "content_type": "diff",
+      "confidence": 1.0,
+      "metadata": {
+        "header_matches": 3,
+        "change_lines": 1
+      }
+    },
+    "documents": []
+  },
+  "capture-37c86907c057e293": {
+    "input": "package com.example;\n\npublic class Foo {\n    @Override\n    public String toString() { return \"foo\"; }\n}\n\nprivate interface Bar {}\nprotected enum Baz { A, B }\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.7857142857142857,
+      "metadata": {
+        "language": "java",
+        "pattern_matches": 5
+      }
+    },
+    "documents": [
+      [
+        127,
+        129,
+        false
+      ]
+    ]
+  },
+  "capture-3a0b14d2dea7c876": {
+    "input": "Just some prose text without any structure or special markers.",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "capture-3ba74a1f57c5351e": {
+    "input": "<div>a</div>\n<span>b</span>\n<script>x()</script>\n<style>y</style>",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "capture-4efe946303371867": {
+    "input": "",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.0,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "capture-53400da2b7dd2428": {
+    "input": "import x from 'y';\nexport const foo = 1;\nfunction bar() { return 42; }\nconst f = async function() {};\nmodule.exports = { foo, bar };\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": ";",
+        "columns": 2
+      }
+    },
+    "documents": [
+      [
+        98,
+        100,
+        false
+      ]
+    ]
+  },
+  "capture-552d30c30c2a6793": {
+    "input": "diff --git a/foo.py b/foo.py\nindex abc..def 100644\n--- a/foo.py\n+++ b/foo.py\n@@ -1,3 +1,3 @@\n-old line\n+new line\n unchanged\n",
+    "expected": {
+      "content_type": "diff",
+      "confidence": 1.0,
+      "metadata": {
+        "header_matches": 3,
+        "change_lines": 2
+      }
+    },
+    "documents": []
+  },
+  "capture-5e8e1bc29f6c71c5": {
+    "input": "import os\nfrom typing import Any\n\n@dataclass\nclass Foo:\n    \"\"\"Docstring.\"\"\"\n    def bar(self):\n        return 42\n\ndef baz():\n    pass\n\nif __name__ == '__main__':\n    baz()\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.850909090909091,
+      "metadata": {
+        "language": "python",
+        "pattern_matches": 8
+      }
+    },
+    "documents": []
+  },
+  "capture-628c8985c40adb7d": {
+    "input": "INFO starting build\nWARN deprecated API used\nERROR compilation failed\nFAILED test_x\nPASSED test_y\n============================================\n",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.9500000000000001,
+      "metadata": {
+        "pattern_matches": 6,
+        "error_matches": 3,
+        "total_lines": 6
+      }
+    },
+    "documents": []
+  },
+  "capture-67f4b1a1697c8aa9": {
+    "input": "interface User { id: number; name: string; }\ntype Maybe<T> = T | null;\nenum Color { Red, Green, Blue }\nfunction f(x: number): boolean { return x > 0; }\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.76,
+      "metadata": {
+        "language": "typescript",
+        "pattern_matches": 3
+      }
+    },
+    "documents": []
+  },
+  "capture-70fbb444a583fe3c": {
+    "input": "   \n\t  \n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.0,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "capture-71d648a39e151a72": {
+    "input": "============================= test session starts ==============================\ntests/test_0.py::test_case PASSED\ntests/test_1.py::test_case PASSED\ntests/test_2.py::test_case PASSED\ntests/test_3.py::test_case PASSED\ntests/test_4.py::test_case PASSED\nFAILED tests/test_5.py::test_bad\nTraceback (most recent call last)\n",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.5375,
+      "metadata": {
+        "pattern_matches": 3,
+        "error_matches": 1,
+        "total_lines": 8
+      }
+    },
+    "documents": []
+  },
+  "capture-79e6b68a05a1c639": {
+    "input": "src/main.py:42:def process():\nsrc/util.py:13:    return None\nlib/x.py:7:class X:\ntests/test_a.py:3:    assert True",
+    "expected": {
+      "content_type": "search",
+      "confidence": 1.0,
+      "metadata": {
+        "matching_lines": 4,
+        "total_lines": 4
+      }
+    },
+    "documents": []
+  },
+  "capture-7e145153192c11a1": {
+    "input": "<p>just one tag</p>",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "capture-7fde660489bc47aa": {
+    "input": "[]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 0,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        0,
+        2,
+        false
+      ]
+    ]
+  },
+  "capture-837b272f1604eaaa": {
+    "input": "package main\n\nimport \"fmt\"\n\ntype Foo struct { ID int }\n\nfunc (f *Foo) Bar() int { return f.ID }\n\nfunc main() { fmt.Println(\"hi\") }\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.9,
+      "metadata": {
+        "language": "go",
+        "pattern_matches": 5
+      }
+    },
+    "documents": []
+  },
+  "capture-9fb76321d31ed64c": {
+    "input": "{\"foo\": \"bar\"}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        14,
+        false
+      ]
+    ]
+  },
+  "capture-bc4488ce189d1c86": {
+    "input": "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"},{\"id\":3,\"name\":\"c\"}]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 1.0,
+      "metadata": {
+        "item_count": 3,
+        "is_dict_array": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        61,
+        true
+      ]
+    ]
+  },
+  "capture-bf9b9ceb4b70dcd0": {
+    "input": "use std::collections::HashMap;\n\npub struct Foo { id: u32 }\n\nimpl Foo {\n    pub fn new() -> Self { Self { id: 0 } }\n}\n\nfn main() {}\n#[derive(Debug)]\nenum Color { Red, Green }\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.89,
+      "metadata": {
+        "language": "rust",
+        "pattern_matches": 7
+      }
+    },
+    "documents": [
+      [
+        128,
+        130,
+        false
+      ]
+    ]
+  },
+  "capture-cabc55445af63e2f": {
+    "input": "[1, 2, 3, 4, 5]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 5,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        0,
+        15,
+        false
+      ]
+    ]
+  },
+  "capture-d100a9ac7a3671da": {
+    "input": "<!DOCTYPE html>\n<html>\n<head><title>x</title></head>\n<body><div><span>hi</span></div></body>\n</html>",
+    "expected": {
+      "content_type": "html",
+      "confidence": 1.0,
+      "metadata": {
+        "has_doctype": true,
+        "has_html_tag": true,
+        "structural_tags": 2
+      }
+    },
+    "documents": []
+  },
+  "blank": {
+    "input": "\t  \r\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.0,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "list-empty": {
+    "input": "[]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 0,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        0,
+        2,
+        false
+      ]
+    ]
+  },
+  "list-dictionaries": {
+    "input": "[{\"id\": 1}, {\"id\": 2}]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 1.0,
+      "metadata": {
+        "item_count": 2,
+        "is_dict_array": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        22,
+        true
+      ]
+    ]
+  },
+  "list-scalar": {
+    "input": "[1, 2, 3]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 3,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        0,
+        9,
+        false
+      ]
+    ]
+  },
+  "list-mixed": {
+    "input": "[{},2,{\"x\": 1}]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 3,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        0,
+        15,
+        false
+      ]
+    ]
+  },
+  "object": {
+    "input": "{\"domains\": [{\"name\": \"左\"}, {\"name\": \"右\"}]}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        47,
+        true
+      ]
+    ]
+  },
+  "object-duplicate": {
+    "input": "{\"a\": 1, \"a\": 2}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        16,
+        false
+      ]
+    ]
+  },
+  "object-spaces": {
+    "input": " \n {\"domains\": [{\"name\": \"左\"}, {\"name\": \"右\"}]} \r\n",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        3,
+        50,
+        true
+      ]
+    ]
+  },
+  "join": {
+    "input": "{\"id\":1} {\"id\":2} {\"id\":3}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 1.0,
+      "metadata": {
+        "item_count": 3,
+        "is_dict_array": true,
+        "concatenated": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        8,
+        false
+      ],
+      [
+        9,
+        17,
+        false
+      ],
+      [
+        18,
+        26,
+        false
+      ]
+    ]
+  },
+  "jsonl": {
+    "input": "{\"id\":1}\n{\"id\":2}\r\n",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 1.0,
+      "metadata": {
+        "item_count": 2,
+        "is_dict_array": true,
+        "concatenated": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        8,
+        false
+      ],
+      [
+        9,
+        17,
+        false
+      ]
+    ]
+  },
+  "compact-join": {
+    "input": "{\"id\":1}{\"id\":2}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 1.0,
+      "metadata": {
+        "item_count": 2,
+        "is_dict_array": true,
+        "concatenated": true
+      }
+    },
+    "documents": [
+      [
+        0,
+        8,
+        false
+      ],
+      [
+        8,
+        16,
+        false
+      ]
+    ]
+  },
+  "mixed-join": {
+    "input": "{\"id\":1} \"loose string\"",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        0,
+        8,
+        false
+      ]
+    ]
+  },
+  "minority": {
+    "input": "{\"id\":1} prose between {\"id\":2}",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        0,
+        8,
+        false
+      ],
+      [
+        23,
+        31,
+        false
+      ]
+    ]
+  },
+  "prefix": {
+    "input": "Exit code: 0\n{\"domains\": [{\"name\": \"左\"}, {\"name\": \"右\"}]}",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        13,
+        60,
+        true
+      ]
+    ]
+  },
+  "escape": {
+    "input": "出力: {\"data\":[{\"a\":\"} \\\\\"},{\"b\":\"\\\"\"}]} 終",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.9,
+      "metadata": {
+        "is_dict_array": false,
+        "is_object": true
+      }
+    },
+    "documents": [
+      [
+        8,
+        42,
+        true
+      ]
+    ]
+  },
+  "bulk-exact": {
+    "input": "前後[1]",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 1,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        6,
+        9,
+        false
+      ]
+    ]
+  },
+  "bulk-under": {
+    "input": "説明文[1]",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        9,
+        12,
+        false
+      ]
+    ]
+  },
+  "truncated": {
+    "input": "[{\"time\":\"2026-12-03 10:20:30\",\"message\":\"error\"},",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.8500000000000001,
+      "metadata": {
+        "pattern_matches": 1,
+        "error_matches": 1,
+        "total_lines": 1
+      }
+    },
+    "documents": [
+      [
+        1,
+        49,
+        false
+      ]
+    ]
+  },
+  "embedded": {
+    "input": "Tool result: {\"domains\": [{\"name\": \"左\"}, {\"name\": \"右\"}]} and a list [1, 2, 3] done",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        13,
+        60,
+        true
+      ],
+      [
+        72,
+        81,
+        false
+      ]
+    ]
+  },
+  "invalid-shell": {
+    "input": "before {unquoted: [{\"id\": 1}, {\"id\": 2}], extra: [1]} after",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        18,
+        40,
+        true
+      ],
+      [
+        49,
+        52,
+        false
+      ]
+    ]
+  },
+  "dangling-shell": {
+    "input": "before [dangling [{\"id\": 1}, {\"id\": 2}] after",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        17,
+        39,
+        true
+      ]
+    ]
+  },
+  "prose-braces": {
+    "input": "prose with a [note] and {braces} but no JSON",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "quoted-bracket": {
+    "input": "\"just a quoted sentence\"",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "nested-order": {
+    "input": "前 [[],{}] 後 {\"domains\": [{\"name\": \"左\"}, {\"name\": \"右\"}]}!",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        4,
+        11,
+        false
+      ],
+      [
+        16,
+        63,
+        true
+      ]
+    ]
+  },
+  "four-fifths": {
+    "input": "test [{},{},{},{},2] done",
+    "expected": {
+      "content_type": "json_array",
+      "confidence": 0.8,
+      "metadata": {
+        "item_count": 5,
+        "is_dict_array": false
+      }
+    },
+    "documents": [
+      [
+        5,
+        20,
+        true
+      ]
+    ]
+  },
+  "below-four-fifths": {
+    "input": "test [{},{},{},2] done",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        5,
+        17,
+        false
+      ]
+    ]
+  },
+  "single-record": {
+    "input": "test [{}] done",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": [
+      [
+        5,
+        9,
+        false
+      ]
+    ]
+  },
+  "scalar": {
+    "input": "42",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "diff-search": {
+    "input": "diff --git a/app b/app\nsrc/app.py:10:def main():\nsrc/app.py:20:print('hello')\nREADME.md:5:usage\n",
+    "expected": {
+      "content_type": "diff",
+      "confidence": 0.7,
+      "metadata": {
+        "header_matches": 1,
+        "change_lines": 0
+      }
+    },
+    "documents": []
+  },
+  "diff-log": {
+    "input": "diff --git a/app b/app\n+INFO hello\n-WARN old",
+    "expected": {
+      "content_type": "diff",
+      "confidence": 0.7999999999999999,
+      "metadata": {
+        "header_matches": 1,
+        "change_lines": 2
+      }
+    },
+    "documents": []
+  },
+  "html-log": {
+    "input": "<!DOCTYPE html><html><body>INFO</body></html>",
+    "expected": {
+      "content_type": "html",
+      "confidence": 0.9,
+      "metadata": {
+        "has_doctype": true,
+        "has_html_tag": true,
+        "structural_tags": 0
+      }
+    },
+    "documents": []
+  },
+  "html-search": {
+    "input": "<!DOCTYPE html><html>\nsrc/app.py:10:def main():\nsrc/app.py:20:print('hello')\nREADME.md:5:usage\n</html>",
+    "expected": {
+      "content_type": "html",
+      "confidence": 0.8,
+      "metadata": {
+        "has_doctype": true,
+        "has_html_tag": true,
+        "structural_tags": 0
+      }
+    },
+    "documents": []
+  },
+  "sparse-html": {
+    "input": "<html><title>too sparse</title></html>",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "git-log": {
+    "input": "On branch v1\nUntracked files:\n\told/INFO.md\n\tnew/ERROR.md",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 1.0,
+      "metadata": {
+        "format": "git_status"
+      }
+    },
+    "documents": []
+  },
+  "grep-context": {
+    "input": "a/b-1-line\na/b-2-hit",
+    "expected": {
+      "content_type": "search",
+      "confidence": 1.0,
+      "metadata": {
+        "matching_lines": 2,
+        "total_lines": 2
+      }
+    },
+    "documents": []
+  },
+  "grep-colon-dash": {
+    "input": "a/b:1-line\na/b:2-hit",
+    "expected": {
+      "content_type": "search",
+      "confidence": 1.0,
+      "metadata": {
+        "matching_lines": 2,
+        "total_lines": 2
+      }
+    },
+    "documents": []
+  },
+  "grep-single": {
+    "input": "src/app.py:42:def main():",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "grep-equals": {
+    "input": "key=value:1:text\nother=value:2:more",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "ts-slash": {
+    "input": "2026/10/11T01:05:01 hello\n2026/10/12T01:05:04 bye",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "ts-clock": {
+    "input": "13:08:10.001 sent\n13:08:10.002 received",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "go-panic": {
+    "input": "panic: boom\ngoroutine 1 [running]:\n\tmain.go:2 +0x20",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.8,
+      "metadata": {
+        "pattern_matches": 3,
+        "error_matches": 0,
+        "total_lines": 3
+      }
+    },
+    "documents": []
+  },
+  "rust-panic": {
+    "input": "thread 'main' panicked at\nstack backtrace:\n    1: call",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.8,
+      "metadata": {
+        "pattern_matches": 3,
+        "error_matches": 0,
+        "total_lines": 3
+      }
+    },
+    "documents": []
+  },
+  "cmtrace": {
+    "input": "<![LOG[message]LOG]!><time=\"12:00\" date=\"2026\">",
+    "expected": {
+      "content_type": "build",
+      "confidence": 0.8,
+      "metadata": {
+        "pattern_matches": 1,
+        "error_matches": 0,
+        "total_lines": 1
+      }
+    },
+    "documents": []
+  },
+  "table": {
+    "input": "| col | name |\n|:---|--:|\n| 1 | apple |",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.95,
+      "metadata": {
+        "format": "markdown",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "table-loose": {
+    "input": "name|value\n---|---\na|b",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.95,
+      "metadata": {
+        "format": "markdown",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "table-prefix": {
+    "input": "note\n| col | name |\n|:---|--:|\n| 1 | apple |",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "table-list": {
+    "input": "| col | name |\n|:---|--:|\n| 1 | apple |\n- n | b",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "table-suffix": {
+    "input": "| col | name |\n|:---|--:|\n| 1 | apple |\nactual answer",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "table-escaped": {
+    "input": "| col | name |\n|:---|--:|\n| 1 | apple |\n| a\\|b | pear |",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "table-tail": {
+    "input": "| col | name |\n|:---|--:|\n| 1 | apple |\n\n| col | name |\n|:---|--:|\n| 1 | apple |",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "table-first": {
+    "input": "a,b;c\nv,w;x\nk,m;l",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": ",",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "fixed": {
+    "input": "PID    USER   DLL\n101    sam    lib\n102    sky    api\n103    one    app",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.7,
+      "metadata": {
+        "format": "fixed_width",
+        "columns": 3
+      }
+    },
+    "documents": []
+  },
+  "yaml": {
+    "input": "environment:\n  name: test\n  zone: west\n  tags:\n    - quiet",
+    "expected": {
+      "content_type": "structured_config",
+      "confidence": 0.9,
+      "metadata": {
+        "flavor": "yaml",
+        "keys": 4,
+        "list_items": 1
+      }
+    },
+    "documents": []
+  },
+  "ini": {
+    "input": "[service]\nname=server\nmode: fast",
+    "expected": {
+      "content_type": "structured_config",
+      "confidence": 0.95,
+      "metadata": {
+        "flavor": "ini",
+        "sections": 1,
+        "assignments": 2
+      }
+    },
+    "documents": []
+  },
+  "toml-multiline": {
+    "input": "[a]\ntext = \"\"\"\n# not a comment\n\"\"\"\nx = \"1\"\ny = \"2\"\n",
+    "expected": {
+      "content_type": "structured_config",
+      "confidence": 0.8999999999999999,
+      "metadata": {
+        "flavor": "toml",
+        "sections": 1,
+        "assignments": 3
+      }
+    },
+    "documents": []
+  },
+  "toml": {
+    "input": "[service]\nname=\"server\"\nenabled=true",
+    "expected": {
+      "content_type": "structured_config",
+      "confidence": 0.95,
+      "metadata": {
+        "flavor": "toml",
+        "sections": 1,
+        "assignments": 2
+      }
+    },
+    "documents": []
+  },
+  "markdown-frontmatter": {
+    "input": "---\nname: foo\ntitle: bar\nkey: item\n---\n# Title\nSome text",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "python": {
+    "input": "import os\nfrom pathlib import Path\n@cached\nclass App:\n    pass\ndef main():\n    \"\"\"Run.\"\"\"",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8628571428571429,
+      "metadata": {
+        "language": "python",
+        "pattern_matches": 6
+      }
+    },
+    "documents": []
+  },
+  "python-tie": {
+    "input": "import one\nimport two\nimport three",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "python",
+        "pattern_matches": 3
+      }
+    },
+    "documents": []
+  },
+  "go": {
+    "input": "package main\nfunc x() {}\nfunc y() {}",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "go",
+        "pattern_matches": 3
+      }
+    },
+    "documents": [
+      [
+        22,
+        24,
+        false
+      ],
+      [
+        34,
+        36,
+        false
+      ]
+    ]
+  },
+  "php": {
+    "input": "<?php\nnamespace Demo;\nuse Models\\App;\nfunction app() {}",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.88,
+      "metadata": {
+        "language": "php",
+        "pattern_matches": 4
+      }
+    },
+    "documents": [
+      [
+        53,
+        55,
+        false
+      ]
+    ]
+  },
+  "rust": {
+    "input": "fn main() {}\nstruct Item;\nimpl Item {}",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "rust",
+        "pattern_matches": 3
+      }
+    },
+    "documents": [
+      [
+        10,
+        12,
+        false
+      ],
+      [
+        36,
+        38,
+        false
+      ]
+    ]
+  },
+  "csharp": {
+    "input": "using App;\nnamespace Demo;\npublic record A;",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": ";",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "java": {
+    "input": "package com;\npublic class Foo\npublic class Bar",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "java",
+        "pattern_matches": 3
+      }
+    },
+    "documents": []
+  },
+  "typescript": {
+    "input": "interface Item {}\ninterface Node {}\ntype User = string",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "typescript",
+        "pattern_matches": 3
+      }
+    },
+    "documents": [
+      [
+        15,
+        17,
+        false
+      ],
+      [
+        33,
+        35,
+        false
+      ]
+    ]
+  },
+  "javascript": {
+    "input": "const x=1;\nlet y=2;\nfunction f() {}",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.8600000000000001,
+      "metadata": {
+        "language": "javascript",
+        "pattern_matches": 3
+      }
+    },
+    "documents": [
+      [
+        33,
+        35,
+        false
+      ]
+    ]
+  },
+  "code-two": {
+    "input": "import os\ndef main():",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "search-footer-1": {
+    "input": "src/app.py:10:def main():\nsrc/app.py:20:print('hello')\nREADME.md:5:usage\nplain\n",
+    "expected": {
+      "content_type": "search",
+      "confidence": 0.85,
+      "metadata": {
+        "matching_lines": 3,
+        "total_lines": 4
+      }
+    },
+    "documents": []
+  },
+  "search-footer-6": {
+    "input": "src/app.py:10:def main():\nsrc/app.py:20:print('hello')\nREADME.md:5:usage\nplain\nplain\nplain\nplain\nplain\nplain\n",
+    "expected": {
+      "content_type": "search",
+      "confidence": 0.6,
+      "metadata": {
+        "matching_lines": 3,
+        "total_lines": 9
+      }
+    },
+    "documents": []
+  },
+  "search-footer-7": {
+    "input": "src/app.py:10:def main():\nsrc/app.py:20:print('hello')\nREADME.md:5:usage\nplain\nplain\nplain\nplain\nplain\nplain\nplain\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "code-footer-27": {
+    "input": "import os\nfrom pathlib import Path\n@cached\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\n",
+    "expected": {
+      "content_type": "source_code",
+      "confidence": 0.5,
+      "metadata": {
+        "language": "python",
+        "pattern_matches": 3
+      }
+    },
+    "documents": []
+  },
+  "code-footer-28": {
+    "input": "import os\nfrom pathlib import Path\n@cached\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\nplain\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-,-7": {
+    "input": "foo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nn\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-,-8": {
+    "input": "foo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-,-9": {
+    "input": "foo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nfoo,bar\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8300000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": ",",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "delimiter-tab-7": {
+    "input": "foo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nn\nn\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.77,
+      "metadata": {
+        "format": "csv",
+        "delimiter": "\t",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "delimiter-tab-8": {
+    "input": "foo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nn\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8,
+      "metadata": {
+        "format": "csv",
+        "delimiter": "\t",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "delimiter-tab-9": {
+    "input": "foo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nfoo\tbar\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8300000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": "\t",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "delimiter-|-7": {
+    "input": "foo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nn\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-|-8": {
+    "input": "foo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-|-9": {
+    "input": "foo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nfoo|bar\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8300000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": "|",
+        "columns": 2
+      }
+    },
+    "documents": []
+  },
+  "delimiter-;-7": {
+    "input": "foo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nn\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-;-8": {
+    "input": "foo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nn\nn\n",
+    "expected": {
+      "content_type": "text",
+      "confidence": 0.5,
+      "metadata": {}
+    },
+    "documents": []
+  },
+  "delimiter-;-9": {
+    "input": "foo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nfoo;bar\nn\n",
+    "expected": {
+      "content_type": "tabular",
+      "confidence": 0.8300000000000001,
+      "metadata": {
+        "format": "csv",
+        "delimiter": ";",
+        "columns": 2
+      }
+    },
+    "documents": []
+  }
+}

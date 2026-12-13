@@ -142,28 +142,37 @@ class RustCompressor:
                         "tokens_saved": 0, "compression_ratio": 0.0, "transforms": []}
             if len(_encode(updated)) >= len(_encode(messages)):
                 return None
-            # Lossless text folds can start with a table-like heading too.
-            # This bridge accepts only JSON candidates, never a mixed reply.
             transforms = result.get("transforms")
             if (not isinstance(transforms, list) or not transforms
-                    or any(tag != "smart_crusher:compaction" for tag in transforms)):
+                    or not all(isinstance(tag, str) for tag in transforms)):
                 return None
-            for path, old, new in _edits(messages, updated):
-                if (not _allowed(path[1:], messages[path[0]]) or not _render(new)
-                        or len(new.encode()) >= len(old.encode())):
+            edits = list(_edits(messages, updated))
+            for path, old, new in edits:
+                if not _allowed(path[1:], messages[path[0]]) or len(new.encode()) >= len(old.encode()):
                     return None
-                rows = _decode(old.encode())
-                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-                    return None
-            return {
+            return self._verify(messages, edits, {
                 "messages": updated, "tokens_before": before, "tokens_after": after,
                 "tokens_saved": saved, "compression_ratio": saved / before,
                 "transforms": transforms,
-            }
+            })
         except (OSError, http.client.HTTPException, ValueError, TypeError, OverflowError, RecursionError):
             return None
         finally:
             conn.close()
+
+    @staticmethod
+    def _verify(messages, edits, result):
+        # Text folds can start with a table-like heading too. The standard
+        # bridge accepts only JSON candidates, never a mixed reply.
+        if any(tag != "smart_crusher:compaction" for tag in result["transforms"]):
+            return None
+        for _, old, new in edits:
+            if not _render(new):
+                return None
+            rows = _decode(old.encode())
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                return None
+        return result
 
 
 def _splice(raw, edits):

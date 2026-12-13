@@ -1,34 +1,24 @@
-//! Content-type detection for routing tool output to the right compressor.
-//!
-//! Port of headroom/transforms/content_detector.py detect_content_type,
-//! simplified to a pure [ContentType] verdict. Detectors run in this
-//! priority order (per the port spec; the Python module checks diff and
-//! HTML before search/log, this port follows the spec's ordering):
-//!
-//! 1. JSON_ARRAY - the trimmed text parses as a JSON array of >= 5 items;
-//!    human-readable Git status with a path is protected as TABULAR;
-//! 2. SEARCH_RESULTS - grep-style 'file:line:content' rows and grep
-//!    -A/-B/-C context shapes;
-//! 3. BUILD_OUTPUT - compiler / test / lint log lines;
-//! 4. GIT_DIFF - 'diff --git' headers, '--- a/' lines, '@@' hunks;
-//! 5. HTML - doctype / html / head / body tags and structural markup;
-//! 6. TABULAR - markdown tables, consistently delimited CSV/TSV, and
-//!    space-aligned fixed-width command output;
-//! 7. STRUCTURED_CONFIG - YAML key/list shapes and TOML/INI sections
-//!    (structural only: no TOML/INI parser confirmation);
-//! 8. SOURCE_CODE - per-language code patterns;
-//! 9. PLAIN_TEXT - fallback.
+//! Tool-output detection and guarded routing. Adapted from the v0.46.0
+//! Python detector (Apache-2.0; see NOTICE). The detector reports the
+//! upstream wire label, confidence, and evidence. Compression callers
+//! must also check eligibility: a log-like truncated JSON document, for
+//! example, may have a high log score but must never be treated as a log.
+//! Config flavor is a structural hint, not TOML/INI parser validation.
+
+mod json;
+
+pub use json::{minify_embedded_json, scan_json_documents, JsonDocument, JsonScan};
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// The kind of content a tool result holds; routes it to a compressor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentType {
-    /// Structured JSON array data (SmartCrusher's native format).
+    /// The Python JSON route (includes objects, wrappers and object streams).
     JsonArray,
     /// grep / ripgrep style file:line:content output.
     SearchResults,
@@ -85,14 +75,6 @@ static GREP_CONTEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GREP_COLON_DASH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<path>[^\s:]+):(?P<line>\d+)-").expect("grep colon-dash pattern must compile")
-});
-/// A timestamped log row has the same colon-delimited shape as a grep row but
-/// must never be treated as one (mirrors lossless_compaction).
-static TIMESTAMP_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\s*\[?(?:\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}|\d{2}/\d{2}/\d{2,4}[ T]\d{1,2}:\d{2}|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{1,2}:\d{2}|\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s|\]|$))",
-    )
-    .expect("timestamp row pattern must compile")
 });
 
 // --- diff shapes -----------------------------------------------------------
@@ -193,14 +175,6 @@ static LOG_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^Caused by: ",
         r"^\s*\.\.\. \d+ more$",
         r"^<!\[LOG\[",
-        // cargo / pytest / jest shapes from the port spec
-        r"^\s*(Compiling|Checking)\s",
-        r"^\s*Finished\s",
-        r"^\s*test result:",
-        r"^test \S.*\.\.\. (ok|FAILED|ignored)",
-        r"^(note|help):",
-        r"^\s*running \d+ tests?",
-        r"^\s*\d+ passed",
     ];
     PATTERNS
         .iter()
@@ -288,71 +262,93 @@ static CODE_PATTERNS: LazyLock<Vec<(&'static str, Vec<Regex>)>> = LazyLock::new(
         .collect()
 });
 
-/// Detect the content type of a tool result, in the priority order documented
-/// on the module. Empty or whitespace-only text is plain.
-pub fn detect_content_type(text: &str) -> ContentType {
-    if text.trim().is_empty() {
-        return ContentType::PlainText;
-    }
-    let trimmed = text.trim_start();
-    if let Some(t) = try_detect_json(text) {
-        return t;
-    }
-    // A JSON-shaped but truncated/invalid blob is not a log: fail closed to
-    // plain text rather than letting timestamp-like array fragments route to
-    // LogCompressor.
-    let json_shaped = trimmed.starts_with('{') || {
-        trimmed.starts_with('[')
-            && trimmed[1..]
-                .trim_start()
-                .chars()
-                .next()
-                .is_some_and(|c| matches!(c, '{' | '"' | ']' | '-' | '0'..='9'))
-    };
-    if json_shaped && serde_json::from_str::<Value>(trimmed).is_err() {
-        return ContentType::PlainText;
-    }
-    // These are paths and index states, not prose or log records. A path
-    // itself may contain a log keyword or look like a numbered search hit.
-    if is_git_status(text) {
-        return ContentType::Tabular;
-    }
-    if let Some(t) = try_detect_search(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_log(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_diff(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_html(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_tabular(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_structured_config(text) {
-        return t;
-    }
-    if let Some(t) = try_detect_code(text) {
-        return t;
-    }
-    ContentType::PlainText
+/// A v0.46.0 detector verdict. Metadata contains counts and format hints,
+/// never a copy of the supplied content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectionResult {
+    pub content_type: ContentType,
+    pub confidence: f64,
+    pub metadata: Value,
 }
 
-/// JSON by PARSING, not by surface patterns: the trimmed text must parse as
-/// a JSON array of at least 5 items (the port's stand-in for the Python bulk
-/// fraction gate).
-fn try_detect_json(text: &str) -> Option<ContentType> {
-    let trimmed = text.trim();
-    let value: Value = serde_json::from_str(trimmed).ok()?;
-    let array = value.as_array()?;
-    if array.len() >= 5 {
-        Some(ContentType::JsonArray)
-    } else {
-        None
+impl DetectionResult {
+    fn new(content_type: ContentType, confidence: f64, metadata: Value) -> Self {
+        Self {
+            content_type,
+            confidence,
+            metadata,
+        }
     }
+}
+
+/// Report the detector label, including for shapes the compressor declines.
+pub fn detect_content_type(text: &str) -> ContentType {
+    detect_content(text).content_type
+}
+
+/// Detailed detector API. Distinctive diff/HTML headers precede search and
+/// build matches. Fixed-width output is a last resort, after source code.
+pub fn detect_content(text: &str) -> DetectionResult {
+    if let Some((result, _)) = json::detect(text) {
+        return result;
+    }
+    detect_non_json(text)
+}
+
+fn detect_non_json(text: &str) -> DetectionResult {
+    if text.trim().is_empty() {
+        return DetectionResult::new(ContentType::PlainText, 0.0, json!({}));
+    }
+    try_detect_diff(text)
+        .or_else(|| try_detect_html(text))
+        .or_else(|| {
+            is_git_status(text).then(|| {
+                DetectionResult::new(ContentType::Tabular, 1.0, json!({"format":"git_status"}))
+            })
+        })
+        .or_else(|| try_detect_search(text))
+        .or_else(|| try_detect_log(text))
+        .or_else(|| try_detect_tabular(text))
+        .or_else(|| try_detect_structured_config(text))
+        .or_else(|| try_detect_code(text))
+        .or_else(|| try_detect_fixed_width(text))
+        .unwrap_or_else(|| DetectionResult::new(ContentType::PlainText, 0.5, json!({})))
+}
+
+/// Choose the safe compressor for a tool result. None means return the
+/// original bytes, not "fall back to prose". The array compressor cannot
+/// consume wrappers, objects or JSONL losslessly. The generic prose routes
+/// cannot safely remove a delimiter inside an embedded record array (#3673).
+pub fn detect_for_compression(text: &str) -> Option<ContentType> {
+    if let Some((_, whole_array)) = json::detect(text) {
+        return whole_array.then_some(ContentType::JsonArray);
+    }
+    if json::looks_truncated(text) {
+        return None;
+    }
+    let scan = scan_json_documents(text);
+    if !scan.complete
+        || scan.documents.iter().any(|doc| {
+            doc.carries_record_array
+                || !crate::compaction::parses_faithfully(&text[doc.range.clone()])
+        })
+    {
+        return None;
+    }
+    let kind = detect_non_json(text).content_type;
+    // A markdown table embedded in prose no longer claims the tabular
+    // label. Don't let the change inadvertently make its rows lossy.
+    if kind == ContentType::PlainText && text.contains('|') {
+        let lines: Vec<_> = text
+            .split('\n')
+            .filter(|l| !l.trim().is_empty())
+            .take(50)
+            .collect();
+        if try_detect_markdown_table(&lines).is_some() {
+            return None;
+        }
+    }
+    Some(kind)
 }
 
 // Adapted from the v0.46.0 Python content detector (Apache-2.0; see NOTICE).
@@ -426,7 +422,7 @@ fn grep_context_line(line: &str) -> bool {
 /// True for 'path:line:content' rows, 'path:NN-content' and 'path-NN-content'
 /// context rows; timestamped log rows are never search rows.
 fn is_search_result_line(line: &str) -> bool {
-    if TIMESTAMP_ROW_RE.is_match(line) {
+    if crate::pipeline::timestamp_row(line) {
         return false;
     }
     if SEARCH_LINE_RE.is_match(line) || GREP_COLON_DASH_RE.is_match(line) {
@@ -438,7 +434,7 @@ fn is_search_result_line(line: &str) -> bool {
 
 /// grep/ripgrep results: at least 2 matching lines and >= 30% of the
 /// non-empty lines (first 100 lines).
-fn try_detect_search(text: &str) -> Option<ContentType> {
+fn try_detect_search(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text.split('\n').take(100).collect();
     let matching = lines
         .iter()
@@ -451,15 +447,23 @@ fn try_detect_search(text: &str) -> Option<ContentType> {
     if non_empty == 0 {
         return None;
     }
-    if (matching as f64) / (non_empty as f64) < 0.3 {
+    let ratio = matching as f64 / non_empty as f64;
+    let confidence = (0.4 + ratio * 0.6).min(1.0);
+    if ratio < 0.3 || confidence < 0.6 {
         return None;
     }
-    Some(ContentType::SearchResults)
+    Some(DetectionResult::new(
+        ContentType::SearchResults,
+        confidence,
+        json!({
+            "matching_lines": matching, "total_lines": non_empty
+        }),
+    ))
 }
 
 /// Build/log output: pattern-matching lines with a confidence gate,
 /// mirroring the Python thresholds (ratio >= 0.1, confidence >= 0.5).
-fn try_detect_log(text: &str) -> Option<ContentType> {
+fn try_detect_log(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text.split('\n').take(200).collect();
     let mut pattern_matches = 0usize;
     let mut error_matches = 0usize;
@@ -489,11 +493,17 @@ fn try_detect_log(text: &str) -> Option<ContentType> {
     if confidence < 0.5 {
         return None;
     }
-    Some(ContentType::BuildOutput)
+    Some(DetectionResult::new(
+        ContentType::BuildOutput,
+        confidence,
+        json!({
+            "pattern_matches":pattern_matches,"error_matches":error_matches,"total_lines":non_empty
+        }),
+    ))
 }
 
 /// Unified diff: headers plus +/- change lines, confidence >= 0.7.
-fn try_detect_diff(text: &str) -> Option<ContentType> {
+fn try_detect_diff(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text.split('\n').take(500).collect();
     let mut headers = 0usize;
     let mut changes = 0usize;
@@ -512,12 +522,18 @@ fn try_detect_diff(text: &str) -> Option<ContentType> {
     if confidence < 0.7 {
         return None;
     }
-    Some(ContentType::GitDiff)
+    Some(DetectionResult::new(
+        ContentType::GitDiff,
+        confidence,
+        json!({
+            "header_matches":headers,"change_lines":changes
+        }),
+    ))
 }
 
 /// HTML: doctype / html / head / body tags and structural markup density,
 /// confidence >= 0.7 (first 3000 chars).
-fn try_detect_html(text: &str) -> Option<ContentType> {
+fn try_detect_html(text: &str) -> Option<DetectionResult> {
     let sample: String = text.chars().take(3000).collect();
     let has_doctype = HTML_DOCTYPE_RE.is_match(&sample);
     let has_html_tag = HTML_TAG_RE.is_match(&sample);
@@ -544,12 +560,17 @@ fn try_detect_html(text: &str) -> Option<ContentType> {
     if confidence.min(1.0) < 0.7 {
         return None;
     }
-    Some(ContentType::Html)
+    Some(DetectionResult::new(
+        ContentType::Html,
+        confidence.min(1.0),
+        json!({
+            "has_doctype":has_doctype, "has_html_tag":has_html_tag, "structural_tags":structural
+        }),
+    ))
 }
 
-/// Tabular text: markdown tables first, then delimited CSV/TSV, then
-/// space-aligned fixed-width output.
-fn try_detect_tabular(text: &str) -> Option<ContentType> {
+/// Tabular text: whole markdown tables, then delimited CSV/TSV.
+fn try_detect_tabular(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text
         .split('\n')
         .filter(|line| !line.trim().is_empty())
@@ -558,13 +579,38 @@ fn try_detect_tabular(text: &str) -> Option<ContentType> {
     if lines.len() < 3 {
         return None;
     }
-    if try_detect_markdown_table(&lines).is_some() {
-        return Some(ContentType::Tabular);
+    if let Some(markdown) = try_detect_markdown_table(&lines) {
+        if is_whole_markdown_table(text) {
+            return Some(markdown);
+        }
+        // Markdown inside a CSV cell is fine; reinterpreting a partial
+        // table as pipe-delimited data is not.
+        return try_detect_delimited(&lines).filter(|d| d.metadata["delimiter"] != "|");
     }
-    if try_detect_delimited(&lines).is_some() {
-        return Some(ContentType::Tabular);
+    try_detect_delimited(&lines)
+}
+
+fn is_whole_markdown_table(text: &str) -> bool {
+    if text.contains("\\|") {
+        return false;
     }
-    try_detect_fixed_width(text)
+    let mut rows = text.trim().split('\n');
+    let (Some(header), Some(separator)) = (rows.next(), rows.next()) else {
+        return false;
+    };
+    let cols = md_cell_count(header);
+    if cols < 2 || !is_md_separator(separator) {
+        return false;
+    }
+    let leading = header.trim_start().starts_with('|');
+    let mut body = rows.peekable();
+    body.peek().is_some()
+        && body.all(|row| {
+            md_cell_count(row) == cols
+                && row.trim_start().starts_with('|') == leading
+                && !is_md_separator(row)
+                && !FIXED_WIDTH_LIST_RE.is_match(row)
+        })
 }
 
 fn md_cell_count(row: &str) -> usize {
@@ -582,11 +628,15 @@ fn is_md_separator(row: &str) -> bool {
     cells.len() >= 2 && cells.iter().all(|cell| MD_SEP_CELL_RE.is_match(cell))
 }
 
-fn try_detect_markdown_table(lines: &[&str]) -> Option<ContentType> {
+fn try_detect_markdown_table(lines: &[&str]) -> Option<DetectionResult> {
     for pair in lines.windows(2) {
         let (header, sep) = (pair[0], pair[1]);
         if header.contains('|') && is_md_separator(sep) && md_cell_count(header) >= 2 {
-            return Some(ContentType::Tabular);
+            return Some(DetectionResult::new(
+                ContentType::Tabular,
+                0.95,
+                json!({"format":"markdown","columns":md_cell_count(header)}),
+            ));
         }
     }
     None
@@ -594,12 +644,12 @@ fn try_detect_markdown_table(lines: &[&str]) -> Option<ContentType> {
 
 /// CSV/TSV by a delimiter with a consistent per-line column count, guarded
 /// against prose that merely contains the delimiter.
-fn try_detect_delimited(lines: &[&str]) -> Option<ContentType> {
+fn try_detect_delimited(lines: &[&str]) -> Option<DetectionResult> {
     let sample: Vec<&str> = lines.iter().take(20).copied().collect();
     if sample.len() < 3 {
         return None;
     }
-    let mut best: Option<f64> = None;
+    let mut best: Option<DetectionResult> = None;
     for (delim, min_consistency) in [(',', 0.85f64), ('\t', 0.7), (';', 0.85), ('|', 0.85)] {
         let counts: Vec<usize> = sample
             .iter()
@@ -630,14 +680,15 @@ fn try_detect_delimited(lines: &[&str]) -> Option<ContentType> {
             continue;
         }
         let confidence = (0.5 + consistency * 0.3 + ncols.min(5) as f64 * 0.03).min(0.95);
-        if best.is_none_or(|b| confidence > b) {
-            best = Some(confidence);
+        if best.as_ref().is_none_or(|b| confidence > b.confidence) {
+            best = Some(DetectionResult::new(
+                ContentType::Tabular,
+                confidence,
+                json!({"format":"csv","delimiter":delim,"columns":ncols}),
+            ));
         }
     }
-    match best {
-        Some(confidence) if confidence >= 0.6 => Some(ContentType::Tabular),
-        _ => None,
-    }
+    best.filter(|result| result.confidence >= 0.6)
 }
 
 /// Prose reads like sentences and has wordy cells; either rejects the
@@ -653,16 +704,13 @@ fn looks_like_prose(sample: &[&str], delim: char) -> bool {
     if enders as f64 / sample.len() as f64 >= 0.5 {
         return true;
     }
-    let cells: Vec<&str> = sample
-        .iter()
-        .flat_map(|row| row.split(delim))
-        .map(str::trim)
-        .collect();
-    let total_words: usize = cells
-        .iter()
-        .map(|cell| cell.split_whitespace().count())
-        .sum();
-    (total_words as f64 / cells.len() as f64) > 3.0
+    let mut words = 0;
+    let mut cells = 0;
+    for cell in sample.iter().flat_map(|row| row.split(delim)) {
+        words += cell.split_whitespace().count();
+        cells += 1;
+    }
+    words as f64 / cells as f64 > 3.0
 }
 
 /// Count the column gaps shared by at least 90% of the lines. A gutter is a
@@ -676,13 +724,11 @@ fn fixed_width_gutters(lines: &[&str]) -> usize {
     let need = (9 * n).div_ceil(10);
     let mut hits = [0usize; FIXED_WIDTH_MAX_COLS];
     for line in lines {
-        let chars: Vec<char> = line.chars().collect();
-        let start = chars.iter().take_while(|c| **c == ' ').count();
-        for (i, ch) in chars.iter().enumerate() {
-            if i >= FIXED_WIDTH_MAX_COLS {
-                break;
-            }
-            if i >= start && *ch == ' ' {
+        let mut started = false;
+        for (i, ch) in line.chars().take(FIXED_WIDTH_MAX_COLS).enumerate() {
+            if ch != ' ' {
+                started = true;
+            } else if started {
                 hits[i] += 1;
             }
         }
@@ -710,7 +756,7 @@ fn code_like_line(line: &str) -> bool {
 
 /// Space-aligned command output (ls -l, ps aux, docker ps): >= 2 shared
 /// gutters after list/prose/code guards.
-fn try_detect_fixed_width(text: &str) -> Option<ContentType> {
+fn try_detect_fixed_width(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text
         .split('\n')
         .filter(|line| !line.trim().is_empty())
@@ -748,13 +794,63 @@ fn try_detect_fixed_width(text: &str) -> Option<ContentType> {
     if gaps < 2 {
         return None;
     }
-    Some(ContentType::Tabular)
+    Some(DetectionResult::new(
+        ContentType::Tabular,
+        0.7,
+        json!({"format":"fixed_width","columns":gaps+1}),
+    ))
+}
+
+/// Structural hint only: prefer TOML when the section values are typed.
+/// Neither flavor is parsed or rewritten by the lossy compressor.
+fn section_flavor(body: &[&str]) -> Option<&'static str> {
+    let mut toml = true;
+    let mut ini = CONFIG_SECTION_RE.is_match(body[0]);
+    let mut multiline: Option<&str> = None;
+    for line in body {
+        if let Some(delimiter) = multiline {
+            if line.contains(delimiter) {
+                multiline = None;
+            }
+            continue;
+        }
+        if CONFIG_SECTION_RE.is_match(line) {
+            continue;
+        }
+        ini &= INI_ASSIGN_RE.is_match(line) || line.starts_with(char::is_whitespace);
+        if !TOML_ASSIGN_RE.is_match(line) {
+            toml = false;
+            continue;
+        }
+        let value = line.split_once('=')?.1.trim_start();
+        // Closing triple quotes and the data between them are not
+        // malformed assignment lines, even at column zero.
+        for delimiter in ["\"\"\"", "\x27\x27\x27"] {
+            if value
+                .strip_prefix(delimiter)
+                .is_some_and(|s| !s.contains(delimiter))
+            {
+                multiline = Some(delimiter);
+            }
+        }
+        toml &= value.starts_with(['"', '\'', '[', '{', '+', '-'])
+            || value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || matches!(
+                value.split_whitespace().next(),
+                Some("true" | "false" | "nan" | "inf")
+            );
+    }
+    if toml && multiline.is_none() {
+        Some("toml")
+    } else {
+        ini.then_some("ini")
+    }
 }
 
 /// Structured config: TOML/INI section shapes (structural only, no parser
 /// confirmation) and the YAML key/list/document-marker heuristic with prose
 /// and front-matter guards.
-fn try_detect_structured_config(text: &str) -> Option<ContentType> {
+fn try_detect_structured_config(text: &str) -> Option<DetectionResult> {
     let head = text.trim_start().chars().next()?;
     if head == '{' || head == '<' {
         // JSON objects and markup are never config
@@ -792,8 +888,14 @@ fn try_detect_structured_config(text: &str) -> Option<ContentType> {
         let share = (sections + assigns) as f64 / body.len() as f64;
         if assigns >= 2 && share >= 0.6 {
             let confidence = (0.7 + share * 0.25).min(0.95);
-            if confidence >= 0.6 {
-                return Some(ContentType::StructuredConfig);
+            if text.chars().take(1_000_001).count() <= 1_000_000 {
+                if let Some(flavor) = section_flavor(&body) {
+                    return Some(DetectionResult::new(
+                        ContentType::StructuredConfig,
+                        confidence,
+                        json!({"flavor":flavor,"sections":sections,"assignments":assigns}),
+                    ));
+                }
             }
         }
     }
@@ -876,7 +978,11 @@ fn try_detect_structured_config(text: &str) -> Option<ContentType> {
     if confidence < 0.6 {
         return None;
     }
-    Some(ContentType::StructuredConfig)
+    Some(DetectionResult::new(
+        ContentType::StructuredConfig,
+        confidence,
+        json!({"flavor":"yaml","keys":yaml_keys,"list_items":yaml_lists}),
+    ))
 }
 
 /// Python's re.match equivalent: the pattern must match at position 0.
@@ -886,7 +992,7 @@ fn anchored(pattern: &Regex, line: &str) -> bool {
 
 /// Source code: per-language patterns, at least 3 matching lines for the
 /// best language (first 100 lines).
-fn try_detect_code(text: &str) -> Option<ContentType> {
+fn try_detect_code(text: &str) -> Option<DetectionResult> {
     let lines: Vec<&str> = text.split('\n').take(100).collect();
     if lines.is_empty() {
         return None;
@@ -909,11 +1015,21 @@ fn try_detect_code(text: &str) -> Option<ContentType> {
             }
         }
     }
-    let best = scores.iter().max_by_key(|(_, score)| *score)?;
-    if best.1 < 3 {
+    // Python's max() keeps the first language encountered on ties.
+    let &(language, score) = scores.iter().rev().max_by_key(|(_, score)| *score)?;
+    if score < 3 {
         return None;
     }
-    Some(ContentType::SourceCode)
+    let non_empty = lines.iter().filter(|line| !line.trim().is_empty()).count();
+    let ratio = score as f64 / non_empty.max(1) as f64;
+    let confidence = (0.4 + ratio * 0.4 + score as f64 * 0.02).min(1.0);
+    (confidence >= 0.5).then(|| {
+        DetectionResult::new(
+            ContentType::SourceCode,
+            confidence,
+            json!({"language":language,"pattern_matches":score}),
+        )
+    })
 }
 
 /// Exact file reads must survive both lossy compression and cross-turn
@@ -1282,18 +1398,14 @@ Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
     }
 
     #[test]
-    fn small_or_non_array_json_is_not_json_array() {
-        // fewer than 5 items falls through to plain text
-        assert_eq!(detect_content_type("[1, 2]"), ContentType::PlainText);
-        assert_eq!(
-            detect_content_type("[{\"a\": 1}, {\"b\": 2}]"),
-            ContentType::PlainText
-        );
-        // a JSON object is not an array under this port's rule
-        assert_eq!(
-            detect_content_type("{\"a\": 1, \"b\": 2}"),
-            ContentType::PlainText
-        );
+    fn small_arrays_and_objects_are_json_but_objects_are_not_array_inputs() {
+        for text in ["[1, 2]", r#"[{"a": 1}, {"b": 2}]"#] {
+            assert_eq!(detect_content_type(text), ContentType::JsonArray);
+            assert_eq!(detect_for_compression(text), Some(ContentType::JsonArray));
+        }
+        let object = r#"{"a": 1, "b": 2}"#;
+        assert_eq!(detect_content_type(object), ContentType::JsonArray);
+        assert_eq!(detect_for_compression(object), None);
     }
 
     #[test]
@@ -1313,7 +1425,10 @@ Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump!";
     #[test]
     fn invalid_json_does_not_fall_through_to_log() {
         let truncated = "[{\"time\":\"2026-12-03 10:20:30\",\"message\":\"error\"},";
-        assert_eq!(detect_content_type(truncated), ContentType::PlainText);
+        // The Python heuristic scores the ERROR payload as a log. The
+        // compression route must nevertheless preserve every byte.
+        assert_eq!(detect_content_type(truncated), ContentType::BuildOutput);
+        assert_eq!(detect_for_compression(truncated), None);
     }
 
     #[test]

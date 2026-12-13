@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::kompress_native::Attempt;
 
-use headroom_core::content::{detect_content_type, ContentType};
+use headroom_core::content::{detect_for_compression, ContentType};
 use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_core::transforms::diff_compressor::DiffCompressor;
 use headroom_core::transforms::log_compressor::LogCompressor;
@@ -475,7 +475,9 @@ fn compress_tool_output(
     if headroom_core::ccr::contains_ccr_marker(&original) {
         return Ok(false);
     }
-    let kind = detect_content_type(&original);
+    let Some(kind) = detect_for_compression(&original) else {
+        return Ok(false);
+    };
     // Value parsing otherwise silently keeps only the last duplicate key.
     if kind == ContentType::JsonArray && !headroom_core::compaction::parses_faithfully(&original) {
         return Ok(false);
@@ -1386,8 +1388,62 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(detect_content_type(&prose), ContentType::PlainText);
+        assert_eq!(detect_for_compression(&prose), Some(ContentType::PlainText));
         prose
+    }
+
+    #[test]
+    fn two_record_results_must_roundtrip_if_compacted() {
+        let prose = compressible_prose();
+        let rows = vec![
+            json!({"status":"pending","items":prose}),
+            json!({"status":"paid","items":prose}),
+        ];
+        let mut text = serde_json::to_string(&rows).unwrap();
+        let mut summary = CompressionSummary::default();
+        assert!(compress_text_in_place(
+            &mut text,
+            "",
+            &compression_test_config(),
+            None,
+            &mut summary,
+        )
+        .unwrap());
+        assert_eq!(summary.strategies, ["smart_crusher:compaction"]);
+        assert!(summary.ccr_hashes.is_empty());
+        assert!(headroom_core::compaction::verify::decodes_to(&text, &rows));
+    }
+
+    #[test]
+    fn structured_prose_is_not_a_text_crusher_input_on_either_wire() {
+        let prose = compressible_prose();
+        let rows = json!([{"id":1,"notes":prose},{"id":2,"status":"shipped"}]);
+        let object = json!({"records":rows,"count":2}).to_string();
+        let stream = format!("{}\n{}", rows[0], rows[1]);
+        let store = CompressionStore::open_memory().unwrap();
+        let config = compression_test_config();
+        for input in [
+            object.clone(),
+            stream,
+            rows.to_string(),
+            format!("Exit code: 0\n{rows}"),
+            format!("{prose}\n{rows}\n{prose}"),
+            object[..object.len() - 3].to_owned(),
+        ] {
+            let anthropic = compressible_anthropic_tool_body(&input);
+            let mut openai = anthropic.clone();
+            openai["messages"][1] = json!({"role":"assistant","tool_calls":[
+                {"id":"tu_1","type":"function","function":{"name":"custom_tool","arguments":"{}"}}
+            ]});
+            openai["messages"][2] = json!({"role":"tool","tool_call_id":"tu_1","content":input});
+            for (format, body) in [
+                (WireFormat::Anthropic, anthropic),
+                (WireFormat::OpenAi, openai),
+            ] {
+                let result = compress_request_body(&body, format, &config, Some(&store)).unwrap();
+                assert!(matches!(result, CompressOutcome::Unchanged { .. }));
+            }
+        }
     }
 
     #[test]

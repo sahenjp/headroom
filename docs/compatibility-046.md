@@ -1,0 +1,100 @@
+# Check v0.46.0 compatibility offline
+
+The reference is [headroomlabs-ai/headroom at af9f752](https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623).
+Use a clean export with executable bits intact, a separate target directory,
+and trusted local builds. The gate checks all 2,973 tracked files as a Git
+tree before it uses the release's Python policy modules. It reports SHA-256
+digests of the supplied binaries for traceability. This does **not** prove
+their origin: build them yourself from the corresponding trees.
+
+## Separate listener for one fixed upstream
+
+```sh
+headroom native-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8788
+```
+
+This explicit profile forwards HTTP and WebSocket traffic to **one trusted
+origin**, not the provider selected from the incoming path. Unlike
+`headroom proxy`, it never compresses request bodies, injects tools, signs,
+discovers accounts or chooses an alternative destination. Use only a
+destination that should receive the callers' provider credentials.
+It accepts HTTPS or loopback HTTP, pins the origin and optional path
+prefix, rejects per-request overrides, rewrites Host to that origin, does
+not follow redirects and ignores system HTTP proxies. For internal TLS,
+`HEADROOM_CA_BUNDLE` may name an absolute PEM file up to 4 MiB. This
+adds roots for the fixed destination without disabling name checks.
+
+The listener itself is loopback-only. Set `HEADROOM_PROXY_TOKEN` in the
+process environment and send it as `x-headroom-proxy-token` separately
+from the real provider authorization. It is never a URL parameter.
+`/healthz` is local; `/healthz/upstream` tests the origin's root health
+path. The two listener addresses must have different local ports. Set
+`--metrics-require-loopback true` for an additional peer check on scrapes.
+Use `--enable-responses-streaming false` to forward Responses SSE without
+the telemetry parser. An explicit disable via `--disable-features` or
+`HEADROOM_DISABLE_FEATURES` for `openai_responses_streaming` wins even
+over `--enable-responses-streaming true`. Other rollout controls are
+not emulated. Durations are positive up to 24 h, request bodies and WS
+frames up to 128 MiB. The shutdown timeout bounds draining rather than
+waiting indefinitely on hung peers.
+
+For the same profile in a standalone executable, explicitly build
+`cargo build --locked --offline -p headroom-cli --example headroom-proxy`.
+The resulting `target/debug/examples/headroom-proxy` is **not** the
+upstream binary used as the oracle below.
+
+## Reproduce the gate
+
+Linux x86-64, recent Rust for the upstream AWS dependencies, Python 3.12,
+OpenSSL, and a preloaded Cargo cache are needed for this recipe. Prepare
+the [hash-locked SDK environment](../adapters/python-compat/README.md#inspect-the-pinned-sdk-surface)
+separately. Run from this port's repository root. None of these commands
+downloads dependencies, launches real sign-in or calls a cloud service.
+
+```sh
+set -eu
+# Absolute paths, outside both source trees. SDK_PY is the venv interpreter.
+: "${PINNED_SOURCE:?}" "${ORACLE_TARGET:?}" "${SDK_PY:?}"
+port_target="$PWD/target"
+(
+  cd "$PINNED_SOURCE"
+  export CARGO_TARGET_DIR="$ORACLE_TARGET"
+  cargo build --offline --locked -p headroom-proxy --bin headroom-proxy
+  cargo test --offline --locked -p headroom-proxy --test sse_framing \
+    --test sse_anthropic --test sse_openai_chat --test sse_openai_responses
+)
+export CARGO_TARGET_DIR="$port_target"
+cargo build --offline --locked -p headroom-cli --bin headroom
+cargo build --offline --locked -p headroom-core --example verify_046
+cargo test --offline --locked -p headroom-proxy --test sse_contract_046 \
+  --no-run --message-format=json > "$port_target/contract-build.jsonl"
+contract=$(python3 -I -c '
+import json,sys
+events = map(json.loads, sys.stdin)
+print(next(e["executable"] for e in events if e.get("executable")
+           and e.get("target", {}).get("name") == "sse_contract_046"))
+' < "$port_target/contract-build.jsonl")
+python3 -I -B scripts/compat_046.py \
+  --candidate "$port_target/debug/headroom" \
+  --upstream "$PINNED_SOURCE" \
+  --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
+  --python "$SDK_PY" --sse-contract "$contract" \
+  --codec "$port_target/debug/examples/verify_046"
+```
+
+The JSON report separates **pass**, **different**, **reference_only**,
+**unverified** and **error**. Exit 1 means a known difference or missing
+proof, exit 2 means a broken check or invalid setup. Missing optional
+inputs do not turn into a pass. No automatic sign-in or production traffic
+is used to fill the gaps. Exit 0 is reserved for every required contract
+passing; the present offline-only suite cannot assert live eligibility.
+
+The native comparisons use two local executables and a synthetic peer.
+They inspect methods, paths, repeated query fields, request and response
+bytes, duplicate headers, credential separation, health probes, cold
+counters and Responses SSE observations with the parser on and off.
+Option names are a separate inventory, not behavioral evidence. Python
+exports are fingerprinted by name, signature and result fields, then
+classified separately from tested bridge calls. Delegated Python code,
+estimator counts, offline provider mocks and successful fixture replays
+do not establish full release compatibility.

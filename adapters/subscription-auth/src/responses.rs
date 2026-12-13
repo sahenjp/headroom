@@ -26,6 +26,49 @@ impl Session {
         Ok(visible)
     }
 
+    /// Buffer a bounded public SSE response until a verified text completion.
+    /// Re-encode only JSON data events; never reflect provider headers, raw
+    /// errors, comments, diagnostics, or data following the terminal event.
+    #[cfg(unix)]
+    pub(crate) async fn relay(&mut self, body: &Value) -> Result<Vec<u8>> {
+        let mut response = self.responses(body).await?;
+        let grant = self.inner.grant.as_ref().ok_or(Error::Reauthorize)?;
+        let mut stream = Stream::default();
+        let mut output = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+            let done = stream.feed(&chunk, |event| {
+                let kind = event["type"].as_str().ok_or(Error::InvalidResponse)?;
+                if !kind.starts_with("response.")
+                    || kind.len() > 128
+                    || !kind
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
+                    || !event["error"].is_null()
+                    || !event["response"]["error"].is_null()
+                    || grant.reflected(event)
+                {
+                    return Err(Error::InvalidResponse);
+                }
+                output.extend_from_slice(b"event: ");
+                output.extend_from_slice(kind.as_bytes());
+                output.extend_from_slice(b"\ndata: ");
+                serde_json::to_writer(&mut output, event).map_err(|_| Error::InvalidResponse)?;
+                output.extend_from_slice(b"\n\n");
+                if output.len() > 16 * 1024 * 1024 {
+                    return Err(Error::InvalidResponse);
+                }
+                Ok(())
+            })?;
+            if let Some(text) = done {
+                if grant.reflected_text(&text) {
+                    return Err(Error::InvalidResponse);
+                }
+                return Ok(output);
+            }
+        }
+        Err(Error::InvalidResponse)
+    }
+
     /// Check the current account's catalog, then send one text prompt. Returns
     /// only the final assistant text, never a partial response or a raw error.
     pub async fn prompt(&mut self, model: &str, input: &str) -> Result<String> {
@@ -67,6 +110,14 @@ struct Stream {
 
 impl Stream {
     fn push(&mut self, chunk: &[u8]) -> Result<Option<String>> {
+        self.feed(chunk, |_| Ok(()))
+    }
+
+    fn feed(
+        &mut self,
+        chunk: &[u8],
+        mut emit: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Option<String>> {
         if chunk.len() > 16 * 1024 * 1024 - self.total {
             return Err(Error::InvalidResponse);
         }
@@ -78,7 +129,7 @@ impl Stream {
                 continue;
             }
             if matches!(b, b'\n' | b'\r') {
-                let done = self.line()?;
+                let done = self.line(&mut emit)?;
                 self.line.clear();
                 if done.is_some() {
                     return Ok(done);
@@ -90,7 +141,7 @@ impl Stream {
         Ok(None)
     }
 
-    fn line(&mut self) -> Result<Option<String>> {
+    fn line(&mut self, emit: &mut impl FnMut(&Value) -> Result<()>) -> Result<Option<String>> {
         let mut line = self.line.as_slice();
         if !self.started {
             self.started = true;
@@ -109,13 +160,15 @@ impl Stream {
                 return Err(Error::InvalidResponse);
             }
             self.event.clear();
-            return match kind {
+            let completed = match kind {
                 "response.completed" => completed(&event["response"]).map(Some),
                 "response.failed" | "response.cancelled" | "response.incomplete" | "error" => {
                     Err(Error::Denied)
                 }
                 _ => Ok(None),
-            };
+            }?;
+            emit(&event)?;
+            return Ok(completed);
         }
         let mut fields = line.splitn(2, |&b| b == b':');
         let field = fields.next().unwrap_or_default();

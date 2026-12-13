@@ -10,6 +10,7 @@ pub mod inspect;
 pub mod install;
 pub mod memory_cmd;
 pub mod misc;
+pub mod native_proxy;
 pub mod passthrough;
 pub mod perf;
 pub mod wrap;

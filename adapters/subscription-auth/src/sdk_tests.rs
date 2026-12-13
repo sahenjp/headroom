@@ -114,7 +114,7 @@ async fn device_grant_to_real_sdk_with_bound_single_use_ipc_and_no_ambient_fallb
         ]).await;
         let login = Login::begin(mock.wire(), "unit-test-app").await.unwrap();
         assert_eq!(login.verification().1, "UNIT-TEST");
-        let session = login.finish().await.unwrap();
+        let session = Arc::new(Mutex::new(login.finish().await.unwrap()));
         assert_eq!(
             mock.next("/login/device/code").form()["client_id"],
             "unit-test-app"
@@ -128,7 +128,14 @@ async fn device_grant_to_real_sdk_with_bound_single_use_ipc_and_no_ambient_fallb
         let cwd = tempfile::tempdir().unwrap();
         let (answer, ()) = timeout(Duration::from_secs(8), async {
             tokio::join!(
-                session.invoke(reader, writer, cwd.path(), "test-model", "synthetic input"),
+                Runner::invoke(
+                    &session,
+                    reader,
+                    writer,
+                    cwd.path(),
+                    "test-model",
+                    "synthetic input"
+                ),
                 fake_runtime(peer, authorize)
             )
         })
@@ -141,4 +148,83 @@ async fn device_grant_to_real_sdk_with_bound_single_use_ipc_and_no_ambient_fallb
         }
         assert!(mock.requests.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn bounded_chat_proxy_uses_separate_real_sdk_sessions_on_one_grant() {
+    use crate::proxy::{
+        tests::{client, Stock},
+        Plan,
+    };
+
+    let mut mock = Mock::new(vec![
+        reply(json!({"device_code":"synthetic","user_code":"UNIT-TEST","verification_uri":"https://github.com/login/device","expires_in":30,"interval":1})),
+        reply(json!({"access_token":"ghu_fixture","refresh_token":"ghr_fixture","expires_in":28800,"token_type":"bearer","scope":""})),
+    ]).await;
+    let login = Login::begin(mock.wire(), "unit-test-app").await.unwrap();
+    let active = Arc::new(Mutex::new(login.finish().await.unwrap()));
+    mock.next("/login/device/code");
+    mock.next("/login/oauth/access_token");
+    let plan = Plan::new("test-model", 2).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut turns = 0;
+    let proxy = plan.chat(
+        |addr, ticket, _| {
+            tx.send((addr, ticket.to_owned())).unwrap();
+            Ok(())
+        },
+        std::future::pending(),
+        async |text| {
+            turns += 1;
+            let (app, peer) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(app);
+            let cwd = tempfile::tempdir().unwrap();
+            let (answer, ()) = tokio::join!(
+                Runner::invoke(&active, reader, writer, cwd.path(), "test-model", text),
+                fake_runtime(peer, true)
+            );
+            answer
+        },
+    );
+    let caller = async {
+        let (addr, first) = rx.recv().await.unwrap();
+        let mut stock = Stock::start(addr).await;
+        let payload = json!({"model":"test-model","messages":[{"role":"user","content":"synthetic input"}],"stream":false});
+        let path = format!("http://{}/v1/chat/completions", stock.addr);
+        let post = |ticket: &str| {
+            client()
+                .post(&path)
+                .bearer_auth(ticket)
+                .json(&payload)
+                .send()
+        };
+        let first_reply = post(&first).await.unwrap();
+        assert_eq!(first_reply.status(), 200);
+        let first_body = first_reply.json::<Value>().await.unwrap();
+        assert_eq!(
+            first_body["choices"][0]["message"]["content"],
+            "synthetic answer"
+        );
+        assert_eq!(first_body["model"], "test-model");
+        assert!(first_body.get("usage").is_none());
+        assert!(!first_body.to_string().contains("ghu_fixture"));
+        let (same, second) = rx.recv().await.unwrap();
+        assert_eq!(same, addr);
+        assert_ne!(first, second);
+        assert_eq!(post(&first).await.unwrap().status(), 403);
+        let second_reply = post(&second).await.unwrap();
+        assert_eq!(second_reply.status(), 200);
+        let second_body = second_reply.json::<Value>().await.unwrap();
+        assert_ne!(first_body["id"], second_body["id"]);
+        stock.finish(&[&first, &second]);
+    };
+    let (result, ()) = timeout(Duration::from_secs(45), async {
+        tokio::join!(proxy, caller)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Ok(2));
+    assert_eq!(turns, 2);
+    assert_eq!(Arc::strong_count(&active), 1);
+    assert!(mock.requests.try_recv().is_err());
 }

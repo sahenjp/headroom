@@ -32,6 +32,17 @@ pub struct Registration {
     subject_binding: String,
 }
 
+impl Registration {
+    /// Displayable, stable account/workspace discriminator without the email,
+    /// subject, issued client ID, access token or installation UUID.
+    pub fn label(&self) -> String {
+        format!(
+            "ChatGPT profile {}",
+            &oidc::digest(self.client.as_bytes())[..12]
+        )
+    }
+}
+
 pub struct Login {
     wire: Wire,
     registration: Option<Registration>,
@@ -55,7 +66,11 @@ fn valid_host_id(id: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
-        && uuid != "00000000-0000-0000-0000-000000000000"
+        && uuid.as_bytes()[14] == b'4'
+        && matches!(
+            uuid.as_bytes()[19].to_ascii_lowercase(),
+            b'8' | b'9' | b'a' | b'b'
+        )
 }
 
 impl Login {

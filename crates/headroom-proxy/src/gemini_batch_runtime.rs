@@ -8,8 +8,8 @@ use super::{
     Provider, ProxyState, Request, Response, Route, SharedState, StatusCode, Value,
 };
 use crate::gemini_batch::{
-    continue_once, key, model_matches, requests, text, text_answer, valid_batch, valid_model,
-    RETRIEVE,
+    key, model_matches, requests, resolve, text, text_answer, valid_batch, valid_model, Completed,
+    MAX_ROUNDS, RETRIEVE,
 };
 use axum::body::Body;
 use futures_util::{stream, StreamExt};
@@ -43,6 +43,9 @@ struct Pool {
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     readers: Arc<Semaphore>,
+    inspections: Semaphore,
+    max_rounds: u8,
+    user_arrays: bool,
 }
 
 // Neither poll headers nor the submitting credential enter this structure.
@@ -52,9 +55,24 @@ struct Submission {
     created: Instant,
     model: String,
     keys: HashSet<String>,
-    original: Bytes,
-    sent: Bytes,
-    _reserved: Reservation,
+    _slot: OwnedSemaphorePermit,
+    // Serialize only requests for this principal + batch, never hold the
+    // registry lock over a network operation or while waiting for another poll.
+    phase: tokio::sync::Mutex<Phase>,
+}
+
+enum Phase {
+    Pending {
+        original: Bytes,
+        sent: Bytes,
+        _bytes: OwnedSemaphorePermit,
+    },
+    // Set before the first possible POST. Cancellation cannot reopen a job.
+    Spent,
+    Cached {
+        done: Completed,
+        _bytes: OwnedSemaphorePermit,
+    },
 }
 
 struct Reservation {
@@ -70,14 +88,42 @@ impl Pool {
             by_name: Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_CONTEXTS)),
             bytes: Arc::new(Semaphore::new(POOL_BYTES)),
-            readers: Arc::new(Semaphore::new(4)),
+            readers: Arc::new(Semaphore::new(32)),
+            inspections: Semaphore::new(4),
+            max_rounds: 1,
+            user_arrays: false,
         }
+    }
+
+    // Only evict inactive completions, never pending work. Losing a cache
+    // entry degrades to upstream passthrough, not another paid request.
+    fn make_room(&self, bytes: usize, need_slot: bool) -> Option<()> {
+        let mut map = self.by_name.lock().ok()?;
+        while self.bytes.available_permits() < bytes
+            || (need_slot && self.slots.available_permits() == 0)
+        {
+            let key = map
+                .iter()
+                .filter(|(_, job)| {
+                    Arc::strong_count(job) == 1
+                        && job
+                            .phase
+                            .try_lock()
+                            .is_ok_and(|phase| !matches!(*phase, Phase::Pending { .. }))
+                })
+                .min_by_key(|(_, job)| job.created)?
+                .0
+                .clone();
+            map.remove(&key);
+        }
+        Some(())
     }
 
     fn reserve(&self, len: usize) -> Option<Reservation> {
         if len == 0 || len > CREATE_LIMIT {
             return None;
         }
+        self.make_room(2 * len, true)?;
         Some(Reservation {
             _slot: self.slots.clone().try_acquire_owned().ok()?,
             // A replacement must be strictly smaller than the original.
@@ -127,7 +173,19 @@ impl BatchRuntime {
         {
             return Self::default();
         }
-        Self(Some(Arc::new(Pool::new(base, salt))))
+        let mut pool = Pool::new(base, salt);
+        // Existing one-round deployments never incur additional calls unless
+        // the operator explicitly opts in to a larger per-row ceiling.
+        pool.max_rounds = match std::env::var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS") {
+            Err(std::env::VarError::NotPresent) => 1,
+            Ok(raw) => match raw.parse::<u8>() {
+                Ok(n @ 1..=MAX_ROUNDS) if raw.len() == 1 => n,
+                _ => return Self::default(),
+            },
+            _ => return Self::default(),
+        };
+        pool.user_arrays = std::env::var("HEADROOM_GEMINI_BATCH_USER_ARRAYS").as_deref() == Ok("1");
+        Self(Some(Arc::new(pool)))
     }
 
     pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
@@ -329,7 +387,9 @@ impl Candidate {
         let mut summary = CompressionSummary::default();
         for row in rows {
             let request = row.get_mut("request")?;
-            if let Some((new, local)) = prepare_row(state, request, model, &store) {
+            if let Some((new, local)) =
+                prepare_row(state, request, model, &store, self.pool.user_arrays)
+            {
                 *request = new;
                 summary.ccr_hashes.extend(local.ccr_hashes);
                 summary.strategies.extend(local.strategies);
@@ -350,9 +410,12 @@ impl Candidate {
             created: Instant::now(),
             model: model.into(),
             keys: source.keys().map(|k| k.to_string()).collect(),
-            original: Bytes::copy_from_slice(original),
-            sent: sent.clone(),
-            _reserved: reserved,
+            _slot: reserved._slot,
+            phase: tokio::sync::Mutex::new(Phase::Pending {
+                original: Bytes::copy_from_slice(original),
+                sent: sent.clone(),
+                _bytes: reserved._bytes,
+            }),
         });
         Some(Preparation {
             model: Some(model.into()),
@@ -375,6 +438,7 @@ fn prepare_row(
     original: &Value,
     model: &str,
     store: &CompressionStore,
+    user_arrays: bool,
 ) -> Option<(Value, CompressionSummary)> {
     if !original.as_object()?.keys().all(|k| {
         matches!(
@@ -417,6 +481,9 @@ fn prepare_row(
         &mut local,
         Some(store),
     )?;
+    if local.ccr_hashes.is_empty() && user_arrays {
+        compact_user_array(state, &mut request, store, &mut local)?;
+    }
     if local.ccr_hashes.is_empty() {
         return None;
     }
@@ -458,13 +525,114 @@ fn prepare_row(
     Some((request, local))
 }
 
+// The upstream native-tools fixture explicitly disables user-message
+// protection for an entire JSON list of string records. Keep ordinary prompts
+// and the default protected-user profile untouched. This additional opt-in
+// never widens access to shared CCR storage or accepts a client-made marker.
+fn compact_user_array(
+    state: &ProxyState,
+    request: &mut Value,
+    store: &CompressionStore,
+    summary: &mut CompressionSummary,
+) -> Option<()> {
+    use headroom_core::{
+        ccr::{ccr_hash, scalar_sentinel},
+        compaction::parses_faithfully,
+        transforms::smart_crusher::{SmartCrusher, SmartCrusherConfig},
+    };
+    if state.config.lossless || state.config.frozen_message_count != 0 {
+        return None;
+    }
+    let [turn] = request.get_mut("contents")?.as_array_mut()?.as_mut_slice() else {
+        return None;
+    };
+    if turn.get("role").is_some_and(|role| role != "user") {
+        return None;
+    }
+    let [part] = turn.get_mut("parts")?.as_array_mut()?.as_mut_slice() else {
+        return None;
+    };
+    let Value::String(source) = part.get_mut("text")? else {
+        return None;
+    };
+    if source.len() > 128 * 1024
+        || source.len() < state.config.min_chars_for_block_compression
+        || !source.trim_start().starts_with('[')
+        || !parses_faithfully(source)
+    {
+        return None;
+    }
+    let items = serde_json::from_str::<Vec<Value>>(source).ok()?;
+    if items.len() > 4096
+        || !items
+            .iter()
+            .all(|item| item.as_str().is_some_and(|s| !contains_ccr_marker(s)))
+    {
+        return None;
+    }
+    let counter = EstimatingTokenCounter::default();
+    let before = counter.count_text(source);
+    if before < state.config.min_tokens_to_compress {
+        return None;
+    }
+    let mut result = SmartCrusher::new(SmartCrusherConfig {
+        max_items_after_crush: 12,
+        ..Default::default()
+    })
+    .crush_array(&items, "", 1.0);
+    if result.strategy != "lossy" {
+        return None;
+    }
+    let reduced = result.compressed.as_array_mut()?;
+    let dropped = items.len().checked_sub(reduced.len().checked_sub(1)?)?;
+    let marker = reduced.last_mut()?;
+    if dropped == 0 || *marker != scalar_sentinel(dropped, result.cache_key.as_deref()?, dropped) {
+        return None;
+    }
+    // Bind the sentinel to the exact submitted text, including whitespace,
+    // rather than SmartCrusher's short key for the normalized JSON.
+    let hash = ccr_hash(source);
+    *marker = Value::String(scalar_sentinel(dropped, &hash, dropped));
+    let wire = serde_json::to_string(reduced).ok()?;
+    let after = counter.count_text(&wire);
+    if wire.len() >= source.len()
+        || after >= before
+        || store
+            .store_original(
+                source,
+                &wire,
+                before as i64,
+                after as i64,
+                None,
+                Some("smart_crusher"),
+            )
+            .ok()?
+            != hash
+    {
+        return None;
+    }
+    *source = wire;
+    summary.ccr_hashes.push(hash);
+    summary.strategies.push("smart_crusher".into());
+    Some(())
+}
+
 impl Transaction {
     pub(super) fn base(&self) -> &str {
         &self.request.pool.base
     }
 
-    // The first eligible callback takes ownership before network I/O. A
-    // duplicated GET, cancellation or expiry cannot authorize a second round.
+    // Every new turn and every delivered answer still requires a live binding.
+    fn active(&self, name: &str) -> bool {
+        self.submission.created.elapsed() < TTL
+            && self.request.pool.by_name.lock().is_ok_and(|map| {
+                map.get(&(self.request.scope, name.into()))
+                    .is_some_and(|v| Arc::ptr_eq(v, &self.submission))
+            })
+    }
+
+    // Terminal states, cancellation and duplicate name invalidation must
+    // never remove a newly bound submission for a reused name.
     fn claim(&self, name: &str) -> bool {
         self.claim_at(name, Instant::now())
     }
@@ -589,6 +757,20 @@ impl Transaction {
             }
             return out;
         }
+        // Bound parsed poll bodies as well as outbound continuations. Other
+        // admitted readers wait on their original provider response streams;
+        // a DELETE/cancel never waits behind a running continuation.
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let _inspection = if matches!(self.request.action, Action::Read(..)) {
+            let Ok(Ok(permit)) =
+                tokio::time::timeout_at(deadline, self.request.pool.inspections.acquire()).await
+            else {
+                return out;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let Some(raw) = buffer(&mut out).await else {
             return out;
         };
@@ -600,28 +782,13 @@ impl Transaction {
                 self.bind(&status);
             }
             Action::Read(name, headers) => {
-                let sub = &self.submission;
                 if !self.ready(&status, name) {
                     return out;
                 }
-                let mut claimed = None;
-                let work = continue_once(
-                    &sub.model,
-                    name,
-                    &sub.original,
-                    &sub.sent,
-                    &raw,
-                    |path, body| {
-                        let ours = *claimed.get_or_insert_with(|| self.claim(name));
-                        async move {
-                            if !ours {
-                                return None;
-                            }
-                            self.generate(state, headers, path, body).await
-                        }
-                    },
-                );
-                if let Ok(Some(answer)) = tokio::time::timeout(TIMEOUT, work).await {
+                if let Some(answer) = self
+                    .continue_poll(state, name, headers, &status, &raw, deadline)
+                    .await
+                {
                     *out.body_mut() = Body::from(answer);
                     for field in [
                         "content-length",
@@ -637,14 +804,110 @@ impl Transaction {
                         "cache-control",
                         HeaderValue::from_static("private, no-store"),
                     );
-                    state
-                        .metrics
-                        .inc("headroom_gemini_batches_continued_total", &[]);
                 }
             }
             Action::Forget(_) => unreachable!(),
         }
         out
+    }
+
+    async fn continue_poll(
+        &self,
+        state: &SharedState,
+        name: &str,
+        headers: &Headers,
+        status: &Value,
+        raw: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<u8>> {
+        use tokio::time::{timeout_at, Instant as Clock};
+
+        let pool = &self.request.pool;
+        let sub = &self.submission;
+        let mut phase = timeout_at(deadline, sub.phase.lock()).await.ok()?;
+        if !self.active(name) {
+            return None;
+        }
+        match &*phase {
+            Phase::Spent => return None,
+            Phase::Cached { done, .. } => {
+                let answer = done.render(status, raw)?;
+                if !self.active(name) {
+                    return None;
+                }
+                state
+                    .metrics
+                    .inc("headroom_gemini_batch_cache_hits_total", &[]);
+                return Some(answer);
+            }
+            Phase::Pending { .. } => (),
+        }
+        let Phase::Pending {
+            original,
+            sent,
+            _bytes,
+        } = std::mem::replace(&mut *phase, Phase::Spent)
+        else {
+            return None;
+        };
+        let mut attempted = false;
+        let done = resolve(
+            &sub.model,
+            name,
+            &original,
+            &sent,
+            status,
+            pool.max_rounds,
+            |path, body| {
+                attempted = true;
+                async move {
+                    if Clock::now() >= deadline || !self.active(name) {
+                        return None;
+                    }
+                    timeout_at(deadline, self.generate(state, headers, path, body))
+                        .await
+                        .ok()?
+                }
+            },
+        )
+        .await;
+        if !attempted {
+            // A malformed, unrelated or mixed tool result did not authorize
+            // even one turn. A later valid GET may still complete this batch.
+            *phase = Phase::Pending {
+                original,
+                sent,
+                _bytes,
+            };
+            return None;
+        }
+        drop((original, sent, _bytes));
+        let Some(done) = done else {
+            self.claim(name);
+            return None;
+        };
+        let answer = done.render(status, raw)?;
+        if !self.active(name) {
+            return None;
+        }
+        // Admission may fail under memory pressure; still return this reply,
+        // but never release an attempted row back to Pending.
+        let size = done.bytes();
+        if let Some(bytes) = pool
+            .make_room(size, false)
+            .and_then(|()| pool.bytes.clone().try_acquire_many_owned(size as u32).ok())
+        {
+            *phase = Phase::Cached {
+                done,
+                _bytes: bytes,
+            };
+        } else {
+            self.claim(name);
+        }
+        state
+            .metrics
+            .inc("headroom_gemini_batches_continued_total", &[]);
+        Some(answer)
     }
 
     async fn generate(
@@ -744,15 +1007,52 @@ mod tests {
     }
 
     #[test]
+    fn pressure_evicts_idle_spent_entries_but_not_pending_or_active_work() {
+        let pool = Pool::new(String::new(), [1; 32]);
+        let mut active = None;
+        for i in 0..MAX_CONTEXTS {
+            let reserved = pool.reserve(1).unwrap();
+            let phase = if i == 0 {
+                Phase::Spent
+            } else {
+                Phase::Pending {
+                    original: Bytes::new(),
+                    sent: Bytes::new(),
+                    _bytes: reserved._bytes,
+                }
+            };
+            let job = Arc::new(Submission {
+                created: Instant::now(),
+                model: "gemini-test".into(),
+                keys: HashSet::new(),
+                _slot: reserved._slot,
+                phase: tokio::sync::Mutex::new(phase),
+            });
+            if i == 0 {
+                active = Some(job.clone());
+            }
+            pool.by_name
+                .lock()
+                .unwrap()
+                .insert(([1; 32], i.to_string()), job);
+        }
+        assert!(pool.reserve(1).is_none());
+        drop(active);
+        let _new = pool.reserve(1).unwrap();
+        let map = pool.by_name.lock().unwrap();
+        assert_eq!(map.len(), MAX_CONTEXTS - 1);
+        assert!(!map.contains_key(&([1; 32], "0".to_owned())));
+    }
+
+    #[test]
     fn expired_claim_never_authorizes_a_callback() {
         let pool = Arc::new(Pool::new(String::new(), [1; 32]));
         let submission = Arc::new(Submission {
             created: Instant::now(),
             model: "gemini-test".into(),
             keys: HashSet::new(),
-            original: Bytes::new(),
-            sent: Bytes::new(),
-            _reserved: pool.reserve(1).unwrap(),
+            _slot: pool.reserve(1).unwrap()._slot,
+            phase: tokio::sync::Mutex::new(Phase::Spent),
         });
         let name = "batches/id";
         let scope = [2; 32];

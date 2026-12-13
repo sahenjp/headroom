@@ -16,6 +16,7 @@
 
 mod runs;
 mod search;
+pub(crate) use search::timestamp as timestamp_row;
 
 use crate::ccr::contains_ccr_marker;
 use crate::transforms::path_heading::{path_unheading, PathHeading as Paths};

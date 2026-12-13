@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 pub mod chatgpt;
 pub mod copilot;
 mod oidc;
+#[cfg(unix)]
+pub mod proxy;
 
 #[cfg(test)]
 mod tests;
@@ -176,6 +178,24 @@ struct Grant {
 }
 
 impl Grant {
+    #[cfg(unix)]
+    fn reflected_text(&self, s: &str) -> bool {
+        s.contains(self.access.as_str()) || s.contains(self.refresh.as_str())
+    }
+
+    #[cfg(unix)]
+    fn reflected(&self, value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => self.reflected_text(text),
+            Value::Object(map) => map
+                .iter()
+                .any(|(k, v)| self.reflected_text(k) || self.reflected(v)),
+            Value::Array(items) => items.iter().any(|v| self.reflected(v)),
+            _ => false,
+        }
+    }
+
     fn validate(provider: Provider, tokens: Tokens, started: u64) -> Result<Self> {
         let access = Zeroizing::new(tokens.access_token);
         let refresh = Zeroizing::new(tokens.refresh_token);

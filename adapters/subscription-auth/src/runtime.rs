@@ -50,7 +50,7 @@ fn package() -> Result<(&'static str, &'static str)> {
     }
 }
 
-/// Privately staged runtime for just one invocation. The package is supplied
+/// Privately staged runtime for one CLI invocation. The package is supplied
 /// by the operator. Verifying it neither starts a process nor authenticates.
 pub struct Runtime(TempDir);
 
@@ -123,15 +123,15 @@ impl Runtime {
         self.0.path()
     }
 
-    pub(super) fn command(&self) -> Command {
+    pub(super) fn command(&self, work: &Path) -> Command {
         let mut cmd = Command::new(self.dir().join("copilot-runtime"));
         cmd.env_clear()
-            .env("HOME", self.dir())
-            .env("COPILOT_HOME", self.dir())
-            .env("TMPDIR", self.dir())
+            .env("HOME", work)
+            .env("COPILOT_HOME", work)
+            .env("TMPDIR", work)
             .env("COPILOT_DISABLE_KEYTAR", "1")
             .env("COPILOT_TELEMETRY_DISABLED", "true")
-            .current_dir(self.dir())
+            .current_dir(work)
             .args(["--server", "--stdio", "--no-auto-update", "--no-auto-login"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -155,13 +155,14 @@ mod tests {
     #[test]
     fn empty_environment_and_fixed_argv_for_sdk_transport() {
         let runtime = Runtime(tempfile::tempdir().unwrap());
-        let command = runtime.command();
+        let work = tempfile::tempdir_in(runtime.dir()).unwrap();
+        let command = runtime.command(work.path());
         let cmd = command.as_std();
         assert!(cmd.get_args().any(|s| s == "--no-auto-login"));
         assert!(!cmd.get_args().any(|s| s == "--auth-token-env"));
         assert!(cmd
             .get_envs()
             .all(|(k, _)| !k.to_string_lossy().contains("TOKEN")));
-        assert_eq!(cmd.get_current_dir().unwrap(), runtime.dir());
+        assert_eq!(cmd.get_current_dir().unwrap(), work.path());
     }
 }

@@ -1,0 +1,16 @@
+Headroom
+Copyright 2025 Headroom Contributors
+
+This product includes software developed by the Headroom Contributors.
+
+src/sse/anthropic.rs, src/sse/openai_chat.rs and src/sse/openai_responses.rs
+adapt the corresponding files from crates/headroom-proxy/src/sse/ in
+https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623
+(v0.46.0), Apache License 2.0 (LICENSE-APACHE). Changes remove payload
+previews, isolate provider state and decouple terminal labels from the
+upstream metrics registry. The framing implementation also accepts CR
+and mixed line endings and uses a single-pass scan.
+
+tests/sse_contract_046.rs groups the deterministic examples in the
+upstream sse_*.rs integration tests at that revision, under the same
+license. The upstream randomized proptest harness is not bundled.

@@ -34,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Relay HTTP and WebSockets to one trusted origin, without compression.
+    NativeProxy(headroom_cli::native_proxy::Options),
     /// Start the optimization proxy server.
     Proxy {
         /// Bind address.
@@ -472,6 +474,7 @@ async fn main() -> Result<()> {
     reset_sigpipe();
     let cli = Cli::parse();
     match cli.command {
+        Commands::NativeProxy(options) => options.run().await,
         Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, lossless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
             run_proxy(ProxyOptions {
                 host,

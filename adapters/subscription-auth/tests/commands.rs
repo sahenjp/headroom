@@ -48,3 +48,53 @@ fn invalid_runtime_fails_before_sign_in() {
         "Unsupported or invalid Copilot runtime package."
     );
 }
+
+#[test]
+fn proxy_requires_explicit_consent_and_a_small_nonzero_attempt_limit() {
+    for args in [
+        &["chatgpt", "proxy", "/never-open", "model", "1"][..],
+        &[
+            "chatgpt",
+            "proxy",
+            "--allow-inference",
+            "/never-open",
+            "model",
+            "0",
+        ],
+        &[
+            "chatgpt",
+            "proxy",
+            "--allow-inference",
+            "/never-open",
+            "model",
+            "17",
+        ],
+        &[
+            "chatgpt",
+            "proxy",
+            "--allow-inference",
+            "/never-open",
+            "sk-do-not-echo",
+            "1",
+        ],
+        &["copilot", "proxy", "app", "/never-open", "model", "2"],
+        &[
+            "copilot",
+            "proxy",
+            "--allow-inference",
+            "app",
+            "/never-open",
+            "model",
+            "999",
+        ],
+    ] {
+        let output = command().args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("Usage:") && err.contains("proxy --allow-inference"));
+        for secret in ["never-open", "do-not-echo", "fake-ambient"] {
+            assert!(!err.contains(secret));
+        }
+    }
+}

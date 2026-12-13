@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use headroom_subscription_auth::{chatgpt, Error};
+use headroom_subscription_auth::{chatgpt, proxy::Plan, Error};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,11 +19,46 @@ const TERMINAL: &str = "A private interactive terminal is required.";
 const INFERENCE: &str = "No completed response. Check model access and usage before trying again.";
 
 enum Command<'a> {
-    Register(&'a str),
-    Models(&'a str),
-    ChatGpt(&'a str, &'a str),
+    ChatGpt(&'a str, Action<'a>),
     #[cfg(feature = "copilot-sdk")]
-    Copilot(&'a str, &'a str, &'a str),
+    Copilot(&'a str, &'a str, Action<'a>),
+}
+
+enum Action<'a> {
+    Register,
+    Models,
+    Prompt(&'a str),
+    Proxy(Plan),
+}
+
+fn plan<'a>(model: &str, attempts: &str) -> Result<Action<'a>> {
+    let limit = attempts.parse().map_err(|_| super::HELP)?;
+    Plan::new(model, limit)
+        .map(Action::Proxy)
+        .map_err(|_| super::HELP)
+}
+
+fn display(
+    tty: &mut File,
+) -> impl FnMut(std::net::SocketAddr, &str, u8) -> std::result::Result<(), Error> + '_ {
+    move |addr, ticket, remaining| {
+        writeln!(tty, "Dedicated local proxy upstream: http://{addr}\nPrivate one-use ticket ({remaining} left): {ticket}\nCtrl-C to end the session. Never put a provider key here.")
+            .map_err(|_| Error::InvalidConfiguration)
+    }
+}
+
+fn shutdown() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| TERMINAL)?;
+    let mut term = signal(SignalKind::terminate()).map_err(|_| TERMINAL)?;
+    let mut hangup = signal(SignalKind::hangup()).map_err(|_| TERMINAL)?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = term.recv() => (),
+            _ = hangup.recv() => (),
+        }
+    })
 }
 
 fn parse(args: &[String]) -> Result<Command<'_>> {
@@ -34,14 +69,29 @@ fn parse(args: &[String]) -> Result<Command<'_>> {
         return Err(super::HELP);
     }
     match args {
-        [p, a, path] if p == "chatgpt" && a == "register" => Ok(Command::Register(path)),
-        [p, a, path] if p == "chatgpt" && a == "models" => Ok(Command::Models(path)),
+        [p, a, path] if p == "chatgpt" && a == "register" => {
+            Ok(Command::ChatGpt(path, Action::Register))
+        }
+        [p, a, path] if p == "chatgpt" && a == "models" => {
+            Ok(Command::ChatGpt(path, Action::Models))
+        }
         [p, a, path, model] if p == "chatgpt" && a == "--allow-inference" => {
-            Ok(Command::ChatGpt(path, model))
+            Ok(Command::ChatGpt(path, Action::Prompt(model)))
+        }
+        [p, mode, a, path, model, attempts]
+            if p == "chatgpt" && mode == "proxy" && a == "--allow-inference" =>
+        {
+            Ok(Command::ChatGpt(path, plan(model, attempts)?))
         }
         #[cfg(feature = "copilot-sdk")]
         [p, a, app, package, model] if p == "copilot" && a == "--allow-inference" => {
-            Ok(Command::Copilot(app, package, model))
+            Ok(Command::Copilot(app, package, Action::Prompt(model)))
+        }
+        #[cfg(feature = "copilot-sdk")]
+        [p, mode, a, app, package, model, attempts]
+            if p == "copilot" && mode == "proxy" && a == "--allow-inference" =>
+        {
+            Ok(Command::Copilot(app, package, plan(model, attempts)?))
         }
         _ => Err(super::HELP),
     }
@@ -78,18 +128,22 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
         return Err(TERMINAL);
     }
     let output = match command {
-        Command::Register(path) => openai(path, true, None, &mut tty).await?,
-        Command::Models(path) => openai(path, false, None, &mut tty).await?,
-        Command::ChatGpt(path, model) => {
-            let text = prompt(io::stdin())?;
-            openai(path, false, Some((model, &text)), &mut tty).await?
-        }
+        Command::ChatGpt(path, action) => openai(path, action, &mut tty).await?,
         #[cfg(feature = "copilot-sdk")]
-        Command::Copilot(app, package, model) => {
+        Command::Copilot(app, package, action) => {
             use headroom_subscription_auth::copilot::{Login, Runtime};
-            let text = prompt(io::stdin())?;
+            let text = if matches!(action, Action::Prompt(_)) {
+                Some(prompt(io::stdin())?)
+            } else {
+                None
+            };
             let runtime = Runtime::verify(Path::new(package))
                 .map_err(|_| "Unsupported or invalid Copilot runtime package.")?;
+            writeln!(
+                tty,
+                "Using your Copilot plan. Each accepted request can consume usage or credits."
+            )
+            .map_err(|_| TERMINAL)?;
             let login = Login::start(app).await.map_err(|_| SIGN_IN)?;
             let (url, code) = login.verification();
             writeln!(
@@ -98,23 +152,36 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
             )
             .map_err(|_| TERMINAL)?;
             let session = login.finish().await.map_err(|_| SIGN_IN)?;
-            let answer = session
-                .prompt(runtime, model, &text)
-                .await
-                .map_err(|_| INFERENCE)?;
-            json!({"text":answer})
+            match action {
+                Action::Proxy(plan) => {
+                    let count = plan
+                        .copilot(session, runtime, display(&mut tty), shutdown()?)
+                        .await
+                        .map_err(|_| INFERENCE)?;
+                    json!({"completed":count})
+                }
+                Action::Prompt(model) => {
+                    let answer = session
+                        .prompt(runtime, model, &text.ok_or(super::HELP)?)
+                        .await
+                        .map_err(|_| INFERENCE)?;
+                    json!({"text":answer})
+                }
+                _ => return Err(super::HELP),
+            }
         }
     };
     // JSON escaping keeps provider-supplied terminal control codes inert.
     writeln!(io::stdout().lock(), "{output}").map_err(|_| "Cannot write the result.")
 }
 
-async fn openai(
-    path: &str,
-    register: bool,
-    request: Option<(&str, &str)>,
-    tty: &mut File,
-) -> Result<Value> {
+async fn openai(path: &str, action: Action<'_>, tty: &mut File) -> Result<Value> {
+    let register = matches!(action, Action::Register);
+    let text = if matches!(action, Action::Prompt(_)) {
+        Some(prompt(io::stdin())?)
+    } else {
+        None
+    };
     let file = Profile::open(Path::new(path))?;
     if register {
         file.expect_new()?;
@@ -148,17 +215,30 @@ async fn openai(
                 registration: session.registration(),
             })?;
         }
-        match request {
-            Some((model, input)) => {
-                let text = session.prompt(model, input).await.map_err(|e| match e {
-                    Error::InvalidRequest => {
-                        "Choose a visible model from this account with chatgpt models."
-                    }
-                    _ => INFERENCE,
-                })?;
+        let profile = session.registration().label();
+        writeln!(tty, "{profile} selected. Using ChatGPT plan for inference. Manage usage: https://chatgpt.com/settings/usage")
+            .map_err(|_| TERMINAL)?;
+        match action {
+            Action::Proxy(plan) => {
+                let count = plan
+                    .chatgpt(&mut session, display(tty), shutdown()?)
+                    .await
+                    .map_err(|_| INFERENCE)?;
+                Ok(json!({"completed":count}))
+            }
+            Action::Prompt(model) => {
+                let text = session
+                    .prompt(model, &text.ok_or(super::HELP)?)
+                    .await
+                    .map_err(|e| match e {
+                        Error::InvalidRequest => {
+                            "Choose a visible model from this account with chatgpt models."
+                        }
+                        _ => INFERENCE,
+                    })?;
                 Ok(json!({"text":text}))
             }
-            None => {
+            Action::Register | Action::Models => {
                 let items = session
                     .visible_models()
                     .await
@@ -275,6 +355,36 @@ mod tests {
     fn no_implicit_inference_or_prompt_arguments() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(parse(&args(&["chatgpt", "--allow-inference", "/x", "m"])).is_ok());
+        assert!(parse(&args(&[
+            "chatgpt",
+            "proxy",
+            "--allow-inference",
+            "/x",
+            "m",
+            "2"
+        ]))
+        .is_ok());
+        assert!(parse(&args(&["chatgpt", "proxy", "/x", "m", "2"])).is_err());
+        assert!(parse(&args(&[
+            "chatgpt",
+            "proxy",
+            "--allow-inference",
+            "/x",
+            "m",
+            "0"
+        ]))
+        .is_err());
+        #[cfg(feature = "copilot-sdk")]
+        assert!(parse(&args(&[
+            "copilot",
+            "proxy",
+            "--allow-inference",
+            "app",
+            "/pkg",
+            "m",
+            "2"
+        ]))
+        .is_ok());
         assert!(parse(&args(&["chatgpt", "/x", "m"])).is_err());
         assert!(parse(&args(&[
             "chatgpt",

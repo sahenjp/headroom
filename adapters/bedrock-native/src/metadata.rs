@@ -27,6 +27,7 @@ pub struct Metadata {
     overrides: Catalog,
     counts: bool,
     pub(super) messages: bool,
+    converse_messages: bool,
     // A pin to another operation must not silently become a Claude Invoke.
     converse_only: BTreeSet<String>,
     unavailable: BTreeSet<String>,
@@ -38,6 +39,26 @@ fn foundation(model: &str) -> &str {
         Some(("us" | "eu" | "apac" | "au" | "global" | "jp" | "us-gov", rest)) => rest,
         _ => model,
     }
+}
+
+// An opaque application profile is eligible only as an explicit operator pin.
+// Never infer a foundation model, region, partition, or URL from caller data.
+fn application_profile(id: &str, region: &str) -> bool {
+    let partition = if region.starts_with("cn-") {
+        "aws-cn"
+    } else if region.starts_with("us-gov-") {
+        "aws-us-gov"
+    } else {
+        "aws"
+    };
+    id.strip_prefix(&format!("arn:{partition}:bedrock:{region}:"))
+        .and_then(|rest| rest.split_once(":application-inference-profile/"))
+        .is_some_and(|(account, name)| {
+            account.len() == 12
+                && account.bytes().all(|c| c.is_ascii_digit())
+                && (1..=64).contains(&name.len())
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 fn normalize(id: &str) -> Option<&str> {
@@ -106,6 +127,8 @@ impl Metadata {
     ) -> Result<Self, ErrMsg> {
         let counts = read("HEADROOM_BEDROCK_NATIVE_COUNT_TOKENS").as_deref() == Some("true");
         let messages = read("HEADROOM_BEDROCK_NATIVE_MESSAGES").as_deref() == Some("true");
+        let converse_messages = messages
+            && read("HEADROOM_BEDROCK_NATIVE_CONVERSE_MESSAGES").as_deref() == Some("true");
         let discover = read("HEADROOM_BEDROCK_NATIVE_DISCOVERY").as_deref() == Some("true");
         let mut overrides = Catalog::new();
         let mut converse_only = BTreeSet::new();
@@ -127,7 +150,7 @@ impl Metadata {
                 unavailable.remove(name);
                 let target = target.trim();
                 let target = target.strip_prefix("bedrock/").unwrap_or(target);
-                if target.starts_with("converse/") {
+                if target.starts_with("converse/") || target.starts_with("arn:") {
                     converse_only.insert(name.to_owned());
                 }
                 let target = target
@@ -165,6 +188,7 @@ impl Metadata {
             endpoint,
             counts,
             messages,
+            converse_messages,
             unavailable,
             converse_only,
             overrides,
@@ -251,36 +275,50 @@ impl Metadata {
         signer: &Signer,
         model: &str,
         operation: ClaudeOp,
-    ) -> Result<String, StatusCode> {
+    ) -> Result<ClaudeTarget, StatusCode> {
         let bad = StatusCode::BAD_REQUEST;
         let model = model.trim().trim_end_matches("[1m]");
         let model = model.strip_prefix("bedrock/").unwrap_or(model);
         if !valid_model(model) || model.contains('/') || self.unavailable.contains(model) {
             return Err(bad);
         }
-        let invoking = matches!(operation, ClaudeOp::Invoke);
-        let id = if foundation(model) != model || model.starts_with("anthropic.") {
+        let (id, pinned_converse) = if foundation(model) != model || model.starts_with("anthropic.")
+        {
+            // Qualified IDs never change region or select an opaque alias.
             if self.overrides.get(model).is_some_and(|v| v != model)
-                || (invoking && self.converse_only.contains(model))
+                || self.converse_only.contains(model)
             {
                 return Err(bad);
             }
-            model.to_owned()
+            (model.to_owned(), false)
+        } else if let Some(pin) = self.overrides.get(model) {
+            (pin.clone(), self.converse_only.contains(model))
         } else {
             let catalog = self.catalog(signer).await?;
             let (name, target) = self.resolve(&catalog, model).ok_or(bad)?;
-            if invoking && self.converse_only.contains(name) {
-                return Err(bad);
-            }
-            target.clone()
+            (target.clone(), self.converse_only.contains(name))
         };
-        if !signer.allowed.contains(&id)
-            || id.contains('/')
-            || !foundation(&id).starts_with("anthropic.claude-")
-        {
+        if !signer.allowed.contains(&id) {
             return Err(bad);
         }
-        Ok(id)
+        let claude = !id.contains('/') && foundation(&id).starts_with("anthropic.claude-");
+        if pinned_converse && matches!(operation, ClaudeOp::Messages) {
+            if !self.converse_messages || !(claude || application_profile(&id, &signer.region)) {
+                return Err(bad);
+            }
+            return Ok(ClaudeTarget {
+                id,
+                wire: Wire::Converse,
+            });
+        }
+        if !claude {
+            // CountTokens needs a known Claude foundation model, not an ARN.
+            return Err(bad);
+        }
+        Ok(ClaudeTarget {
+            id,
+            wire: Wire::Invoke,
+        })
     }
 
     async fn catalog(&self, signer: &Signer) -> Result<Arc<Catalog>, StatusCode> {
@@ -410,8 +448,20 @@ fn count_error(status: StatusCode) -> Response {
 }
 
 pub(super) enum ClaudeOp {
-    Invoke,
+    Messages,
     Count,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Wire {
+    Invoke,
+    Converse,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ClaudeTarget {
+    pub id: String,
+    pub wire: Wire,
 }
 
 // Keep InvokeModel and the input blob for CountTokens on the same wire
@@ -443,7 +493,7 @@ async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
     let bad = StatusCode::BAD_REQUEST;
     let mut input: Value = serde_json::from_slice(&body).map_err(|_| bad)?;
     let model = input.get("model").and_then(Value::as_str).ok_or(bad)?;
-    let id = signer
+    let target = signer
         .metadata
         .claude_target(signer, model, ClaudeOp::Count)
         .await?;
@@ -452,7 +502,7 @@ async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
     url.path_segments_mut()
         .map_err(|_| bad)?
         .pop_if_empty()
-        .extend(["model", foundation(&id), "count-tokens"]);
+        .extend(["model", foundation(&target.id), "count-tokens"]);
     let map = input.as_object_mut().ok_or(bad)?;
     invoke_fields(map);
     let budget = map

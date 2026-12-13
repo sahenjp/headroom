@@ -34,7 +34,7 @@ history, metrics = optimize_messages(history, client=client)
 
 For an app that already uses LiteLLM, combine the hook with its
 `CustomLogger`. Register the instance explicitly, preserving other hooks.
-The adapter itself never imports or configures any framework.
+The base adapter itself never imports or configures any framework.
 
 ```python
 from litellm.integrations.custom_logger import CustomLogger
@@ -84,6 +84,94 @@ print(result.tokens_saved, result.lossless, result.reverted_messages)
   estimator. The model name does not trigger a tokenizer download;
   `model_limit` is validated but does not truncate context. Diagnostics
   describe bridge decisions, not Python's internal router trace.
+
+### Session and dry run
+
+```python
+from headroom_rust_sdk import RustSession
+
+local = RustSession(port=8787)
+plan = local.chat.completions.simulate(model="local-estimation-v046", messages=messages)
+# local.messages.simulate(...) has the same local-only behavior.
+result = local.densify(messages)
+print(plan.tokens_saved, local.get_stats()["session"]["tokens_saved_total"])
+```
+
+The two `simulate` paths return the upstream `SimulationResult` type.
+The local listener generates candidates. Python analyzes waste, cache
+alignment and prefix hashes. There is no provider transport, model call
+or pricing lookup: monetary savings are unavailable. Tool profiles,
+output-buffer overrides, other modes and provider kwargs are rejected.
+Dry runs do not count as realized savings. `get_stats()` exposes only
+per-instance aggregate counters and the local configuration. No prompt
+or history is stored in the counters. This is not `HeadroomClient.create`.
+
+### Reversible, non-JSON tool histories (opt-in)
+
+```python
+from headroom_rust_folds import fold_text
+
+receipt = fold_text(messages, port=8787)
+if receipt is not None:
+    smaller = receipt.messages
+    original = receipt.recover()
+```
+
+This separate path requires the same v0.46.0 Python SDK in offline
+mode. It never changes the default JSON-only policy of `RustSDK` or the
+framework hooks. It accepts Rust line runs, repeated config blocks,
+search headings and file listings **only if** the matching
+[Python inverse](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/transforms/lossless_compaction.py)
+reconstructs every edited tool string byte for byte. Mixed JSON/text
+edits, ambiguous transforms, expansion over budget and failed requests
+return `None`. Keep the receipt for offline recovery. It contains the
+folded history, inverse choices and integrity hashes, not a second copy
+of the original. Editing the folded messages invalidates the receipt.
+
+### Explicit Python reference, not a native Rust fallback
+
+```python
+from headroom_reference import ReferenceSDK
+
+reference = ReferenceSDK()
+checked = reference.densify(recent_messages, diagnostics=True)
+```
+
+This path runs the installed v0.46.0 Python `compress` or `densify`
+function in a fresh process for each call. Use it, for example, to
+compare a recent tool result that the Rust proxy protects. Neither
+`RustSDK` nor `RustSession` calls it automatically. The only option
+besides a list of messages is `diagnostics`. The model is a fixed local
+estimator, with ML and system-message compression disabled. Changes
+must be reversible JSON tool outputs or the call fails. The bridge
+checks the returned data against the original input in the parent.
+
+The operator supplies the trusted, hash-locked Linux x86-64 environment
+below. `HEADROOM_OFFLINE=1` is required. Both processes check the
+manifest of 611 installed files under `headroom/` against the pinned
+wheel, excluding bytecode caches. The worker uses a temporary home,
+a clean environment and Python audit guards against socket use and
+subprocesses. These are defense in depth, **not** an OS sandbox for
+untrusted dependencies. Limit: 2 MiB input, 2,048 messages, 4 MiB
+serialized result, 90 seconds per call. No runtime downloads.
+
+### Optional in-memory handoff
+
+```python
+context = reference.shared_context(ttl=300, max_entries=8)
+context.put("rows", original_text, agent="reader")
+summary = context.get("rows")
+original = context.get("rows", full=True)
+context.clear()
+```
+
+This is the Python [SharedContext](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/shared_context.py)
+store, with writes restricted to the verified reference worker. It keeps
+**both original and compressed text** in this process, not in the Rust
+proxy. Share the instance only with trusted code. Expiry governs access,
+not secure erasure. Clear it after use. Capacity is 1–100 entries, with
+keys and optional agent names up to 256 characters. Each write pays
+the cost of a fresh worker.
 
 ## Scope and limits
 
@@ -144,3 +232,29 @@ synthetic histories using the same estimator. A second matrix checks
 12 row sets in both formats with both calls, including nested tables,
 Unicode, signed zero and missing fields. These are local contract tests,
 not live model calls or a claim of general parity.
+
+## Inspect the pinned SDK surface
+
+In that same environment, from the repository root:
+
+```sh
+python -I -B adapters/python-compat/sdk_surface.py
+python -E -s -B adapters/python-compat/verify.py "$PWD/target/debug/headroom" --reference
+```
+
+The first command checks the installed SDK manifest and emits JSON:
+every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
+its signature (if callable), dataclass fields and bridge status. It also
+checks the parameter names, binding and defaults on the supported
+compression, simulation and shared-context methods. Changed signatures,
+missing exports or a mismatching SDK fail the check. A successful inventory is **not**
+a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
+four have partial bridge support and 78 are not provided by this adapter.
+No entire export is counted as proven native parity (`matches`).
+`gaps` includes delegated and partial APIs. This inventory covers the
+top-level SDK, not every CLI, extension, nested method or provider.
+
+The second command includes `--frameworks` coverage plus the manifest,
+reference-worker and recent-tool tests. It compares results against
+actual local SDK calls. It never sends prompts to a model or uses a
+real provider account.

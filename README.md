@@ -50,8 +50,11 @@ Its package version remains independent of the upstream release. See
   `GET /v1/retrieve/stats` (store retrieval counters),
   `GET /favicon.ico` (quiet 204 for browser clients)
 - optional listener auth via `HEADROOM_PROXY_TOKEN` (clients send
-  `x-headroom-token: <token>` alongside their provider authorization,
+  `x-headroom-proxy-token: <token>` or the legacy `x-headroom-token`
+  alongside their provider authorization,
   or use the listener bearer alone when no provider bearer is needed).
+  A dedicated header takes precedence over a bearer. Duplicates, using
+  both listener headers or a wrong dedicated token fail authentication.
   Listener credentials are not forwarded.
 - optional model routing: set `HEADROOM_MODEL_ROUTER_ENABLED` and
   `HEADROOM_MODEL_ROUTES` (a JSON array of ordered rules such as
@@ -113,23 +116,25 @@ PATH passthrough; no telemetry beacon is sent.
 
 ## v0.46.0 compatibility matrix
 
-The evidence below uses local fixtures and mock upstreams. It does not
-require a live proxy, provider credentials, or a global Python installation.
+The [offline release gate](docs/compatibility-046.md) compares this port
+with the pinned Rust executable and Python SDK. **The gate is not green.**
+A passing loopback test is not a provider entitlement or whole-product
+compatibility. No account or live model is used for those checks.
 
 | Area | Covered here | Boundary |
 | --- | --- | --- |
 | CSV-schema ([#5094](https://github.com/headroomlabs-ai/headroom/pull/5094)) | All 193 pinned decoder cases, including 43 exact reversals. Encoder: flat, dotted, nullable, nested `[N+]`, ordered buckets and explicit dictionary factoring. Actual wire candidates must recover types, numeric tokens and key order. | Ambiguous inputs can fall back to the original. Optional factoring declines growth even where Python emits a larger representation. JSON-value fidelity is not whitespace preservation. |
-| Transform safety | Lossless JSON arrays, exact line runs, reversible search and directory headings, multiline config blocks. Human Git status is protected from text pruning. | Only selected tool outputs are eligible. No blanket ANSI or diff cleanup. The explicit core helper `compact_search_compat` can reproduce upstream timestamp splits; the proxy does not apply them. |
+| Transform safety | Lossless JSON arrays, exact line runs, reversible search and directory headings, multiline config blocks. Human Git status and JSON-like spans are protected from prose pruning. The detector reports type, confidence and source ranges. Explicit `minify_embedded_json` preserves surrounding text and numeric spellings. | Only selected tool outputs are eligible. No blanket ANSI or diff cleanup. The explicit core helper `compact_search_compat` can reproduce upstream timestamp splits; the proxy does not apply them. |
 | [Native Kompress](adapters/kompress-native/README.md) | Independent CPU worker. In a local run against the 30 pinned v0.46.0 fixtures, compressed text and both word counts matched exactly (22 neural outputs, 8 short inputs unchanged); ratio tolerance 1e-6. Two local SQLite recovery round trips were also checked. | Optional proxy integration for plain-text tool results on Messages, Chat and `/v1/compress`, with verified CCR read-back. Separate opt-in for Responses HTTP and WS; no neural rewrites of raw tunnels. Linux x86-64 with AVX2, pinned ONNX Runtime 1.24.4, tokenizer and int8 weights required. No artifacts are bundled or fetched by the worker. |
 | RemoteKompress | Opt-in `transforms::kompress_wire::KompressRequest` implements the relative `POST /compress` JSON contract, a response cap, recovery read-back and inflation checks with an injected exchange, store and token counter. | No default HTTP client, built-in model, network inference or credential lookup. The host controls egress, deadlines and transport limits. TextCrusher remains the local default. |
 | CCR replay | Proxy and MCP tests cover stored originals, opaque leaves, pretty JSON and missing stores. A failed write or eviction in the same request cannot authorize a new marker. | TTL and normal capacity eviction still apply after delivery. |
-| HTTP proxy | Numeric vendor base versions, raw project escapes and query order, raw content encodings, ambiguous JSON fallback, listener-token separation, body limits and 6to4 override filtering. | No automatic subscription routing. `x-headroom-bypass: true` skips body rewrites; it does not disable access checks. |
-| [Subscription authorization](adapters/subscription-auth/README.md) | Optional Unix CLI and library: eligible ChatGPT open-source app registration, reauthorization, model listing, completed Responses SSE and revocation. Optional official Copilot Rust SDK with a developer-owned GitHub App and pinned runtime. | Loopback grants, simulated RPC peer and offline runtime verification only; no live provider or entitlement test. No default proxy integration, private exchange or account discovery. |
+| HTTP proxy | Numeric vendor base versions, raw project escapes and query order, raw content encodings, ambiguous JSON fallback, listener-token separation, body limits and 6to4 override filtering. | The optional `headroom native-proxy` profile forwards to one fixed origin and does not optimize bodies. No automatic subscription routing. `x-headroom-bypass: true` skips body rewrites; it does not disable access checks. |
+| [Subscription authorization](adapters/subscription-auth/README.md) | Optional Unix CLI and library: eligible ChatGPT open-source app registration, reauthorization, model listing, completed Responses SSE and revocation. Optional official Copilot Rust SDK with a developer-owned GitHub App and pinned runtime. Separate one-use tickets can connect the normal proxy to a bounded loopback upstream. | Loopback grants, simulated RPC peer and offline runtime verification only; no live provider or entitlement test. No default proxy integration, private exchange or account discovery. |
 | OpenAI Responses | HTTP and WS support named function, custom tool, local shell and apply-patch results as strings or arrays of text parts. Call IDs, shell reads, retrievals, recent items, frozen prefixes and hosted-search continuations have protection tests. | The default `input` path can reserialize changed JSON. The opt-in native profile edits only eligible string tokens in `input` or `messages`. Neither implements arbitrary script evaluation or full cross-turn dedup. |
 | WebSocket | Raw `/ws` and `/v1/realtime` plus optional fixed-origin catch-all, additive operator CA, authenticated Responses upgrades, negotiated subprotocol, beta merge, wrapped and bare creates, bounded tool history, terminal usage, text/binary, ping/pong, close and bidirectional message limits. | API bearer only; no client-selected destination, automatic ChatGPT/Copilot credential resolution, injected memory tools, HTTP replay or overlapping-turn accounting. |
-| Google | Gemini `/v1beta` generation, stream, count, model/cache and inline batches, Cloud Code stream aliases, Vertex Google publisher routes. Optional one-round Gemini continuation on an authenticated result poll. | One process, inline text rows only. No file jobs, polling service, cross-process durability or multi-round orchestration. May incur extra usage when enabled. |
-| Bedrock | Invoke, InvokeWithResponseStream, Converse and ConverseStream via a trusted gateway. Optional [SigV4 signer](adapters/bedrock-native/README.md) for authenticated Claude Messages, JSON and SSE, including an explicit proxy selector. | Local mocks only. No automatic changes to Anthropic traffic. Only the signer handles AssumeRole refresh, allowlisted profile discovery, CountTokens and EventStream conversion. No ambient credentials. |
-| SSE and accounting | CR/LF/CRLF, fragmented UTF-8/BOM, compact data fields, Anthropic, OpenAI and Google usage. Forwarded bytes stay untouched. | One JSON object per data line. Observation skips malformed or over-1-MiB lines without truncating the stream. |
+| Google | Gemini `/v1beta` generation, stream, count, model/cache and inline batches, Cloud Code stream aliases, Vertex Google publisher routes. Optional one- to three-round Gemini continuation on an authenticated result poll, with bounded replay of completed rows. | One process, inline text rows only. No file jobs, polling service or cross-process durability. May incur extra usage when enabled. |
+| Bedrock | Invoke, InvokeWithResponseStream, Converse and ConverseStream via a trusted gateway. Optional [SigV4 signer](adapters/bedrock-native/README.md) for authenticated Claude Messages, JSON and SSE, including an explicit proxy selector and separately pinned Invoke or Converse translation. | Local mocks only. No automatic changes to Anthropic traffic. Only the signer handles AssumeRole refresh, allowlisted profile discovery, CountTokens and EventStream conversion. No ambient credentials. |
+| SSE and accounting | CR/LF/CRLF, fragmented UTF-8/BOM, named and multiline events, Anthropic, OpenAI and Google usage. Bounded OpenAI tier and terminal status labels. The public Rust state machines have deterministic release tests. | Metadata observation skips malformed or oversized payloads (1 MiB JSON, 4 MiB framing buffer) without truncating the forwarded stream. No transcript or arbitrary tier labels in metrics. |
 | MCP | Local stdio dispatch, mock HTTP transport, protected reads, store-backed compression, and `HEADROOM_MCP_STATS=off` for both tool discovery and calls. | No desktop app installation or client-cache management. |
 | Savings | Built-in Fable and Mythos input estimates follow [the pinned provider table](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/providers/anthropic.py). | Estimates only, not a live tariff or invoice. No LiteLLM registration or full replay-pricing engine. |
 
@@ -139,7 +144,10 @@ LangChain histories via a trusted IPv4 loopback `/v1/compress` listener.
 Its optional `RustSDK` adapter uses `headroom-ai==0.46.0` result types,
 dictionary factoring and per-message verification with rollback for JSON
 tools. It preserves at least four recent messages and uses estimated counts.
-It does not replace the complete Python pipeline or call a provider.
+Optional verified folds preserve recovery receipts. `RustSession` provides
+selected local simulations. An isolated Python reference worker can run
+the original SDK and shared context code; this does not turn delegated
+symbols into native implementations. Neither path calls a model.
 
 The optional Kompress adapter has its [own lockfile](adapters/kompress-native/Cargo.lock)
 and [Apache-2.0 notices](adapters/kompress-native/NOTICE). Its neural checks
@@ -216,8 +224,13 @@ Run the loopback test with an already-built CLI:
   Google services are used. Antigravity client hints select the daily
   endpoint, not the Cloud Code override. `x-goog-api-key` remains a header
   instead of being copied into a URL. The default proxy initiates no extra
-  calls. **`HEADROOM_GEMINI_BATCH_CONTINUATION=1` can make one additional
-  billable `generateContent` request per eligible row.** It registers
+  calls. **`HEADROOM_GEMINI_BATCH_CONTINUATION=1` permits additional
+  billable `generateContent` requests.** The default is one per eligible
+  row. Set `HEADROOM_GEMINI_BATCH_MAX_ROUNDS=2` or `3` for more; only
+  1, 2 and 3 are valid. Invalid values disable continuation. Separately,
+  `HEADROOM_GEMINI_BATCH_USER_ARRAYS=1` opts in to the supported single
+  user JSON string-array profile; ordinary user text remains protected.
+  The listener registers
   an inline `POST /v1beta/models/gemini-…:batchGenerateContent` and runs
   only on a matching successful `GET /v1beta/batches/{id}` poll. Use the
   same pinned Gemini base, header API key or bearer, project and billing
@@ -227,8 +240,10 @@ Run the loopback test with an already-built CLI:
   eligible for 24 hours; stale ones are removed on the next eligible
   batch request or process exit, not by a background timer. Limits:
   128 jobs, 64 MiB total, 2 MiB create, 4 MiB result inspection, up to
-  32 keyed text rows and 8 tool calls per row. The continuation has a 120 s
-  deadline and checks rate and budget limits. Disabled with `--stateless`
+  32 keyed text rows and 8 tool calls per row. Concurrent polls share a
+  single continuation. Cached replies still require a fresh, authorized
+  successful poll. The 120 s deadline covers all rounds. Rate and budget
+  checks apply per turn. Disabled with `--stateless`
   or `--lossless`. See also the library function
   [`gemini_batch::continue_once`](crates/headroom-proxy/src/gemini_batch.rs).
 - **Bedrock:** `BEDROCK_TARGET_API_URL` must identify a trusted gateway
@@ -255,7 +270,10 @@ Run the loopback test with an already-built CLI:
   requires a loopback signer, independent listener and gateway tokens,
   flags on both processes and `x-headroom-bedrock: messages` on that call.
   Set `HEADROOM_BEDROCK_MESSAGES_PROXY=1` on the proxy and
-  `HEADROOM_BEDROCK_NATIVE_MESSAGES=true` on the signer. Unselected
+  `HEADROOM_BEDROCK_NATIVE_MESSAGES=true` on the signer. For selected
+  [Converse aliases](adapters/bedrock-native/README.md#optional-operator-pinned-converse-translation)
+  additionally set `HEADROOM_BEDROCK_NATIVE_CONVERSE_MESSAGES=true`
+  and pin an exact allowlisted Claude target on the signer. Unselected
   calls continue to Anthropic.
 - **Neural tool results:** The [Kompress worker](adapters/kompress-native/README.md#opt-in-on-the-rust-http-proxy)
   is off by default. Explicit `HEADROOM_KOMPRESS_NATIVE=1` requires

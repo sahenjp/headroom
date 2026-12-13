@@ -1,6 +1,6 @@
 //! Full two-hop loopback contract derived from af9f752's handlers/batch.py,
-//! ccr/batch_processor.py and test_proxy_handlers_batch.py. One test owns this
-//! binary's operator settings. All keys and requests are synthetic.
+//! ccr/batch_processor.py and test_proxy_handlers_batch.py. Tests serialize changes
+//! to this binary's operator settings. All keys and requests are synthetic.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +15,12 @@ use headroom_core::ccr::{ccr_hash, contains_ccr_marker};
 use headroom_proxy::{server::build_router, ProxyConfig, ProxyState, SharedState};
 use headroom_store::{ccr::CompressionStore, ledger::SavingsLedger};
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+
+#[path = "gemini_batch_runtime/rounds.rs"]
+mod rounds;
+
+static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const MODEL: &str = "gemini-2.5-flash";
 const CREATE: &str = "/p/team/v1beta/models/gemini-2.5-flash:batchGenerateContent";
@@ -37,6 +42,9 @@ struct Mock {
     result: String,
     answer: (StatusCode, String),
     calls: Vec<Seen>,
+    answers: std::collections::VecDeque<(StatusCode, String)>,
+    pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    changed: Arc<Notify>,
 }
 
 type Provider = Arc<Mutex<Mock>>;
@@ -47,26 +55,39 @@ async fn start_mock(status: &str) -> (String, Provider, JoinHandle<()>) {
         result: status.into(),
         answer: (StatusCode::OK, FINAL.into()),
         calls: Vec::new(),
+        answers: Default::default(),
+        pause: None,
+        changed: Arc::new(Notify::new()),
     }));
     let observed = provider.clone();
     let app = Router::new().fallback(any(
         move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
             let observed = observed.clone();
             async move {
-                let mut m = observed.lock().unwrap();
-                m.calls.push(Seen {
-                    method,
-                    uri: uri.to_string(),
-                    headers,
-                    data,
-                });
-                let (status, content) = if uri.path().ends_with(":batchGenerateContent") {
-                    (StatusCode::OK, m.accepted.clone())
-                } else if uri.path().ends_with(":generateContent") {
-                    m.answer.clone()
-                } else {
-                    (StatusCode::OK, m.result.clone())
+                let ((status, content), pause) = {
+                    let mut m = observed.lock().unwrap();
+                    m.calls.push(Seen {
+                        method,
+                        uri: uri.to_string(),
+                        headers,
+                        data,
+                    });
+                    m.changed.notify_one();
+                    if uri.path().ends_with(":batchGenerateContent") {
+                        ((StatusCode::OK, m.accepted.clone()), None)
+                    } else if uri.path().ends_with(":generateContent") {
+                        (
+                            m.answers.pop_front().unwrap_or_else(|| m.answer.clone()),
+                            m.pause.take(),
+                        )
+                    } else {
+                        ((StatusCode::OK, m.result.clone()), None)
+                    }
                 };
+                if let Some((started, release)) = pause {
+                    started.notify_one();
+                    release.notified().await;
+                }
                 // Chunked input: no Content-Length to trust when buffering a poll.
                 let body = Body::from_stream(futures_util::stream::iter(
                     content
@@ -104,16 +125,26 @@ struct Proxy {
 
 impl Proxy {
     async fn start(stateless: bool, lossless: bool, rpm: Option<u32>) -> Self {
+        Self::with_limits(stateless, lossless, rpm, None, Default::default()).await
+    }
+    async fn with_limits(
+        stateless: bool,
+        lossless: bool,
+        rpm: Option<u32>,
+        budget: Option<headroom_proxy::budget::Budget>,
+        ledger: std::path::PathBuf,
+    ) -> Self {
         let mut config = ProxyConfig {
             stateless,
             rpm,
+            budget,
             ..Default::default()
         };
         config.compression.lossless = lossless;
         let state = Arc::new(ProxyState::new_with_shared(
             config,
             (!stateless).then(|| Arc::new(CompressionStore::open_memory().unwrap())),
-            Some(Arc::new(SavingsLedger::open(Default::default()))),
+            Some(Arc::new(SavingsLedger::open(ledger))),
         ));
         let app = build_router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -211,6 +242,7 @@ async fn verify_passthrough(req: reqwest::RequestBuilder, expected: &str, provid
 
 #[tokio::test]
 async fn proxy_authorizes_only_the_matching_inline_batch_and_one_ordered_round() {
+    let _settings = SETTINGS.lock().await;
     let (alpha, beta) = (source("alpha"), source("beta"));
     let original = json!({"batch":{"display_name":"local","input_config":{"requests":{"requests":[row("pass","short","short"),row("target",&alpha,&beta)]}}}});
     let body = original.to_string();
@@ -225,6 +257,8 @@ async fn proxy_authorizes_only_the_matching_inline_batch_and_one_ordered_round()
     std::env::set_var("NO_PROXY", "127.0.0.1");
     std::env::remove_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM");
     std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
     let disabled = Proxy::start(false, false, None).await;
     std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
     for app in [
@@ -410,7 +444,7 @@ async fn proxy_authorizes_only_the_matching_inline_batch_and_one_ordered_round()
         assert_eq!(serde_json::from_str::<Value>(&received).unwrap(), expected);
         assert!(received.contains(r#"\u0075nchanged"#));
     }
-    assert_eq!(changed, 1);
+    assert_eq!(changed, 2);
     let calls_seen = take(&provider);
     assert_eq!(calls_seen.len(), 3);
     let replay = calls_seen
@@ -443,8 +477,31 @@ async fn proxy_authorizes_only_the_matching_inline_batch_and_one_ordered_round()
         let answer = &data["contents"][10]["parts"][index]["functionResponse"];
         assert_eq!(answer["id"], id);
         assert_eq!(answer["response"]["original_content"], *original);
+        assert_eq!(answer["response"]["original_item_count"], 0);
     }
     assert!(!data.to_string().contains(KEY));
+    let mut expected = status.clone();
+    expected["response"]["responses"][0]["response"] = serde_json::from_str(FINAL).unwrap();
+    let cached = app.poll().send().await.unwrap();
+    assert_eq!(cached.headers()["cache-control"], "private, no-store");
+    assert_eq!(
+        serde_json::from_str::<Value>(&cached.text().await.unwrap()).unwrap(),
+        expected
+    );
+    assert_eq!(take(&provider).len(), 1);
+    assert_eq!(
+        app.state
+            .metrics
+            .get("headroom_gemini_batch_cache_hits_total"),
+        2
+    );
+    verify_passthrough(
+        app.request(Method::DELETE, POLL)
+            .header("x-goog-api-key", KEY),
+        &wire,
+        &provider,
+    )
+    .await;
     verify_passthrough(app.poll(), &wire, &provider).await;
     assert_eq!(
         app.state

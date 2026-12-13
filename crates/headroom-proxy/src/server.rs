@@ -19,6 +19,8 @@ use axum::Router;
 
 #[path = "bedrock_messages.rs"]
 mod bedrock_messages;
+#[path = "fixed_origin.rs"]
+pub mod fixed_origin;
 #[path = "gemini_compat.rs"]
 mod gemini_compat;
 #[path = "websocket.rs"]
@@ -283,7 +285,6 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
         if let Some(token) = configured_proxy_token() {
             if !valid_proxy_token(headers, &token)
                 || headers.get_all("authorization").iter().count() > 1
-                || headers.get_all("x-headroom-token").iter().count() > 1
             {
                 return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
             }
@@ -294,6 +295,7 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
             }
         }
         req.headers_mut().remove("x-headroom-token");
+        req.headers_mut().remove("x-headroom-proxy-token");
     }
     if !bedrock_messages::valid_selection(&req) {
         return error_response(
@@ -330,15 +332,16 @@ fn token_eq(got: &str, expected: &str) -> bool {
 }
 
 fn valid_proxy_token(headers: &HeaderMap, expected: &str) -> bool {
-    if let Some(v) = headers
-        .get("x-headroom-token")
-        .and_then(|v| v.to_str().ok())
-    {
-        if token_eq(v, expected) {
-            return true;
-        }
+    let mut supplied = headers
+        .get_all("x-headroom-proxy-token")
+        .iter()
+        .chain(headers.get_all("x-headroom-token").iter());
+    // A dedicated listener header is authoritative, even when malformed.
+    // Never treat the provider bearer as a fallback for an invalid header.
+    match supplied.next() {
+        Some(v) => supplied.next().is_none() && v.to_str().is_ok_and(|v| token_eq(v, expected)),
+        None => proxy_bearer(headers, expected),
     }
-    proxy_bearer(headers, expected)
 }
 
 fn proxy_bearer(headers: &HeaderMap, expected: &str) -> bool {
@@ -419,7 +422,7 @@ async fn stats(State(state): State<SharedState>) -> Response {
     let new_input_tokens = state.metrics.get("headroom_new_input_tokens");
     let saved = state.tokens_saved_total.load(Ordering::Relaxed);
     let new_input_savings_percent = if new_input_tokens > 0 {
-        saved as f64 / (new_input_tokens + saved) as f64 * 100.0
+        saved as f64 / (new_input_tokens as f64 + saved as f64) * 100.0
     } else {
         0.0
     };
@@ -1117,8 +1120,7 @@ pub(crate) fn build_upstream_response(
     let is_sse = resp_headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.contains("text/event-stream"))
-        .unwrap_or(false);
+        .is_some_and(crate::streaming::is_event_stream);
     let mut out = if is_sse {
         let usage_stream = futures_util::stream::unfold(
             (
@@ -1135,18 +1137,7 @@ pub(crate) fn build_upstream_response(
                     }
                     Some(Err(e)) => Some((Err(std::io::Error::other(e)), (stream, acc, state))),
                     None => {
-                        let (usage, new_input) = acc.finish_with_new_input();
-                        if usage.input_tokens > 0 || usage.output_tokens > 0 {
-                            state.metrics.inc("headroom_sse_usage_observed", &[]);
-                            state
-                                .metrics
-                                .add("headroom_new_input_tokens", &[], new_input);
-                            state.metrics.add(
-                                "headroom_output_tokens",
-                                &[],
-                                usage.output_tokens.max(0) as u64,
-                            );
-                        }
+                        acc.record(&state.metrics);
                         None
                     }
                 }
@@ -1383,7 +1374,7 @@ fn copy_response_headers(out: &mut Response, headers: &HeaderMap) {
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_bytes(value.as_bytes()),
         ) {
-            out.headers_mut().insert(name, value);
+            out.headers_mut().append(name, value);
         }
     }
 }
@@ -1474,6 +1465,17 @@ mod tests {
         assert!(valid_proxy_token(&h, "secret"));
         let mut h = HeaderMap::new();
         h.insert("x-headroom-token", HeaderValue::from_static("wrong"));
+        assert!(!valid_proxy_token(&h, "secret"));
+        h.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        assert!(!valid_proxy_token(&h, "secret"));
+        h.remove("x-headroom-token");
+        h.insert("x-headroom-proxy-token", HeaderValue::from_static("secret"));
+        h.insert("authorization", HeaderValue::from_static("Bearer provider"));
+        assert!(valid_proxy_token(&h, "secret"));
+        h.insert("x-headroom-token", HeaderValue::from_static("secret"));
+        assert!(!valid_proxy_token(&h, "secret"));
+        h.remove("x-headroom-token");
+        h.append("x-headroom-proxy-token", HeaderValue::from_static("secret"));
         assert!(!valid_proxy_token(&h, "secret"));
         std::env::remove_var("HEADROOM_PROXY_TOKEN");
     }

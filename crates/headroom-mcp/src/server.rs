@@ -266,7 +266,7 @@ fn call_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<String, anyho
 }
 
 fn compress_tool(ctx: &McpContext, content: &str) -> String {
-    use headroom_core::content::{detect_content_type, ContentType};
+    use headroom_core::content::{detect_for_compression, ContentType};
     use headroom_core::tokens::EstimatingTokenCounter;
     use headroom_core::transforms::diff_compressor::DiffCompressor;
     use headroom_core::transforms::log_compressor::LogCompressor;
@@ -295,7 +295,10 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
     }
     let mut originals = Vec::new();
     let mut array_key = None;
-    let (transforms, compressed) = match detect_content_type(content) {
+    let Some(kind) = detect_for_compression(content) else {
+        return unchanged();
+    };
+    let (transforms, compressed) = match kind {
         ContentType::JsonArray => {
             if !headroom_core::compaction::parses_faithfully(content) {
                 return unchanged();
@@ -1165,6 +1168,38 @@ mod tests {
                 .contains("missing required argument: content"),
             "got: {text}"
         );
+    }
+
+    #[test]
+    fn structured_prose_is_preserved_by_the_mcp_tool() {
+        let _env = env_guard();
+        let ctx = test_context();
+        let prose = (0..80)
+            .map(|i| {
+                format!(
+            "Checklist item {i} contains a mandatory revision. All records must preserve the \
+             original identifier of shipment {i}, including notes. See detail {i}. "
+        )
+            })
+            .collect::<String>();
+        let compress = |content: &str| {
+            parse(&call_tool(&ctx, "headroom_compress", &json!({"content": content})).unwrap())
+        };
+        assert_eq!(compress(&prose)["transforms"][0], "text_crusher");
+        let doc = json!({"rows":[{"notes":prose},{"id":2}]}).to_string();
+        for input in [
+            doc.clone(),
+            format!("Output:\n{doc}"),
+            format!("{prose} {doc} {prose}"),
+            doc[..doc.len() - 3].to_owned(),
+            format!("{}\n{}", json!({"msg":prose}), json!({"id":2})),
+        ] {
+            let result = compress(&input);
+            assert_eq!(result["compressed"], input);
+            assert_eq!(result["tokens_saved"], 0);
+            assert_eq!(result["transforms"], json!(["none"]));
+            assert!(result["hash"].is_null());
+        }
     }
 
     // ---- SmartCrusher opaque-blob leaf storage (Advocate P1-2) ----

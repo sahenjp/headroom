@@ -163,3 +163,5 @@ pub use runtime::Runtime;
 #[cfg(all(unix, feature = "copilot-sdk"))]
 #[path = "sdk.rs"]
 mod sdk;
+#[cfg(all(unix, feature = "copilot-sdk"))]
+pub(crate) use sdk::Runner;

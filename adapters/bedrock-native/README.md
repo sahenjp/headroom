@@ -180,7 +180,7 @@ this request body selects that profile. Set `stream` to `true` for SSE.
 {"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Hello"}],"max_tokens":32,"stream":false}
 ```
 
-* Only allowlisted Claude Invoke targets are eligible. A fully qualified
+* By default only allowlisted Claude Invoke targets are eligible. A fully qualified
   profile must match exactly; plain aliases use the same catalog and newest
   dated snapshot logic as counting. Operator `invoke/` pins are supported;
   `converse/` and Mantle pins are not reinterpreted as Invoke. The `[1m]`
@@ -199,10 +199,48 @@ this request body selects that profile. Set `stream` to `true` for SSE.
   It reports a sanitized error for malformed frames, invalid event order
   or a connection that ends before `message_stop`.
 
-This is a native Claude subset, not the full
+### Optional operator-pinned Converse translation
+
+If a Claude deployment needs [Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html)
+or [ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html),
+enable **both** `HEADROOM_BEDROCK_NATIVE_MESSAGES=true` and
+`HEADROOM_BEDROCK_NATIVE_CONVERSE_MESSAGES=true` on the adapter. The
+second flag is independently off by default. Keep the same two-token
+proxy arrangement above, or call the signer directly. No proxy routing
+changes are needed.
+
+* List each exact target in `HEADROOM_BEDROCK_NATIVE_MODELS`. Then pin a
+  plain alias using `HEADROOM_BEDROCK_MODEL_MAP`, for example
+  `ops-local=bedrock/converse/global.anthropic.claude-sonnet-4-6`.
+  An exact application inference profile ARN can also be the value of a
+  pin. It must be in the configured AWS region and partition. The operator
+  must verify that this opaque profile serves Claude. It is not eligible
+  for CountTokens. A client sends only the plain alias, never a route or ARN.
+* A qualified Claude ID, with or without `bedrock/`, stays on its exact
+  allowlisted Invoke path. No region guessing, profile discovery expansion,
+  or retry on another target. Disabled or invalid pins fail closed.
+* The translator supports text, ordered tool calls and results, base64
+  PNG/JPEG/GIF/WebP user images, tool choices, and ephemeral cache markers
+  on system, text, tool and result blocks. Consecutive parallel results
+  precede sibling content. It does not fetch URLs or S3 objects. Use
+  native Invoke for extended thinking; unsupported Converse content is
+  rejected rather than silently dropped. Tool choice `none` omits tools;
+  requests that also need prior tool history are rejected.
+* SSE converts the final AWS metadata frame to a single terminal
+  `message_delta` and `message_stop`. The initial usage is zero until that
+  frame arrives. Partial tool arguments are emitted as `input_json_delta`
+  without reformatting. Both Messages paths validate the accumulated
+  object before closing a tool block (limit 25,000,000 bytes). A malformed
+  object or missing terminal metadata produces a sanitized stream error.
+  Raw `/model/...` requests and explicit binary responses are unchanged.
+
+This is a Claude subset, not the full
 [Python backend](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/backends/litellm.py).
-There is no automatic Converse or Mantle routing, beta negotiation, ambient
-AWS account discovery, or fallback to another provider.
+There is no automatic provider selection, Mantle routing, beta negotiation,
+ambient AWS account discovery, or fallback to another provider. Tests use
+the upstream [Converse statistics fixtures](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/crates/headroom-proxy/tests/integration_stats.rs#L597-L654)
+and [parallel-result behavior](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/tests/test_backend_bugs.py#L519-L589)
+against local mocks. They do not establish live model availability or billing.
 
 To turn this feature off, stop the adapter and remove the proxy's Bedrock
 target. No config or workspace files are rewritten.

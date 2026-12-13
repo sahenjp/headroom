@@ -64,12 +64,11 @@ impl RawUpstream {
 /// Only the operator's fixed secure upstream may opt into the additional
 /// trust roots. Never import browser/OS roots, change hostname validation
 /// or share the extra trust with Responses or client-supplied overrides.
-fn raw_tls() -> Option<rustls::ClientConfig> {
+pub(super) fn configured_certs() -> Option<Vec<rustls::pki_types::CertificateDer<'static>>> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     use std::io::Read;
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots = Vec::new();
     if let Some(bundle) = std::env::var_os("HEADROOM_CA_BUNDLE").filter(|s| !s.is_empty()) {
         const MAX_PEM: u64 = 4 * 1024 * 1024;
         let path = std::path::Path::new(&bundle);
@@ -87,11 +86,20 @@ fn raw_tls() -> Option<rustls::ClientConfig> {
         }
         let before = roots.len();
         for cert in CertificateDer::pem_slice_iter(&pem) {
-            roots.add(cert.ok()?).ok()?;
+            roots.push(cert.ok()?);
         }
         if roots.len() == before {
             return None;
         }
+    }
+    Some(roots)
+}
+
+fn raw_tls() -> Option<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in configured_certs()? {
+        roots.add(cert).ok()?;
     }
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -105,6 +113,13 @@ fn raw_tls() -> Option<rustls::ClientConfig> {
 }
 
 impl Settings {
+    pub(super) fn fixed(limit: usize, raw: &str) -> Option<Self> {
+        Some(Self {
+            limit,
+            upstream: Ok(Some(Arc::new(RawUpstream::new(raw)?))),
+        })
+    }
+
     pub(super) fn new(limit: usize) -> Self {
         let upstream = match std::env::var("HEADROOM_PROXY_UPSTREAM") {
             Ok(raw) => RawUpstream::new(&raw).map(Arc::new).map(Some).ok_or(()),
@@ -204,7 +219,7 @@ fn ws_base(base: &str) -> Option<url::Url> {
 // Like the pinned upstream path contract, retain the exact encoded path and
 // query, including repeated fields. A path is never input to Url::join: that
 // would also accept an authority. Check the joined path after normalization.
-fn raw_endpoint(base: &url::Url, path: &str, query: Option<&str>) -> Option<String> {
+pub(super) fn raw_endpoint(base: &url::Url, path: &str, query: Option<&str>) -> Option<String> {
     if !path.starts_with('/') || path.starts_with("//") {
         return None;
     }

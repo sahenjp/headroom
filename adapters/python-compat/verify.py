@@ -1,4 +1,4 @@
-"""Run as: python3 -E -s -B verify.py /path/to/headroom [--frameworks]."""
+"""Run as: python3 -E -s -B verify.py /path/to/headroom [--frameworks|--reference]."""
 
 import json
 import os
@@ -245,6 +245,141 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 class FrameworkTests(unittest.IsolatedAsyncioTestCase):
     """Optional actual upstream packages, never mocks or dependency stubs."""
 
+    def test_session_simulation_compared_to_offline_sdk_client(self):
+        import headroom
+        from headroom.tokenizers.estimator import EstimatingTokenCounter
+        from headroom_rust_sdk import RustSession
+
+        # A provider that only supplies an estimator and a context limit.
+        # No provider SDK, transport, billing or credentials are configured.
+        class Local(headroom.Provider):
+            name = "rust-loopback"
+
+            def get_token_counter(self, model):
+                return EstimatingTokenCounter()
+
+            def get_context_limit(self, model):
+                return 200000
+
+            def supports_model(self, model):
+                return model == "local-estimation-v046"
+
+        session = RustSession(port=CLIENT.port)
+        config = headroom.HeadroomConfig(discover_pipeline_extensions=False)
+        config.cache_optimizer.enabled = False
+        with tempfile.TemporaryDirectory() as tmp, headroom.HeadroomClient(
+            original_client=None, provider=Local(), config=config, store_url="sqlite://" + tmp + "/test.db"
+        ) as official:
+            for anthropic in (False, True):
+                target = session.messages if anthropic else session.chat.completions
+                reference = official.messages if anthropic else official.chat.completions
+                kwargs = dict(model="local-estimation-v046", messages=messages(anthropic))
+                plan = target.simulate(**kwargs)
+                ref = reference.simulate(**kwargs)
+                self.assertIsInstance(plan, headroom.SimulationResult)
+                self.assertGreater(plan.tokens_saved, 0)
+                for key in ("tokens_before", "tokens_after", "tokens_saved", "estimated_savings",
+                            "messages_optimized", "block_breakdown", "waste_signals", "stable_prefix_hash",
+                            "cache_alignment_score"):
+                    self.assertEqual(getattr(plan, key), getattr(ref, key), key)
+                self.assertTrue(plan.transforms)
+                self.assertEqual(kwargs["messages"], messages(anthropic))
+                self.assertFalse(hasattr(target, "create"))
+            self.assertEqual(session.get_stats()["session"], official.get_stats()["session"])
+
+    def test_recover_verified_history_from_rust_text_folds(self):
+        from headroom.transforms.lossless_compaction import compact_lossless
+        from headroom.transforms.content_detector import ContentType, detect_content_type
+        from headroom_rust_folds import fold_text
+
+        # Repeated space-aligned columns are TABULAR in v0.46.0. Older
+        # listeners may still offer a line fold for this table-like header.
+        table = messages()
+        table[1]["content"] = "[20]{a:int}\n" + "remaining queue unchanged\n" * 180
+        self.assertEqual(detect_content_type(table[1]["content"]).content_type, ContentType.TABULAR)
+        self.assertIsNone(fold_text(table, port=CLIENT.port))
+        plain = "queue-pending\n" + "remaining-queue-unchanged\n" * 180
+        self.assertEqual(detect_content_type(plain).content_type, ContentType.PLAIN_TEXT)
+        cases = [
+            ("line_runs", "text", plain),
+            ("line_runs", "text", "受付中\r\n" + "キューの状態は変わっていません。\r\n" * 180),
+            ("config_blocks", "config", ("  database:\n    name: alpha\n    config: verbose\n"
+                                         "    port: 1234\n    region: Osaka\n    environment: guest\n"
+                                         "    task: run\n") * 35),
+            # A short run can grow in the intermediate, even though the final
+            # stanza fold is much shorter than the original.
+            ("config_blocks", "config", ("  database:\n    name: alpha\n    config: verbose\n"
+                                         "    port: 1234\n    region: Osaka\n    environment: guest\n"
+                                         "    task: run\n") * 35 + "\n\n"),
+            ("search_heading", "search", "".join(
+                f"very-long/common-folder/file.rs:{n}:matched thing\n" for n in range(100))),
+        ]
+        for sep in ("/", "\\"):
+            cases.append(("search_dir_heading", "search", "".join(
+                f"very-long{sep}common-folder{sep}file-{n}.rs:{n}:matched thing\n" for n in range(100))))
+            cases.append(("path_heading", "paths", "".join(
+                f"src{sep}very-long-common-path{sep}file-{n}.rs\n" for n in range(100))))
+        for tag, kind, text in cases:
+            with self.subTest(tag=tag, kind=kind, size=len(text)):
+                source = messages()
+                source[1]["content"] = text
+                if kind == "paths":
+                    source[0]["tool_calls"][0]["function"] = {
+                        "name": "Bash", "arguments": json.dumps({"command": "rg --files"}),
+                    }
+                self.assertIsNone(CLIENT.compress(source))
+                receipt = fold_text(source, port=CLIENT.port)
+                self.assertIsNotNone(receipt)
+                self.assertEqual(receipt.transforms_applied, (tag,))
+                self.assertGreater(receipt.tokens_saved, 0)
+                expected = compact_lossless(text, kind, listing=kind == "paths")
+                self.assertEqual(receipt.messages[1]["content"], expected)
+                self.assertEqual(receipt.recover(), source)
+                self.assertEqual(receipt.recover()[1]["content"].encode(), text.encode())
+                receipt.messages[1]["content"] += "!"
+                with self.assertRaises(ValueError):
+                    receipt.recover()
+
+    def test_text_folds_reject_unproved_or_mixed_replies(self):
+        from headroom_rust_folds import _TextClient, fold_text
+
+        source = messages(True)
+        parts = [{"type": "text", "text": "repeating record\n" * 180},
+                 {"type": "text", "text": "another record\n" * 180}]
+        source[1]["content"][0]["content"] = parts
+        verified = fold_text(source, port=CLIENT.port)
+        self.assertEqual(verified.transforms_applied, ("line_runs", "line_runs"))
+        self.assertEqual(verified.recover(), source)
+        parts[1]["text"] = RAW
+        self.assertIsNone(fold_text(source, port=CLIENT.port))
+        self.assertIsNone(fold_text(messages(), port=CLIENT.port))
+        for tag, wire in [("line_runs", "other\n... (repeated 180 times)\n"),
+                          ("line_runs", "x\n... (repeated 9999999999999 times)\n"),
+                          ("search_heading", "x" * 2048 + "\n1:y" * 1050),
+                          ("unknown", "anything")]:
+            edit = ((1, "content"), "repeating record\n" * 500, wire)
+            self.assertIsNone(_TextClient._verify(messages(), [edit], {"transforms": [tag]}))
+
+    def test_session_counters_exclude_dry_runs(self):
+        from headroom_rust_sdk import RustSession
+
+        session = RustSession(port=CLIENT.port)
+        snapshot = session.get_stats()
+        result = session.densify(messages())
+        session.compress(messages(), optimize=False)
+        session.chat.completions.simulate(model="local-estimation-v046", messages=messages())
+        self.assertEqual(snapshot["session"]["requests_total"], 0)
+        self.assertEqual(session.get_stats()["session"], {
+            "requests_total": 2, "requests_optimized": 1, "requests_audit": 1,
+            "cache_hits": 0, "tokens_saved_total": result.tokens_saved,
+        })
+        self.assertGreater(result.tokens_saved, 0)
+        self.assertEqual(RustSession(port=CLIENT.port).get_stats(), snapshot)
+        with self.assertRaises(ValueError):
+            session.messages.simulate(model="test", messages=messages(), headroom_tool_profiles={})
+        with self.assertRaises(ValueError):
+            session.messages.simulate(model="test", messages=messages(), endpoint="unused")
+
     def test_sdk_matches_official_compress_and_densify(self):
         import headroom
         from headroom_rust_sdk import RustSDK
@@ -490,25 +625,113 @@ class FrameworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await exercise_asgi(wrapper, b"partial", disconnect=True), {})
 
 
+class ReferenceTests(unittest.TestCase):
+    def test_pinned_public_surface(self):
+        import headroom
+        from sdk_surface import inventory
+
+        report = inventory()
+        self.assertEqual(report["total"], 88)
+        self.assertEqual(report["package_files"], 611)
+        self.assertEqual(report["matches"] + report["gaps"], 88)
+        self.assertEqual(report["delegated"] + report["partial"] + report["unimplemented"], report["gaps"])
+        self.assertEqual([item["name"] for item in report["exports"]], sorted(headroom.__all__))
+
+    def test_recent_tools_require_explicit_python_reference(self):
+        import headroom
+        from headroom_reference import ReferenceSDK
+        from headroom_rust_sdk import RustSDK
+
+        reference = ReferenceSDK()
+        local = RustSDK(port=CLIENT.port)
+        for anthropic, method in ((False, "compress"), (True, "densify")):
+            recent = messages(anthropic)[:2]
+            self.assertIs(getattr(local, method)(recent).messages, recent)
+            checked = getattr(reference, method)(recent, diagnostics=True)
+            direct = getattr(headroom, method)(
+                recent, model="local-estimation-v046", kompress_model="disabled",
+                diagnostics=True, verify_lossless=True, compress_system_messages=False,
+            )
+            self.assertEqual(checked, direct)
+            self.assertIsInstance(checked, headroom.CompressResult)
+            self.assertIsInstance(checked.diagnostics[1], headroom.MessageDecision)
+            self.assertGreater(checked.tokens_saved, 0)
+            self.assertIs(checked.lossless, True)
+            self.assertEqual(recent, messages(anthropic)[:2])
+
+    def test_explicit_shared_context_matches_local_reference(self):
+        import headroom
+        from headroom_reference import ReferenceSDK
+
+        ref = ReferenceSDK()
+        for bounds in ({"max_entries": 0}, {"max_entries": 101}, {"ttl": -1}):
+            with self.assertRaises(ValueError):
+                ref.shared_context(**bounds)
+        context = ref.shared_context(max_entries=2)
+        self.assertIsInstance(context, headroom.SharedContext)
+        official = headroom.SharedContext(model="local-estimation-v046", max_entries=2)
+        for key, value in (("rows", RAW), ("note", "first"), ("note", "updated")):
+            entry = context.put(key, value, agent="writer")
+            upstream = official.put(key, value, agent="writer")
+            self.assertEqual(entry.agent, upstream.agent)
+            self.assertEqual(entry.transforms, upstream.transforms)
+            self.assertEqual(context.get(key), official.get(key))
+            self.assertEqual(context.get(key, full=True), value)
+            self.assertEqual(context.stats(), official.stats())
+        self.assertEqual(context.keys(), ["rows", "note"])  # update at capacity
+        self.assertEqual(context.get("note"), "updated")
+        self.assertGreater(context.stats().total_tokens_saved, 0)
+        self.assertTrue(same_json(expand_compacted(context.get("rows")), ROWS))
+        self.assertIsNone(ref.shared_context().get("rows"))
+        context.get_entry("rows").timestamp -= 3601  # deterministic expiry
+        self.assertIsNone(context.get("rows", full=True))
+        self.assertEqual(context.keys(), ["note"])
+        context.clear()
+        self.assertEqual(context.stats().entries, 0)
+
+    def test_reference_rejects_unknown_runtime_and_unbounded_traffic(self):
+        from unittest.mock import patch
+        import headroom_reference
+
+        with patch.object(headroom_reference, "_PACKAGE_SHA256", "0" * 64):
+            with self.assertRaises(RuntimeError):
+                headroom_reference.ReferenceSDK()
+        ref = headroom_reference.ReferenceSDK()
+        with patch.dict(os.environ, HEADROOM_OFFLINE="0"):
+            with self.assertRaises(RuntimeError):
+                ref.densify(messages())
+        with self.assertRaises(TypeError):
+            ref.compress(messages(), endpoint="unused")
+        with self.assertRaises(TypeError):
+            ref.compress(messages(), hooks=object())
+        with self.assertRaises(ValueError):
+            ref.compress([{"role": "tool", "content": "x" * (2 * 1024 * 1024)}])
+        with self.assertRaises(ValueError):
+            ref.compress([{}] * 2049)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--frameworks"):
-        raise SystemExit("usage: verify.py /path/to/headroom [--frameworks]")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in {"--frameworks", "--reference"}):
+        raise SystemExit("usage: verify.py /path/to/headroom [--frameworks|--reference]")
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory() as tmp:
         os.environ.clear()
         os.environ.update(HOME=tmp, TMPDIR=tmp, HEADROOM_OFFLINE="1", HF_HUB_OFFLINE="1",
                           HEADROOM_TELEMETRY="0", HF_HUB_DISABLE_TELEMETRY="1", OTEL_SDK_DISABLED="true",
                           LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false", LITELLM_LOCAL_MODEL_COST_MAP="True",
-                          LITELLM_TELEMETRY="False", AWS_EC2_METADATA_DISABLED="true", DO_NOT_TRACK="1")
+                          LITELLM_TELEMETRY="False", AWS_EC2_METADATA_DISABLED="true",
+                          PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
-        if "--frameworks" in sys.argv:
+        if len(sys.argv) == 3:
             for name, pin in [("headroom-ai", "0.46.0"), ("langchain-core", "1.6.1"),
                               ("litellm", "1.101.3"), ("starlette", "1.3.1"), ("httpx", "0.28.1")]:
                 if version(name) != pin:
                     raise SystemExit(f"reference requires {name}=={pin}")
             from headroom.transforms.compaction_codec import expand_compacted, same_json
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FrameworkTests))
+            if "--reference" in sys.argv:
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

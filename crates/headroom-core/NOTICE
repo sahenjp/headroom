@@ -14,9 +14,23 @@ src/pipeline.rs and src/pipeline/{runs,search}.rs adapt
 headroom/transforms/lossless_compaction.py at the same v0.46.0 revision
 under Apache-2.0. The Rust adaptation adds explicit codec metadata, UTF-8
 byte budgets, a streaming writer and conservative passthrough behavior.
-The human Git status guard in src/content.rs adapts the section and path
-checks in headroom/transforms/content_detector.py (same v0.46.0 revision,
-Apache-2.0) for this port's existing tabular passthrough route.
+src/content.rs and src/content/json.rs adapt the v0.46.0 detector and
+document scanner from headroom/transforms/{content_detector,recursive_json}.py
+under Apache-2.0. The Rust port uses byte offsets, explicit work and depth
+limits, a structural config flavor hint, and conservative passthrough when
+no safe compressor can consume the original shape.
+
+tests/fixtures/detector_046.json contains the 21 captured content_detector
+inputs plus additional cases, evaluated by the pinned release code above.
+Original inputs from tests/parity/fixtures/content_detector and cases
+adapted from tests/test_transforms_content_detection.py,
+tests/test_transforms_config_compressor.py and
+tests/test_recursive_json.py are Apache-2.0 at the same revision.
+
+tests/embedded_046.rs adapts additional v0.46.0 cases from
+tests/test_recursive_json.py (Apache-2.0) to an opt-in helper restricted
+to whitespace-only minification of embedded record arrays.
+
 The remaining code in this crate is under the repository's MIT license.
 No optional Python or frontend components are included.
 
