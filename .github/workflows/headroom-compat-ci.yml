@@ -1,4 +1,4 @@
-name: Headroom workspace checks and metering build calibration (no release comparison)
+name: Headroom workspace and isolated historical metering checks
 
 on:
   push:
@@ -49,6 +49,7 @@ jobs:
             .github/ci/text_crusher_bridge_046.rs \
             .github/ci/verify_bedrock_startup.py \
             .github/ci/verify_mcp_retrieve.py \
+            .github/ci/verify_pricing_046.py \
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
@@ -63,6 +64,7 @@ jobs:
           c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
+          34912922326247f9594cc085f4e37df6fbdfe4a4398ce8d625b7331ad1af67f7  .github/ci/verify_pricing_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -761,12 +763,151 @@ jobs:
             ${{ runner.temp }}/native-checks/debug/examples/verify_046
             ${{ runner.temp }}/native-checks/debug/examples/sdk_046
             ${{ runner.temp }}/native-checks/debug/sse_contract_046
+      - name: Compare synthetic historical metering on isolated loopback
+        if: matrix.rust == '1.100.1'
+        env:
+          FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          git diff --quiet HEAD --
+          rustc -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+          rustc -Vv | grep -Fx "release: 1.100.1"
+          printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
+          work=$(mktemp -d "$RUNNER_TEMP/metering.XXXXXXXX")
+          export GIT_TERMINAL_PROMPT=0
+          checkout_public() {
+            local src="$work/$1" objects="$work/$1-objects"
+            mkdir "$src"
+            git init -q "$objects"
+            git -C "$objects" fetch --no-tags --depth=1 "https://github.com/$2.git" "$3"
+            test "$(git -C "$objects" rev-parse FETCH_HEAD)" = "$3"
+            test "$(git -C "$objects" rev-parse 'FETCH_HEAD^{tree}')" = "$4"
+            git -C "$objects" read-tree "$3"
+            git -C "$objects" checkout-index --all --prefix="$src/"
+            printf '%s  %s\n' "$5" "$src/Cargo.lock" | sha256sum --check --strict
+            echo "$1=$3 tree=$4 lock=$5"
+          }
+          checkout_public baseline sahenjp/headroom 6528956211d1c2dad95fedf9afc9311b5e19ee34 \
+            73aba447b573bcaf44725278bc65d61f9f4e8178 4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0
+          checkout_public reference headroomlabs-ai/headroom af9f752c802aa9f249aa5be89e10f3f6bccb5623 \
+            64d70561e911eae65e87b7532b8942c4ae2cc030 a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5
+          (
+            cd "$work/baseline"
+            cargo build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
+          )
+          (
+            cd "$work/reference"
+            cargo fetch --locked
+            cargo build --locked --offline -p headroom-proxy --bin headroom-proxy
+          )
+          printf '%s  %s\n' 70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a \
+            "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          /usr/bin/python3 -IBS - "$work" <<'PY'
+          """Compare two independently pinned clients against one historical binary."""
+          import ast
+          import json
+          from pathlib import Path
+          import re
+          import runpy
+          import subprocess
+          import sys
+          import tarfile
+
+          work = Path(sys.argv[1])
+          helper = runpy.run_path(str(work.parent / "verify_bedrock_trial.py"))
+          digest, require, collect = (helper[k] for k in ("digest", "require", "collect"))
+          harness = Path.cwd() / ".github/ci/verify_pricing_046.py"
+          reference = work / "reference/target/debug/headroom-proxy"
+          ref_sha = "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3"
+          baseline = work / "baseline/target/debug/headroom"
+          candidate = work.parent / "headroom-ci/headroom"
+          clients = {
+              "baseline": (baseline, "f4029626b50458ef2b5c8050d001509249a6c1c4d602f31dc3ae282ddb8fa5f1"),
+              "candidate": (candidate, "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10"),
+          }
+          for path, pin in [*clients.values(), (reference, ref_sha)]:
+              require(helper["regular"](path, work.parent) and digest(path) == pin, "Binary pin mismatch")
+              print("Verified metering executable:", pin, flush=True)
+          require(harness.resolve(strict=True) == harness and digest(harness) ==
+                  "34912922326247f9594cc085f4e37df6fbdfe4a4398ce8d625b7331ad1af67f7", "Verifier mismatch")
+          pins, = [ast.literal_eval(node.value) for node in ast.parse(harness.read_bytes()).body
+                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                   and node.targets[0].id == "PINS"]
+          require(len(pins) == 7, "Expected seven reference inputs")
+          env = {"HOME": str(work), "LANG": "C", "PATH": "/usr/bin:/bin"}
+          runtime = {}
+          python = helper["python_inputs"](Path.cwd(), runtime, env)
+          # The shared collector also knows SDK and startup scripts. Do not copy those.
+          common = {k: v for k, v in runtime.items() if k.startswith(("usr/", "lib/", "lib64/"))}
+          common["checks/verify.py"] = harness
+          for name, pin in pins.items():
+              rel = "crates/headroom-proxy/" + name
+              path = work / "reference" / rel
+              require(path.resolve(strict=True) == path and digest(path) == pin, "Reference input mismatch")
+              common["upstream/" + rel] = path
+          collect(reference, "bin/reference", common, env)
+          outcomes = []
+          for label, (client, client_sha) in clients.items():
+              files = common.copy()
+              collect(client, "bin/headroom", files, env)
+              archive = work / (label + ".tar")
+              with tarfile.open(archive, "w", dereference=True) as tar:
+                  tmp = tarfile.TarInfo("tmp")
+                  tmp.type = tarfile.DIRTYPE
+                  tmp.mode = 0o1777
+                  tar.addfile(tmp)
+                  for name, path in sorted(files.items()):
+                      info = tar.gettarinfo(str(path), arcname=name)
+                      require(info.isreg(), "Expected regular input")
+                      info.uid = info.gid = info.mtime = 0
+                      info.uname = info.gname = ""
+                      info.mode = 0o555
+                      with path.open("rb") as f:
+                          tar.addfile(info, f)
+              require(digest(client) == client_sha and digest(reference) == ref_sha, "Executable changed")
+              with archive.open("rb") as f:
+                  image = subprocess.check_output(["docker", "image", "import", "-"], stdin=f,
+                                                  env=env, text=True, timeout=90).strip()
+              require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Invalid image ID")
+              result = subprocess.run([
+                  "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+                  "--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                  "--pids-limit=128", "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777", "-w", "/tmp",
+                  "-e", "HOME=/tmp", "-e", "LANG=C.UTF-8", image, python, "-IBS", "/checks/verify.py",
+                  "--upstream", "/upstream", "--candidate", "/bin/headroom",
+                  "--native-proxy", "/bin/reference", "--rust", "1.100.1",
+                  "--candidate-sha256", client_sha, "--ci-reference-sha256", ref_sha,
+              ], text=True, env=env, capture_output=True, timeout=480)
+              require(not result.stderr and len(result.stdout) < 4096, "Invalid verifier output")
+              report = json.loads(result.stdout)
+              require(result.stdout == json.dumps(report, sort_keys=True) + "\n", "Invalid output shape")
+              print(label, result.returncode, result.stdout, end="", flush=True)
+              before = label == "baseline"
+              diff = [f"{i:02d}_{fmt}" for i in (3, 4, 7, 8, 9) for fmt in ("json", "sse")] if before else []
+              expected = {
+                  "status": "different" if before else "scoped_match",
+                  "rust": "1.100.1", "candidate_sha256": client_sha, "native_sha256": ref_sha,
+                  "prices_sha256": "7af81eb522eb30e121964c1b6e540a4b04a8c4faffe309f92df8fa3556af9147",
+                  "rows_sha256": "38893f7f5d91c47d4d7f3cfe264fbb09b372b633a70cb15fc407c3ba48094cf9",
+                  "evidence_sha256": ("a6c20a66682ecc769e442aa340335824f19107d0c0ad23edcb9b2f04f3a9182a"
+                                      if before else
+                                      "10064d7dd0dbac6ce6b8fa4c0610ad55f5fa4bee7b022fe8b9a25fb2a6094f33"),
+                  "reference_cases": 24, "matches": 24 - len(diff), "differences": diff,
+                  "cross_round_trips": 2, "nonreplacement_controls": 2,
+              }
+              outcomes.append(result.returncode == int(before)
+                              and result.stdout == json.dumps(expected, sort_keys=True) + "\n")
+          require(outcomes == [True, True], "Historical metering evidence incomplete or different")
+          PY
+          git diff --quiet HEAD --
       - name: Record workspace evidence
         if: always()
         run: |
           {
             printf 'Rust %s on %s\n\n' "$RUSTUP_TOOLCHAIN" "$GITHUB_SHA"
-            echo 'Build calibration and workspace checks only. No metering or release comparison was run.'
+            echo 'Synthetic historical metering is scoped to Rust 1.100.1. See the paired step for measured results.'
             echo '[Previous native comparison](https://github.com/sahenjp/headroom/actions/runs/49133076301) exited 2: three checks errored. This run does not establish compatibility.'
             if [[ -s "$RUNNER_TEMP/headroom-tests.log" ]]; then
               awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
