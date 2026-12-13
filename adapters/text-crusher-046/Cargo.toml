@@ -10,6 +10,10 @@ description = "Opt-in, offline prose preview using the Headroom v0.46.0 Rust Tex
 [workspace]
 resolver = "2"
 
+[features]
+# Score tokens using the Unicode version of the pinned reference build.
+reference-unicode18 = []
+
 [dependencies]
 # v0.46.0 uses the dictionary and sentence constructors, not auto/LSTM.
 icu_segmenter = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }

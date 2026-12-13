@@ -19,6 +19,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::base::{RelevanceScore, RelevanceScorer};
+// Local modification: versioned scoring properties, not content.
+use crate::reference_unicode::ReferenceStr;
 
 /// Tokenization regex. Order matters — UUID first so that hex-string
 /// IDs aren't broken into pieces by the alphanumeric arm:
@@ -71,7 +73,7 @@ impl BM25Scorer {
         if text.is_empty() {
             return Vec::new();
         }
-        let lower = text.to_lowercase();
+        let lower = text.lower_046();
         TOKEN_PATTERN
             .find_iter(&lower)
             .map(|m| m.as_str().to_string())

@@ -26,6 +26,34 @@ MODULES = {
 }
 
 
+# A pinned mechanical overlay changes only scoring method dispatch. Check
+# both the original source and the installed files, not a relaxed digest.
+OVERLAY = {
+    "crusher.rs": "29ffdee76b323301cb62a350cbfe9121339af9cac9154bb3b3ab12c6df2d18d8",
+    "relevance/bm25.rs": "82fcf6907e261f1db0aa0dbaa5c5c29b8cdc13760dd97cc9740d9af05a1f10e4",
+    "reference_unicode.rs": "9a4888252b8b061271947f92d3b1d879f786fe62f8a2ff055199fb7965e94a5e",
+    "unicode_delta.rs": "5c8e93af45b99d26abe6aa324c327a305adb1d8af08a69b11733ad7349d53d59",
+}
+
+
+def scoring_overlay(path, original):
+    if path not in ("crusher.rs", "relevance/bm25.rs"):
+        return original
+    anchor, items = (
+        (b"use super::config::TextCrusherConfig;", b"{ReferenceChar, ReferenceStr}")
+        if path == "crusher.rs" else
+        (b"use super::base::{RelevanceScore, RelevanceScorer};", b"ReferenceStr")
+    )
+    data = original.replace(
+        anchor, anchor + b"\n// Local modification: versioned scoring properties, not content."
+        + b"\nuse crate::reference_unicode::" + items + b";"
+    )
+    for name in (b"is_alphabetic", b"is_alphanumeric", b"is_uppercase", b"to_lowercase"):
+        target = b"lower" if name == b"to_lowercase" else name
+        data = data.replace(b"." + name + b"()", b"." + target + b"_046()")
+    return data
+
+
 def require(value, message):
     if not value:
         raise SystemExit(message)
@@ -43,8 +71,12 @@ def verify_source(root):
     source = root / "crates/headroom-core/src"
     for path, sha in MODULES.items():
         folder = source if "/" in path else source / "transforms/text_crusher"
-        require(digest(HERE / "src" / path) == digest(folder / path) == sha,
-                f"not the pinned module: {path}")
+        require(digest(folder / path) == sha, f"not the pinned upstream module: {path}")
+        require((HERE / "src" / path).read_bytes() ==
+                scoring_overlay(path, (folder / path).read_bytes()),
+                f"unexpected source changes: {path}")
+    for path, sha in OVERLAY.items():
+        require(digest(HERE / "src" / path) == sha, f"unexpected scoring overlay: {path}")
     for name, _ in cases:
         relative = f"fixtures/{name}.json"
         require(digest(HERE / "tests" / relative)
