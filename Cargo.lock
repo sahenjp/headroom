@@ -640,6 +640,7 @@ dependencies = [
  "headroom-store",
  "hex",
  "http",
+ "icu_segmenter",
  "md-5",
  "regex",
  "serde",
@@ -836,6 +837,19 @@ dependencies = [
 
 [[package]]
 name = "icu_collections"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
+dependencies = [
+ "displaydoc",
+ "potential_utf",
+ "utf8_iter",
+ "yoke",
+ "zerofrom",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
@@ -845,6 +859,33 @@ dependencies = [
  "utf8_iter",
  "yoke",
  "zerofrom",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_locale"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
+dependencies = [
+ "icu_collections 2.2.0",
+ "icu_locale_core 2.2.0",
+ "icu_locale_data",
+ "icu_provider 2.2.0",
+ "potential_utf",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_locale_core"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
+dependencies = [
+ "displaydoc",
+ "litemap",
+ "serde",
+ "tinystr",
+ "writeable",
  "zerovec",
 ]
 
@@ -862,15 +903,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_locale_data"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
+
+[[package]]
 name = "icu_normalizer"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599"
 dependencies = [
- "icu_collections",
+ "icu_collections 2.4.0",
  "icu_normalizer_data",
  "icu_properties",
- "icu_provider",
+ "icu_provider 2.4.0",
  "smallvec",
  "zerovec",
 ]
@@ -888,10 +934,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f"
 dependencies = [
  "displaydoc",
- "icu_collections",
- "icu_locale_core",
+ "icu_collections 2.4.0",
+ "icu_locale_core 2.4.0",
  "icu_properties_data",
- "icu_provider",
+ "icu_provider 2.4.0",
  "zerotrie",
  "zerovec",
 ]
@@ -904,18 +950,53 @@ checksum = "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf"
 
 [[package]]
 name = "icu_provider"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
 dependencies = [
  "displaydoc",
- "icu_locale_core",
+ "icu_locale_core 2.2.0",
+ "serde",
+ "stable_deref_trait",
  "writeable",
  "yoke",
  "zerofrom",
  "zerotrie",
  "zerovec",
 ]
+
+[[package]]
+name = "icu_provider"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514"
+dependencies = [
+ "displaydoc",
+ "icu_locale_core 2.4.0",
+ "writeable",
+ "yoke",
+ "zerofrom",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_segmenter"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
+dependencies = [
+ "icu_collections 2.2.0",
+ "icu_locale",
+ "icu_provider 2.2.0",
+ "icu_segmenter_data",
+ "potential_utf",
+ "utf8_iter",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_segmenter_data"
+version = "2.2.0"
+source = "git+https://github.com/unicode-org/icu4x?rev=ed9cb2a8ac23f90c4042b369de43f1c998aa011c#ed9cb2a8ac23f90c4042b369de43f1c998aa011c"
 
 [[package]]
 name = "idna"

@@ -59,7 +59,7 @@ def pinned(path, expected):
 
 
 def captures():
-    pinned(Path("Cargo.lock"), "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0")
+    pinned(Path("Cargo.lock"), "31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81")
     for name, digest in PINS.items():
         pinned(ADAPTER / name, digest)
     folder = ADAPTER / "tests/fixtures"
@@ -110,7 +110,7 @@ def supplementary(legacy):
         yield "scalar/" + ascii(query), request, expected, "icu"
 
 
-def bridge(exe, cases):
+def bridge(exe, cases, target):
     vectors = bytearray()
     for _, req, _, _ in cases:
         ratio = req["target_ratio"]
@@ -125,7 +125,9 @@ def bridge(exe, cases):
     require(next(result) == REVISION, "Wrong adapter revision")
     require((next(result), next(result)) == ("21", "8"), "Incomplete guard checks")
     recovered = 0
-    for name, req, expected, route in cases:
+    for (name, req, expected, route), frozen in zip(cases, target, strict=True):
+        tag, entered, golden, kind = frozen
+        require((name, req, route) == (tag, entered, kind), "Crossed bridge test records")
         require(next(result) == route, f"Wrong dispatch: {name}")
         baseline = {k: next(result) for k in FIELDS}
         actual = {k: next(result) for k in FIELDS}
@@ -134,15 +136,12 @@ def bridge(exe, cases):
         want["compression_ratio"] = struct.pack(">d", expected["compression_ratio"]).hex()
         require(actual == want, f"{name}: changed {[k for k in FIELDS if actual[k] != want[k]]}")
         source, selected = req["content"], expected["compressed"]
-        if route == "core":
-            require(baseline == want, f"Default non-CJK drift: {name}")
-        elif name in CAPTURES:
-            require(baseline == dict(want, original_tokens="72", compressed_tokens="30"),
-                    "Re-evaluate the default Unicode difference")
-        else:
-            require(baseline["compressed"] == source and
-                    baseline["original_tokens"] == str(len(source) // 4),
-                    f"Re-evaluate the dense fallback: {name}")
+        # This comes from the actual default core. Its reference profile is
+        # fixed, even when the separately measured worker uses Unicode 16.
+        standard = {k: str(v) for k, v in golden.items()}
+        standard["compression_ratio"] = struct.pack(">d", golden["compression_ratio"]).hex()
+        require(baseline == standard,
+                f"Default {name}: changed {[k for k in FIELDS if baseline[k] != standard[k]]}")
         marked, original = next(result), next(result)
         if selected == source:
             require(not marked and not original, f"Unexpected recovery entry: {name}")
@@ -245,19 +244,19 @@ def run(native_bridge, projected_bridge, native_worker, projected_worker, compil
                             ("projected", projected_bridge, projected_worker)]:
         legacy = compiler == "1.89.0" and name == "native"
         cases = [*common, *supplementary(legacy)]
-        bridge(test, cases)
+        bridge(test, cases, target)
         measured = worker(exe, cases)
         selected = proxy(cli, exe, legacy)
         fields = sum(row == ref[2] for row, ref in zip(measured, target, strict=True))
         bodies = sum(row["compressed"] == ref[2]["compressed"]
                      for row, ref in zip(measured, target, strict=True))
         require((fields, bodies) == ((11, 14) if legacy else (15, 15)), "Inactive regression")
-        print(f"{compiler} {name}: vs target fields {fields}/15, bodies {bodies}/15; "
+        print(f"{compiler} {name} worker: vs target fields {fields}/15, bodies {bodies}/15; "
               f"ordered 15/15; CCR 12/12; unchanged 3/3; refusal 21/21; invalid spans 8/8; "
               f"worker refusals 2/2; HTTP guards 4/4; HTTP+SQLite restore 1/1; selected {selected}")
-    print("Release captures: default core 5/6, isolated bridge 6/6, both worker builds 6/6")
-    print("Unicode: default 72 -> 30; bridge 144 -> 60, 5/12 segments")
-    print("Separate synthetic controls: 5 standard + 4 U+16EA0 cases; no default changes")
+    print("Release captures: default core 6/6, isolated bridge 6/6, both worker builds 6/6")
+    print("Unicode: default and bridge 144 -> 60, 5/12 segments")
+    print("Default core: 15/15 six fields incl 5 synthetic and 4 supplementary letter controls")
 
 
 if __name__ == "__main__":

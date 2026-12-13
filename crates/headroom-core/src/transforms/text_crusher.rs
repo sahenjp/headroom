@@ -1,35 +1,15 @@
 //! Extractive prose compression, with no I/O or implicit worker.
 //!
-//! The non-CJK path uses the v0.46.0 byte budget, BM25 scoring and
-//! global word trigrams. CJK prose retains the port's local bigram
-//! fallback; it is not the release's dictionary-based segmentation.
+//! Both paths use a UTF-8 byte budget and global word trigrams. Content
+//! containing CJK uses the v0.46.0 ICU dictionary and sentence boundaries.
 
+mod dense;
 mod preview;
-
-use std::cmp::Ordering;
-use std::collections::HashSet;
-
-use super::{estimate_tokens, Bm25Index};
-
-/// Cue words that raise a segment's salience score.
-const CUE_WORDS: &[&str] = &[
-    "error",
-    "fail",
-    "todo",
-    "note",
-    "important",
-    "warning",
-    "bug",
-    "summary",
-];
-
-/// Number of characters at which the salience length factor saturates.
-const SALIENCE_LENGTH_BASIS: f64 = 200.0;
 
 /// Configuration for [`TextCrusher`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextCrusherConfig {
-    /// Target keep fraction, clamped to 0.05–1.0 (non-CJK: UTF-8 bytes).
+    /// Target keep fraction, clamped to 0.05–1.0 (UTF-8 bytes).
     pub target_ratio: f64,
     /// Weight of segment recency (later segments score higher).
     pub w_recency: f64,
@@ -37,7 +17,7 @@ pub struct TextCrusherConfig {
     pub w_relevance: f64,
     /// Weight of cue-word salience.
     pub w_salience: f64,
-    /// Short segments are downweighted; the CJK fallback merges them.
+    /// Downweight segments shorter than this UTF-8 byte length.
     pub min_segment_chars: usize,
     /// Fraction of previously seen shingles at which to skip a segment.
     pub near_dup_threshold: f64,
@@ -71,9 +51,9 @@ pub struct TextCrusher {
 pub struct TextCrusherResult {
     /// Compressed text: kept segments trimmed and joined with `\n`.
     pub compressed: String,
-    /// Input whitespace words (CJK fallback: estimated tokens).
+    /// Input tokens (ICU words for CJK, whitespace words otherwise).
     pub original_tokens: usize,
-    /// Output whitespace words (CJK fallback: estimated tokens).
+    /// Output tokens (ICU words for CJK, whitespace words otherwise).
     pub compressed_tokens: usize,
     /// `compressed_tokens / original_tokens` (1.0 when nothing was crushed).
     pub compression_ratio: f64,
@@ -94,7 +74,9 @@ impl TextCrusher {
     ///
     /// Preserve inputs larger than 128 KiB, queries larger than 1 KiB,
     /// non-finite ratios, and inputs that already contain recovery markers.
-    /// Non-CJK prose over 8,192 segments also passes through unchanged.
+    /// Stop dense segmentation if it would exceed 8,192 segments, and
+    /// return the original text with zero segment counts. Non-CJK prose
+    /// over the same limit is also preserved.
     pub fn compress(
         &self,
         content: &str,
@@ -108,262 +90,8 @@ impl TextCrusher {
         if !content.chars().any(preview::dense) {
             return preview::compress(&self.config, content, context, ratio);
         }
-        self.compress_dense(content, context, target_ratio)
+        dense::compress(&self.config, content, context, ratio)
     }
-
-    fn compress_dense(
-        &self,
-        content: &str,
-        context: &str,
-        target_ratio: Option<f64>,
-    ) -> TextCrusherResult {
-        let segments = merge_short(split_sentences(content), self.config.min_segment_chars);
-        let total_segments = segments.len();
-        let original_tokens = estimate_tokens(content.chars().count());
-        if total_segments < self.config.min_segments_for_crush {
-            return TextCrusherResult {
-                compressed: content.to_string(),
-                original_tokens,
-                compressed_tokens: original_tokens,
-                compression_ratio: 1.0,
-                kept_segments: total_segments,
-                total_segments,
-            };
-        }
-
-        let trimmed: Vec<&str> = segments.iter().map(|s| s.trim()).collect();
-        let lengths: Vec<usize> = trimmed.iter().map(|s| s.chars().count()).collect();
-        let total_chars: usize = lengths.iter().sum();
-
-        let query = tokenize_cjk_aware(context);
-        let docs: Vec<Vec<String>> = trimmed.iter().map(|s| tokenize_cjk_aware(s)).collect();
-        let relevance = Bm25Index::new(docs.clone()).normalized_scores(&query);
-
-        let mut scores = vec![0.0; total_segments];
-        for i in 0..total_segments {
-            let recency = if total_segments > 1 {
-                i as f64 / (total_segments - 1) as f64
-            } else {
-                1.0
-            };
-            let salience = salience_of(trimmed[i], lengths[i]);
-            scores[i] = self.config.w_relevance * relevance[i]
-                + self.config.w_recency * recency
-                + self.config.w_salience * salience;
-        }
-
-        // Score order: highest score first, ties broken by original position.
-        let mut order: Vec<usize> = (0..total_segments).collect();
-        order.sort_by(|&a, &b| {
-            scores[b]
-                .partial_cmp(&scores[a])
-                .unwrap_or(Ordering::Equal)
-                .then(a.cmp(&b))
-        });
-
-        let target = target_ratio
-            .unwrap_or(self.config.target_ratio)
-            .clamp(0.05, 1.0);
-        let target_chars = target * total_chars as f64;
-        let shingles: Vec<HashSet<String>> = docs.iter().map(|d| word_shingles(d)).collect();
-
-        let mut kept: Vec<usize> = Vec::new();
-        let mut kept_chars = 0usize;
-        for &index in &order {
-            if kept_chars as f64 >= target_chars {
-                break;
-            }
-            let near_dup = kept.iter().any(|&k| {
-                shingle_jaccard(&shingles[index], &shingles[k], &docs[index], &docs[k])
-                    >= self.config.near_dup_threshold
-            });
-            if near_dup {
-                continue;
-            }
-            kept.push(index);
-            kept_chars += lengths[index];
-        }
-
-        if kept.len() == total_segments {
-            return TextCrusherResult {
-                compressed: content.to_string(),
-                original_tokens,
-                compressed_tokens: original_tokens,
-                compression_ratio: 1.0,
-                kept_segments: total_segments,
-                total_segments,
-            };
-        }
-
-        kept.sort_unstable();
-        let compressed = kept
-            .iter()
-            .map(|&i| trimmed[i])
-            .collect::<Vec<_>>()
-            .join("\n");
-        let compressed_tokens = estimate_tokens(compressed.chars().count());
-        let compression_ratio = if original_tokens > 0 {
-            compressed_tokens as f64 / original_tokens as f64
-        } else {
-            1.0
-        };
-        TextCrusherResult {
-            compressed,
-            original_tokens,
-            compressed_tokens,
-            compression_ratio,
-            kept_segments: kept.len(),
-            total_segments,
-        }
-    }
-}
-
-/// Splits text into sentence segments, keeping the trailing punctuation.
-fn split_sentences(content: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    for ch in content.chars() {
-        current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | '\n' | '。' | '！' | '？') {
-            segments.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        segments.push(current);
-    }
-    segments
-}
-
-/// Merges segments shorter than `min_chars` into their predecessor.
-///
-/// A short leading segment is held back and merged with the next one; a short
-/// trailing segment is appended to the last merged segment.
-fn merge_short(segments: Vec<String>, min_chars: usize) -> Vec<String> {
-    let mut merged: Vec<String> = Vec::new();
-    let mut pending = String::new();
-    for segment in segments {
-        if pending.is_empty() {
-            if segment.trim().chars().count() < min_chars {
-                pending = segment;
-            } else {
-                merged.push(segment);
-            }
-        } else {
-            pending.push_str(&segment);
-            if pending.trim().chars().count() >= min_chars {
-                merged.push(std::mem::take(&mut pending));
-            }
-        }
-    }
-    if !pending.is_empty() {
-        match merged.last_mut() {
-            Some(last) => last.push_str(&pending),
-            None => merged.push(pending),
-        }
-    }
-    merged
-}
-
-/// Tokenizes prose into lowercase ASCII words plus CJK bigrams.
-///
-/// ASCII words keep the historical `[a-zA-Z0-9_]+` behavior. Dense-script
-/// runs contribute character bigrams (or one character for a one-character
-/// run), which gives BM25 and shingling real identity for Japanese, Chinese
-/// and Korean text instead of an empty token set.
-fn tokenize_cjk_aware(text: &str) -> Vec<String> {
-    fn is_dense(c: char) -> bool {
-        matches!(c,
-            '\u{1100}'..='\u{11ff}'
-            | '\u{3000}'..='\u{303f}'
-            | '\u{3040}'..='\u{30ff}'
-            | '\u{3400}'..='\u{4dbf}'
-            | '\u{4e00}'..='\u{9fff}'
-            | '\u{ac00}'..='\u{d7af}'
-            | '\u{f900}'..='\u{faff}'
-            | '\u{ff00}'..='\u{ffef}'
-            | '\u{20000}'..='\u{2a6df}')
-    }
-
-    fn flush_ascii(buf: &mut String, out: &mut Vec<String>) {
-        if !buf.is_empty() {
-            out.push(std::mem::take(buf).to_lowercase());
-        }
-    }
-    fn flush_cjk(buf: &mut Vec<char>, out: &mut Vec<String>) {
-        if buf.len() == 1 {
-            out.push(buf[0].to_string());
-        } else {
-            for pair in buf.windows(2) {
-                out.push(pair.iter().collect());
-            }
-        }
-        buf.clear();
-    }
-
-    let mut out = Vec::new();
-    let mut ascii = String::new();
-    let mut cjk = Vec::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            flush_cjk(&mut cjk, &mut out);
-            ascii.push(ch);
-        } else if is_dense(ch) {
-            flush_ascii(&mut ascii, &mut out);
-            cjk.push(ch);
-        } else {
-            flush_ascii(&mut ascii, &mut out);
-            flush_cjk(&mut cjk, &mut out);
-        }
-    }
-    flush_ascii(&mut ascii, &mut out);
-    flush_cjk(&mut cjk, &mut out);
-    out
-}
-
-/// Cue-word, digit and length salience of a segment, normalized to `[0, 1]`.
-fn salience_of(text: &str, char_len: usize) -> f64 {
-    let lower = text.to_lowercase();
-    let cues = CUE_WORDS
-        .iter()
-        .filter(|cue| lower.contains(*cue))
-        .count()
-        .min(4) as f64;
-    let digits = if text.chars().any(|c| c.is_ascii_digit()) || text.contains('%') {
-        1.0
-    } else {
-        0.0
-    };
-    let length = (char_len as f64 / SALIENCE_LENGTH_BASIS).min(1.0);
-    (cues / 4.0) * 0.5 + digits * 0.25 + length * 0.25
-}
-
-/// Word 4-shingles of a token list (empty when fewer than four words).
-fn word_shingles(tokens: &[String]) -> HashSet<String> {
-    if tokens.len() < 4 {
-        return HashSet::new();
-    }
-    tokens.windows(4).map(|w| w.join(" ")).collect()
-}
-
-/// Jaccard similarity of two shingle sets.
-///
-/// Segments with fewer than four words have no shingles; two such segments
-/// compare as near-duplicates only when their word lists are identical.
-fn shingle_jaccard(
-    a: &HashSet<String>,
-    b: &HashSet<String>,
-    tokens_a: &[String],
-    tokens_b: &[String],
-) -> f64 {
-    if a.is_empty() && b.is_empty() {
-        return if tokens_a == tokens_b { 1.0 } else { 0.0 };
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let intersection = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    intersection / union
 }
 
 #[cfg(test)]
@@ -463,19 +191,17 @@ mod tests {
     }
 
     #[test]
-    fn short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback() {
+    fn short_segments_are_penalized_but_never_merged() {
         let content = "Hi there. Ok. This is a much longer sentence with details inside.";
         let result = crusher().compress(content, "", Some(0.5));
         assert_eq!(
             result.total_segments, 3,
             "v0.46.0 penalizes but does not merge"
         );
-        let dense = crusher().compress_dense(content, "", Some(0.5));
-        assert_eq!(
-            dense.total_segments, 2,
-            "dense fallback still merges short segments"
-        );
-        assert_eq!(dense.compressed, content);
+        let cjk = "駅。\n川。\nこれは別の文です。";
+        let dense = crusher().compress(cjk, "", Some(0.5));
+        assert_eq!((dense.total_segments, dense.kept_segments), (3, 3));
+        assert_eq!(dense.compressed, cjk);
         assert_eq!(result.compressed, content);
     }
 
@@ -561,8 +287,9 @@ mod tests {
 
     #[test]
     fn newline_is_a_sentence_boundary() {
-        assert_eq!(split_sentences("first line\nsecond line").len(), 2);
-        assert_eq!(split_sentences("一行目\n二行目").len(), 2);
+        for text in ["first line\nsecond line", "一行目\n二行目"] {
+            assert_eq!(crusher().compress(text, "", None).total_segments, 2);
+        }
     }
 
     #[test]
@@ -574,5 +301,119 @@ mod tests {
         let first = crusher().compress(&content, "subject words", Some(0.5));
         let second = crusher().compress(&content, "subject words", Some(0.5));
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn cjk_release_capture_preserves_selection_and_all_counts() {
+        // Same input and expected output as v0.46.0 unicode_d46b3fb761b1.
+        let sentence = |i: usize| format!("句子 {i} 描述了系统在主题 {i} 上的行为细节。");
+        let text = (0..12).map(sentence).collect::<Vec<_>>().join(" ");
+        let expected = (7..12).map(sentence).collect::<Vec<_>>().join("\n");
+        let out = crusher().compress(&text, "系统", Some(0.4));
+        assert_eq!(out.compressed, expected);
+        assert_eq!((out.original_tokens, out.compressed_tokens), (144, 60));
+        assert_eq!((out.kept_segments, out.total_segments), (5, 12));
+        assert_eq!(out.compression_ratio.to_bits(), (60.0_f64 / 144.0).to_bits());
+    }
+
+    #[test]
+    fn dense_dispatch_is_based_on_content_not_the_query() {
+        let text = "First line.\nSecond line.\nThird line.\nFourth line.\nFifth line.\nLast line.";
+        let cfg = TextCrusherConfig::default();
+        assert_eq!(
+            crusher().compress(text, "配送 ＡＰＩ", Some(0.4)),
+            preview::compress(&cfg, text, "配送 ＡＰＩ", 0.4)
+        );
+        let mixed = "東京ＡＰＩで出荷を確認。\r\nPlain text in English.\n東京から大阪まで。\n\
+                     上海的公交系统。\n요청 번호 8입니다。\nCheck status 42.";
+        let cfg = TextCrusherConfig {
+            min_segments_for_crush: 7,
+            ..cfg
+        };
+        let out = TextCrusher::new(cfg).compress(mixed, "API", Some(0.2));
+        assert_eq!(out.compressed, mixed);
+        assert_eq!((out.total_segments, out.kept_segments), (6, 6));
+        let kept = crusher().compress(mixed, "API", Some(0.2));
+        assert!(kept.kept_segments < 6);
+        assert!(kept.compressed.lines().all(|s| mixed.contains(s)));
+    }
+
+    #[test]
+    fn dense_limits_and_retrieval_markers_precede_segmentation() {
+        let body = "東京の倉庫から出荷しました。".repeat(20);
+        for (text, query) in [
+            ("界".repeat(128 * 1024 / 3 + 1), String::new()),
+            (body.clone(), "界".repeat(1024 / 3 + 1)),
+            (format!("{body}Retrieve original: hash=123456789abc"), String::new()),
+            (format!("{body}Retrieve more: hash=123456789abc"), String::new()),
+            (format!("{body}<<ccr:123456789abc>>"), String::new()),
+        ] {
+            let out = crusher().compress(&text, &query, Some(0.2));
+            assert_eq!(out.compressed, text);
+            assert_eq!((out.total_segments, out.kept_segments), (0, 0));
+            assert_eq!(out.original_tokens, out.compressed_tokens);
+        }
+    }
+
+    #[test]
+    fn dense_config_keeps_its_own_weights_and_coverage_threshold() {
+        let body = "東京 API。\r\n福岡 cloud。\r\n京都 river。\r\n\
+                    大阪 train。\r\n千葉 sea。\r\n奈良 temple。\r\n";
+        let cfg = TextCrusherConfig {
+            target_ratio: 0.1,
+            w_recency: 0.0,
+            w_relevance: 0.0,
+            w_salience: 0.0,
+            min_segment_chars: 0,
+            near_dup_threshold: 1.0,
+            min_segments_for_crush: 6,
+        };
+        let first = TextCrusher::new(cfg.clone()).compress(body, "奈良", None);
+        assert_eq!(first.compressed, "東京 API。");
+        assert_eq!((first.original_tokens, first.compressed_tokens), (12, 2));
+        let recency = crusher().compress(body, "", Some(0.1));
+        assert_eq!(recency.compressed, "奈良 temple。");
+        let duplicates = "東京大学。\r\n".repeat(8);
+        let out = crusher().compress(&duplicates, "", Some(1.0));
+        assert_eq!(out.compressed, "東京大学。");
+        assert_eq!((out.total_segments, out.kept_segments), (8, 1));
+        let off = TextCrusher::new(TextCrusherConfig {
+            near_dup_threshold: 1.01,
+            ..cfg
+        })
+        .compress(&duplicates, "", Some(1.0));
+        assert_eq!((off.total_segments, off.kept_segments), (8, 8));
+    }
+
+    #[test]
+    fn dense_segment_limit_includes_sparse_fallback_pieces() {
+        let limit = "界\n".repeat(8192);
+        let out = crusher().compress(&limit, "", None);
+        assert_eq!(out.total_segments, 8192);
+        let sparse = format!("{}{}", "界\n".repeat(8191), "界".repeat(61));
+        for text in [limit + "界", sparse] {
+            let out = crusher().compress(&text, &"q".repeat(1024), Some(0.4));
+            assert_eq!(out.compressed, text);
+            assert_eq!((out.total_segments, out.kept_segments), (0, 0));
+            assert_eq!(out.original_tokens, out.compressed_tokens);
+            assert_eq!(out.compression_ratio.to_bits(), 1.0_f64.to_bits());
+        }
+    }
+
+    #[test]
+    fn dense_sparse_lines_and_exact_byte_limits() {
+        let sparse = "界".repeat(121);
+        let out = crusher().compress(&sparse, "", None);
+        assert_eq!((out.total_segments, out.kept_segments), (4, 4));
+        assert_eq!(out.compressed, sparse);
+
+        let text = format!("界{}", " ".repeat(128 * 1024 - "界".len()));
+        let query = "x".repeat(1024);
+        let allowed = crusher().compress(&text, &query, None);
+        assert_eq!((allowed.total_segments, allowed.kept_segments), (1, 1));
+        assert_eq!(allowed.compressed, text);
+        let oversize = crusher().compress(&text, &(query + "x"), None);
+        assert_eq!((oversize.total_segments, oversize.kept_segments), (0, 0));
+        assert_eq!(oversize.compressed, text);
     }
 }
