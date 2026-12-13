@@ -16,8 +16,8 @@ jobs:
     if: >-
       ${{ !(github.event.before == 'd763ecd597cf738173614d166c91b8cc30ff101d' &&
             github.event.head_commit.message == 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179') &&
-         !(github.event.before == '96d3385a60c0c8f57087d1a6d50767676037dd5c' &&
-           github.event.head_commit.message == 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a') }}
+         !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
+           github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -3922,8 +3922,8 @@ jobs:
   normal-ab:
     name: Release-profile default CJK, isolated paired screen (not a release)
     if: >-
-      github.event.before == '96d3385a60c0c8f57087d1a6d50767676037dd5c' &&
-      github.event.head_commit.message == 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a'
+      github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
+      github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -3972,15 +3972,15 @@ jobs:
       - name: Bind one workflow-only child to the two approved products
         run: |
           set -euo pipefail
-          parent=96d3385a60c0c8f57087d1a6d50767676037dd5c
+          parent=0c147971ab35ea38ba764fa18c11df04c5ab4dc6
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git -C A rev-parse HEAD)" = 5e783ee79e914b9a3dc15c1a9271cd7a4e10ce8b
           test "$(git -C A rev-parse HEAD^{tree})" = 9df65108e1d2cc93328747d15ec927c45e8e480c
           test "$(git -C B rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C B show -s --format=%B HEAD)" = 'ci: trial release AB oracle diagnostic 7c4cc479 96d3385a'
+          test "$(git -C B show -s --format=%B HEAD)" = 'ci: trial release AB stock oracle 7c4cc479 0c147971'
           test "$(git -C B show -s --format=%P HEAD)" = "$parent"
           test "$(git -C B diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git -C B show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a4b77b75797dfafa01939483355310e54d195c5e05543a3959b272840f566ecc
+          test "$(git -C B show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 82087079f5d2d334c8388c65408b2b4229678d4af10e70dc0cb857166a6ce88c
           test "$(git -C B ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git -C B mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git -C A status --porcelain --untracked-files=all)"
           test -z "$(git -C B status --porcelain --untracked-files=all)"
@@ -4375,9 +4375,9 @@ jobs:
           M = 1<<20
           T = "x86_64-unknown-linux-gnu"
           PY = P("/usr/bin/python3.12")
-          TRIAL = "96d3385a60c0c8f57087d1a6d50767676037dd5c"
+          TRIAL = "0c147971ab35ea38ba764fa18c11df04c5ab4dc6"
           WF = ".github/workflows/headroom-compat-ci.yml"
-          PRE = "a4b77b75797dfafa01939483355310e54d195c5e05543a3959b272840f566ecc"
+          PRE = "82087079f5d2d334c8388c65408b2b4229678d4af10e70dc0cb857166a6ce88c"
           BASE = "5e783ee79e914b9a3dc15c1a9271cd7a4e10ce8b"
           TREES = dict(A="9df65108e1d2cc93328747d15ec927c45e8e480c",
                        B="7c4cc47968be0899e09c9b29914c6e859592b80b",
@@ -4438,7 +4438,7 @@ jobs:
                       "environment cache_erase entry core_path").split()
                   checks = (
                       "gate space free_threshold du_target spawn command_time pipe output_limit command_exit "
-                      "command_ok row_count profile features alarm initial du_total signal").split()
+                      "command_ok row_count profile features alarm initial du_total signal target_bind").split()
                   report = {k:evidence[k] if evidence[k] in allowed else "other"
                             for k,allowed in (("point",points),("check",checks))}
                   for k in ("free_mib","delta_mib","du_mib","du_rc","exit","out_bytes","units","rows","libs","needed"):
@@ -4469,9 +4469,9 @@ jobs:
           def seal(p,pin):
               need(digest(p)==pin)
 
-          def make(p):
+          def make(p,mode=0o700):
               need(p.parent.resolve(strict=True)==p.parent and (p==tmp or p.is_relative_to(tmp)))
-              p.mkdir(mode=0o700)
+              p.mkdir(mode=mode)
               s = p.lstat()
               dirs[p] = (s.st_dev,s.st_ino)
               return p
@@ -4523,9 +4523,28 @@ jobs:
                       need(s.returncode==0)
               mark(previous)
 
-          def execute(*args,cwd=tmp,env=base,seconds=30,cap=65536,stdin=sp.DEVNULL):
+          def observe_oracle():
+              global target
+              p = tmp/"oracle"
+              need(stage=="oracle")
+              if target is None:
+                  if not os.path.lexists(p):
+                      return
+                  identity(tmp)
+                  st = p.lstat()
+                  need(p not in dirs and stat.S_ISDIR(st.st_mode) and not st.st_mode & 0o022)
+                  dirs[p] = (st.st_dev,st.st_ino)
+                  identity(p)
+                  target = p
+              need(target==p)
+              identity(p)
+
+          def execute(*args,cwd=tmp,env=base,seconds=30,cap=65536,stdin=sp.DEVNULL,observe=False):
               end = min(time.monotonic()+seconds,deadline)
               budget()
+              if observe:
+                  identity(tmp)
+                  need(stage=="oracle" and target is None and not os.path.lexists(tmp/"oracle"))
               mark("spawn")
               with selectors.DefaultSelector() as sel, sp.Popen(args,env=env,cwd=cwd,stdin=stdin,
                       stdout=sp.PIPE,stderr=sp.DEVNULL,start_new_session=True) as p:
@@ -4537,6 +4556,9 @@ jobs:
                           now = time.monotonic()
                           mark("command_time")
                           need(now<end)
+                          if observe:
+                              mark("target_bind")
+                              observe_oracle()
                           mark("pipe")
                           budget(now>=next_scan)
                           if now>=next_scan:
@@ -4644,6 +4666,12 @@ jobs:
                   CARGO_BUILD_JOBS="2",CARGO_TERM_COLOR="never",HEADROOM_OFFLINE="1",
                   HF_HUB_OFFLINE="1",AWS_EC2_METADATA_DISABLED="true")
 
+          def stock():
+              need(tmp==P("/home/runner/work/_temp/phase-a") and len(os.sched_getaffinity(0))==4)
+              env = clean(root["O"],tmp)
+              need(env.pop("CARGO_BUILD_JOBS")=="2")
+              return env|dict(CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0")
+
           def packages(k):
               return tomllib.loads((root[k]/"Cargo.lock").read_text())["package"]
 
@@ -4687,7 +4715,7 @@ jobs:
               registry(work/"cargo-home",frozen,True)
               source("B")
               objects = make(tmp/"reference-objects")
-              make(root["O"])
+              make(root["O"],0o755)
               git(objects,"init","-q")
               git(objects,"fetch","--no-tags","--depth=1","https://github.com/headroomlabs-ai/headroom.git",OFFICIAL,seconds=150)
               need(git(objects,"rev-parse","FETCH_HEAD").strip()==OFFICIAL.encode() and
@@ -4699,11 +4727,11 @@ jobs:
               source("O")
               erase(objects)
               make(tmp/"cargo-home")
-              env = clean(root["O"],tmp)
+              env = stock()
               del env["CARGO_NET_OFFLINE"]
               need(all(r.get("source",REG)==REG for r in packages("O")))
-              execute(tools/"cargo","fetch","--locked","--target",T,cwd=root["O"],env=env,seconds=300)
-              registry(tmp/"cargo-home",packages("O"),False)
+              execute(tools/"cargo","fetch","--locked",cwd=root["O"],env=env,seconds=300)
+              registry(tmp/"cargo-home",packages("O"),True)
               source("O")
               driver = (ci/"dense_046.rs").read_bytes()
               need(driver.count(b"1054")==2)
@@ -4820,7 +4848,7 @@ jobs:
               need(identity_before==snapshot(src,keys))
 
           PY
-          echo '25072222a1221037fc789499d19ebbf1b1bd700608fdddc7f89ff7dff8b6aaad  host.py' | (cd "$tmp" && sha256sum --check --status --strict)
+          echo '09a620eef9af45dad453276e04174a6c73a1859381fd6cf1a36715195a8bb6d2  host.py' | (cd "$tmp" && sha256sum --check --status --strict)
       - name: Prepare sealed release screen 3 of 3
         run: |
           set -euo pipefail
@@ -4855,7 +4883,10 @@ jobs:
               global target
               oracle = k=="O"
               point("target_create")
-              target = make(tmp/("oracle" if oracle else "target"+k))
+              if oracle:
+                  need(target is None and not os.path.lexists(tmp/"oracle"))
+              else:
+                  target = make(tmp/("target"+k))
               repo = root[k]
               point("compiler_check")
               for name in REVS:
@@ -4863,14 +4894,17 @@ jobs:
               point("source_before")
               source(k)
               if oracle:
-                  flags = ["--frozen","--lib","-p","headroom-core","--target-dir",str(target)]
-                  env = env|dict(CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0")
+                  flags = ["--frozen","--lib","-p","headroom-core","--target-dir",str(tmp/"oracle")]
               else:
                   flags = ["--release","--locked","--offline","-p","headroom-cli","--bin","headroom"]
                   env = env|dict(CARGO_TARGET_DIR=str(target))
               point("cargo")
               stream = execute(tools/"cargo","build",*flags,"--message-format=json-render-diagnostics",
-                               env=env,cwd=repo,seconds=480 if oracle else 1000,cap=16*M)
+                               env=env,cwd=repo,seconds=480 if oracle else 1000,cap=16*M,observe=oracle)
+              if oracle:
+                  mark("target_bind")
+                  observe_oracle()
+                  need(target==tmp/"oracle")
               budget(True)
               point("cargo_json")
               rows = [json.loads(l) for l in stream.splitlines()]
@@ -5202,7 +5236,7 @@ jobs:
               # The stock dev oracle consumes part of A's 18 minutes, never extra time.
               change("oracle",1080)
               point("environment")
-              build("O",clean(root["O"],tmp))
+              build("O",stock())
               point("cache_erase")
               erase(tmp/"cargo-home")
               stage = "build-A"
@@ -5284,7 +5318,7 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          5c7e226a0ea8d09299620045062f75ad07950968ca796dc3e694a49baa7d7a17  host.py
+          57864031a80d38a49618602aeee4e60df3843c1a6001792a28bd5a29bd7e666e  host.py
           168b94d4410bcba635ef64989d0a9099c790aa0bb8603e33de77a5fadb2507e2  bench.py
           SHA
           )
