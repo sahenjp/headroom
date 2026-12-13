@@ -122,12 +122,15 @@ def inventory():
             entry["reference_signature"] = str(inspect.signature(getattr(ReferenceSDK, name)))
         elif name == "HeadroomClient":
             methods = {"chat.completions.simulate": ChatCompletions.simulate,
-                       "messages.simulate": Messages.simulate, "get_stats": upstream.get_stats}
+                       "messages.simulate": Messages.simulate, "get_stats": upstream.get_stats,
+                       "get_metrics": upstream.get_metrics, "get_summary": upstream.get_summary}
             entry.update(status="partial", adapter="RustSession", methods={})
             for method, target in methods.items():
                 local = getattr(bridge.RustSession, method.rsplit(".", 1)[-1])
                 if call_shape(local) != call_shape(target):
                     raise RuntimeError("adapter method changed: " + method)
+                if method in ("get_metrics", "get_summary") and inspect.signature(local) != inspect.signature(target):
+                    raise RuntimeError("snapshot method signature changed: " + method)
                 entry["methods"][method] = str(inspect.signature(target))
         elif name == "SharedContext":
             context = ReferenceSDK().shared_context()

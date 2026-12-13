@@ -9,10 +9,14 @@ from __future__ import annotations
 import os
 import threading
 from dataclasses import replace
+from datetime import datetime
 from importlib.metadata import version
 from types import SimpleNamespace
+from typing import Any
 
+from headroom_analysis import RequestMetrics
 from headroom_context import ClientContext, ContextBudget
+from headroom_metric_history import MetricHistory
 from headroom_rust_compat import RustCompressor, _decode, _edits
 
 if os.environ.get("HEADROOM_OFFLINE") != "1" or version("headroom-ai") != "0.46.0":
@@ -184,10 +188,11 @@ class RustSDK:
 
 
 class RustSession(RustSDK):
-    """Opt-in aggregate counters and dry runs. No provider transport or message store."""
+    """Counters, dry runs and optional read-only metrics. No provider or message store."""
 
     def __init__(self, *, port: int, warm_routes: bool = False, context: ClientContext | None = None,
-                 provider_limit: int | None = None):
+                 provider_limit: int | None = None,
+                 metric_records: list[RequestMetrics] | tuple[RequestMetrics, ...] | None = None):
         if context is not None and type(context) is not ClientContext:
             raise TypeError("expected a local ClientContext")
         if context is not None and (context.cache_aligner_enabled or not context.smart_crusher_enabled):
@@ -197,6 +202,8 @@ class RustSession(RustSDK):
         super().__init__(port=port, warm_routes=warm_routes)
         self._context = context
         self._provider_limit = provider_limit
+        # Snapshot only explicitly supplied local records, never session traffic.
+        self._metric_history = None if metric_records is None else MetricHistory(metric_records)
         self._lock = threading.Lock()
         self._stats = dict(requests_total=0, requests_optimized=0, requests_audit=0,
                            tokens_saved_total=0, cache_hits=0)
@@ -220,6 +227,24 @@ class RustSession(RustSDK):
                                cache_optimizer=None, semantic_cache=False),
                 "transforms": dict(smart_crusher_enabled=True, cache_aligner_enabled=False),
             }
+
+    def _history(self) -> MetricHistory:
+        if self._metric_history is None:
+            raise ValueError("pass metric_records when creating the session")
+        return self._metric_history
+
+    def get_metrics(
+        self, start_time: datetime | None = None, end_time: datetime | None = None,
+        model: str | None = None, mode: str | None = None, limit: int = 100,
+    ) -> list[RequestMetrics]:
+        """Query a private snapshot. Each call returns detached local records."""
+        return self._history().get_metrics(start_time, end_time, model, mode, limit)
+
+    def get_summary(
+        self, start_time: datetime | None = None, end_time: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Summarize the full snapshot window, independently of get_stats()."""
+        return self._history().get_summary(start_time, end_time)
 
     def simulation_budget(self, *, model: str,
                           headroom_output_buffer_tokens: int | None = None) -> ContextBudget:

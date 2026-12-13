@@ -667,6 +667,99 @@ class ReferenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     describe_result(history, invalid, Tokenizer(counter), **opts)
 
+    def test_session_snapshot_is_opt_in_and_not_a_traffic_log(self):
+        from dataclasses import replace
+        from datetime import datetime
+        from headroom.tokenizers.estimator import EstimatingTokenCounter
+        from headroom_analysis import describe_result
+        from headroom_local import Tokenizer
+        from headroom_rust_sdk import RustSession
+
+        port = CLIENT.port
+        original = RustSession(port=port)
+        empty = RustSession(port=port, metric_records=())
+        self.assertEqual(empty.get_metrics(), [])
+        self.assertEqual(empty.get_summary()["total_requests"], 0)
+        model = "local-estimation-v046"
+        for anthropic in (False, True):
+            source = messages(anthropic)
+            result = original.densify(source, model=model)
+            self.assertGreater(result.tokens_saved, 0)
+            row, _ = describe_result(source, result, Tokenizer(EstimatingTokenCounter()),
+                                     request_id="row", timestamp=datetime(2026, 1, 2), model=model)
+            for query in (original.get_metrics, original.get_summary):
+                with self.assertRaisesRegex(ValueError, "metric_records"):
+                    query()
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                RustSession(port=port, metric_records=[row, row])
+            with self.assertRaises(TypeError):
+                RustSession(port=port, metric_records=[object()])
+            records = [row]
+            local = RustSession(port=port, metric_records=records)
+            other = RustSession(port=port, metric_records=(replace(row, model="other"),))
+            self.assertEqual(local.get_stats(), empty.get_stats())
+            self.assertEqual(local.get_metrics(), records)
+            records.clear()
+            row.transforms_applied.clear()
+            row.block_breakdown.clear()
+            copy = local.get_metrics()[0]
+            self.assertTrue(copy.transforms_applied)
+            self.assertTrue(copy.block_breakdown)
+            copy.transforms_applied.clear()
+            copy.block_breakdown.clear()
+            local.get_summary().clear()
+            baseline = local.get_metrics()
+            self.assertTrue(baseline[0].transforms_applied)
+            self.assertTrue(baseline[0].block_breakdown)
+            self.assertEqual(other.get_metrics()[0].model, "other")
+            self.assertEqual(other.get_metrics(model=model), [])
+            self.assertEqual(empty.get_metrics(), [])
+            target = local.messages if anthropic else local.chat.completions
+            target.simulate(model=model, messages=source)
+            self.assertEqual(local.get_stats(), empty.get_stats())
+            local.compress(source, optimize=False)
+            self.assertEqual(local.get_stats()["session"]["requests_audit"], 1)
+            self.assertEqual(local.get_metrics(), baseline)
+            self.assertEqual(local.get_summary()["total_tokens_saved"], result.tokens_saved)
+            self.assertEqual(local.get_stats()["session"]["tokens_saved_total"], 0)
+
+    def test_session_snapshot_queries_match_pinned_sqlite(self):
+        from dataclasses import asdict
+        from datetime import datetime
+        import inspect
+        import headroom
+        from headroom.storage import SQLiteStorage
+        from headroom_rust_sdk import RustSession
+        from verify_metric_history import _records, _reference
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, allow_nan=False, default=datetime.isoformat)
+
+        records = _records()
+        local = RustSession(port=CLIENT.port, metric_records=records)
+        for name in ("get_metrics", "get_summary"):
+            self.assertEqual(inspect.signature(getattr(RustSession, name)),
+                             inspect.signature(getattr(headroom.HeadroomClient, name)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queries.db"
+            with _reference(path, None) as client, SQLiteStorage(str(path)) as storage:
+                for row in records:
+                    storage.save(headroom.RequestMetrics(**asdict(row)))
+                lo, hi = records[1].timestamp, records[61].timestamp
+                for args in ((), (lo, lo), (lo, hi, "東京", "simulate", 3), (hi, lo), (None, None, "", None, 5)):
+                    actual = [asdict(r) for r in local.get_metrics(*args)]
+                    expected = [asdict(r) for r in client.get_metrics(*args)]
+                    self.assertEqual(canonical(actual), canonical(expected))
+                for page in (0, 1, 100, 105, 106):
+                    self.assertEqual(canonical([asdict(r) for r in local.get_metrics(limit=page)]),
+                                     canonical([asdict(r) for r in client.get_metrics(limit=page)]))
+                for start, end in ((None, None), (lo, lo), (lo, hi), (hi, lo), (None, hi), (hi, None)):
+                    self.assertEqual(canonical(local.get_summary(start_time=start, end_time=end)),
+                                     canonical(client.get_summary(start_time=start, end_time=end)))
+                for owner in (local, client):
+                    with self.assertRaisesRegex(ValueError, "^limit must be non-negative, got -1$"):
+                        owner.get_metrics(limit=-1)
+
     def test_explicit_cache_plans_after_verified_loopback(self):
         from copy import deepcopy
         import headroom
@@ -824,6 +917,9 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(report["matches"] + report["gaps"], 88)
         self.assertEqual(report["delegated"] + report["partial"] + report["unimplemented"], report["gaps"])
         self.assertEqual([item["name"] for item in report["exports"]], sorted(headroom.__all__))
+        client = next(e for e in report["exports"] if e["name"] == "HeadroomClient")
+        self.assertEqual(client["status"], "partial")
+        self.assertTrue({"get_stats", "get_metrics", "get_summary"} <= client["methods"].keys())
 
     def test_recent_tools_require_explicit_python_reference(self):
         import headroom
@@ -916,6 +1012,7 @@ if __name__ == "__main__":
         from verify_context import ContextTests, PairedContextTests
         from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
+        from verify_metric_history import HistoryTests, PairedHistoryTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
@@ -924,6 +1021,7 @@ if __name__ == "__main__":
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ContextTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HistoryTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
         if len(sys.argv) == 3:
             for name, pin in [("headroom-ai", "0.46.0"), ("langchain-core", "1.6.1"),
@@ -940,6 +1038,7 @@ if __name__ == "__main__":
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHookTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHistoryTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedRelevanceTests))
 
         with socket.socket() as probe:

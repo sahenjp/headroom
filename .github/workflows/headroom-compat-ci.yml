@@ -94,7 +94,7 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "4693fa4e7061f1579a4b2232cb898e3d02125734"
+          test "$source_tree" = "d1c309de3ee90d7a353164695a40b08160bd6326"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "75984ba21e88d9cfd5bb0529c80d83707a371f691bde77cc2c75f7b22a54deec"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
