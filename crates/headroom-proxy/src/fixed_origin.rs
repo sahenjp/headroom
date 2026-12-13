@@ -265,7 +265,7 @@ impl FixedOrigin {
             }
         }
         let mut interceptor = interceptor
-            .map(|config| Policy::new(config, self.max_body_bytes))
+            .map(|config| Policy::new(config, self.max_body_bytes, &self.log_level))
             .transpose()?;
         if preserve_host && (vertex.is_some() || !literal_http_loopback(&self.upstream)) {
             return Err(invalid(

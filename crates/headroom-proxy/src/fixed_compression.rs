@@ -16,6 +16,7 @@ pub(super) mod fixed_tool_text;
 use super::{HeaderMap, Method};
 use axum::body::Bytes;
 use axum::http::HeaderValue;
+use fixed_cache_control::EmptyDecision;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -37,6 +38,7 @@ pub(super) struct Policy {
     ceiling: usize,
     local_tables: bool,
     frozen: Option<fixed_cache_control::Frozen>,
+    empty: Option<EmptyDecision>,
     sessions: Option<Arc<Mutex<VecDeque<Session>>>>,
 }
 
@@ -48,7 +50,7 @@ pub(super) enum Lane {
 }
 
 impl Policy {
-    pub(super) fn new(config: Interceptor, ceiling: usize) -> std::io::Result<Self> {
+    pub(super) fn new(config: Interceptor, ceiling: usize, level: &str) -> std::io::Result<Self> {
         let Interceptor::Off {
             max_body_bytes,
             beta_header_sticky,
@@ -62,6 +64,7 @@ impl Policy {
             ceiling,
             local_tables: false,
             frozen: None,
+            empty: EmptyDecision::Off.selected(level),
             sessions: beta_header_sticky.then(Default::default),
         })
     }
@@ -72,6 +75,12 @@ impl Policy {
 
     pub(super) fn configure_local(&mut self, tables: bool, auto_frozen: bool, level: &str) {
         self.local_tables = tables;
+        self.empty = if tables {
+            EmptyDecision::Tables
+        } else {
+            EmptyDecision::Archived
+        }
+        .selected(level);
         self.frozen = Some(fixed_cache_control::Frozen::new(auto_frozen, level));
     }
 
@@ -256,6 +265,11 @@ impl Policy {
         };
         let live_tail =
             lane != Lane::Anthropic || !self.frozen.is_some_and(|gate| gate.freezes_tail(&body));
+        if lane == Lane::Anthropic {
+            if let Some(decision) = self.empty {
+                decision.report(&body, original.len());
+            }
+        }
         let changed = match lane {
             Lane::Anthropic => {
                 if let Some(Value::String(model)) = body.get_mut("model") {
@@ -412,6 +426,7 @@ mod tests {
                 beta_header_sticky: sticky,
             },
             4096,
+            "off",
         )
         .unwrap()
     }
@@ -456,13 +471,13 @@ mod tests {
                 max_body_bytes: max,
                 beta_header_sticky: false,
             };
-            assert_eq!(Policy::new(c, 100).unwrap().max, expected);
+            assert_eq!(Policy::new(c, 100, "off").unwrap().max, expected);
         }
         let c = Interceptor::Off {
             max_body_bytes: Some(0),
             beta_header_sticky: false,
         };
-        assert!(Policy::new(c, 100).is_err());
+        assert!(Policy::new(c, 100, "off").is_err());
     }
 
     #[test]

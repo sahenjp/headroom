@@ -59,8 +59,27 @@ numeric levels (0–5), comma-separated target prefixes, and bare targets
 (TRACE for that prefix only). Longer matching prefixes take priority;
 the last directive wins a tie. For example,
 `error,headroom_core::cache_control=warn,headroom_proxy::compression=debug`
-selects the TTL warnings and boundary summaries. This is not a general
-tracing subscriber: span and field matching are not implemented.
+selects the TTL warnings and boundary summaries.
+
+For cache events a single static field-presence selector can narrow a
+directive. For example, `[{rule}]=warn` selects the TTL warnings;
+`headroom_proxy[{frozen_count}]=debug` selects boundary summaries only
+when enabled. Prefix length takes priority over a field selector.
+For a matching target the lexically greatest matching field takes
+precedence; the last duplicate wins. Fields are fixed output labels,
+never incoming keys or values. This is
+not a general tracing subscriber: dynamic spans, value expressions and
+multi-field matching are not implemented. Identifiers are not emitted.
+
+With `--compression`, an admitted Anthropic POST with an empty
+`messages` array or only empty user/assistant block lists can produce
+one INFO decision. It requires a nonempty model without a trailing
+`[1m]`, positive integer `max_tokens`, empty or absent `system` and
+`tools`, and at most an optional boolean `stream`. Unknown fields or
+blocks disqualify this diagnostic. Off mode reports `mode_off`;
+the two active profiles report `no_block_compressed` with their actual
+local mode names. These events do not change requests or authenticate
+them, and do not claim general live-zone coverage.
 
 The upstream mode name `live_zone` is **not** an alias for a local
 profile. Select a local profile and enable `--compression` explicitly.
@@ -76,3 +95,9 @@ python3 scripts/verify_cache_scopes_046.py --regions \
   --native-proxy /path/to/official/headroom-proxy \
   --upstream /path/to/official/source
 ```
+
+To compare static selectors and empty-list decisions, run
+`scripts/verify_cache_selectors_046.py` with the same three paths
+(no `--regions`). It pins the fixture digest and checks actual wire
+bytes separately from bounded event fields. The local mode names are
+validated explicitly, not treated as upstream aliases.

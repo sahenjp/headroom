@@ -508,6 +508,7 @@ impl Candidate {
                 submission,
                 _reader: None,
             }),
+            ..Preparation::default()
         })
     }
 }

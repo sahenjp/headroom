@@ -903,7 +903,7 @@ def sdk_loopback(python, candidate, source, *, example=None):
 def gemini_restart_and_file(python, candidate, source, extras):
     out, _ = command([python, "-IB", ROOT / "scripts/verify_gemini_batch_046.py",
                       "--candidate", candidate, "--upstream", source, "--extras", extras],
-                     timeout=720)
+                     timeout=840)
     data = json.loads(out)
     check(all(data[key] is True for key in ("file_passthrough", "post_restart_passthrough",
                                            "same_process_continuation"))
@@ -924,6 +924,10 @@ def gemini_restart_and_file(python, candidate, source, extras):
     check(data["same_markers"] is True and data["candidate_exact_text"] is False
           and data["reference_exact_text"] is False, "two-switch marker or recovery mismatch")
     expected = {
+        "configured_create_errors": {
+            "malformed": 7, "non_object": 6, "non_utf8": 2, "pre_header_abort": 2,
+            "provider_passthrough": 4, "create_attempts": 6, "continuations": 0, "retries": 0,
+        },
         "zero_configuration": {
             "creates": 13, "polls": 13, "matched_creates": 10, "matched_polls": 12,
             "create_differences": ["omitted", "multipart", "system"],

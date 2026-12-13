@@ -479,6 +479,51 @@ struct Preparation {
     daily: bool,
     replacement: Option<(Bytes, CompressionSummary)>,
     batch: Option<batch_runtime::Transaction>,
+    inline_batch: bool,
+}
+
+enum PrepareError {
+    CloudCode,
+    Batch(&'static str),
+}
+
+// af9f752 proxy/handlers/batch.py and proxy/helpers.py use fixed error
+// messages. Never return input, decoder diagnostics, credentials or URLs.
+// A failed lossless-parse check alone does not imply malformed JSON: valid
+// but ambiguous input (e.g. duplicate keys) must still pass through.
+fn batch_parse_error(raw: &[u8]) -> Option<PrepareError> {
+    if std::str::from_utf8(raw).is_err() {
+        return Some(PrepareError::Batch(
+            "Invalid request body: not valid UTF-8 (possibly compressed?)",
+        ));
+    }
+    if serde_json::from_slice::<&serde_json::value::RawValue>(raw).is_err() {
+        return Some(PrepareError::Batch("Invalid request body: malformed JSON"));
+    }
+    None
+}
+
+// Only the release's inline create handler catches forwarding errors.
+// File inputs, other wrappers and bypasses take a different path. This
+// classification grants no compression, storage or continuation rights.
+fn inline_create(value: &Value) -> bool {
+    let batch = &value["batch"];
+    let input = &batch["input_config"];
+    batch.get("inputConfig").is_none()
+        && input.as_object().is_some_and(|map| map.len() == 1)
+        && input["requests"]
+            .as_object()
+            .is_some_and(|map| map.len() == 1)
+        && input["requests"]["requests"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["request"].is_object()))
+}
+
+fn batch_error(status: StatusCode, message: &'static str, kind: &'static str) -> Response {
+    json_response(
+        status,
+        &json!({"error":{"code":status.as_u16(),"message":message,"status":kind}}),
+    )
 }
 
 // All provider payload parsing and optimization run off the async worker.
@@ -490,7 +535,7 @@ async fn prepare(
     body: &Bytes,
     candidate: Option<batch_runtime::Candidate>,
     strict_batch: bool,
-) -> Result<Preparation, ()> {
+) -> Result<Preparation, PrepareError> {
     let cloud = route.provider == Provider::CloudCode;
     if route.op == Operation::Passthrough {
         return Ok(Preparation {
@@ -507,6 +552,20 @@ async fn prepare(
     if body.len() > COMPRESSION_LIMIT || !can_parse(headers) || (skip && !cloud) {
         return Ok(Preparation::default());
     }
+    let batch_json = route.op == Operation::Batch
+        && crate::gemini_batch::valid_model(route.model)
+        && !headers.contains_key("x-headroom-base-url")
+        && headers.get_all("content-type").iter().count() == 1
+        && headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            });
     let (state, body, model, op) = (
         state.clone(),
         body.clone(),
@@ -515,15 +574,25 @@ async fn prepare(
     );
     tokio::task::spawn_blocking(move || {
         let Some(mut value) = parse_provider_body(&body) else {
-            return if cloud {
-                Err(())
-            } else {
-                Ok(Preparation::default())
-            };
+            if cloud {
+                return Err(PrepareError::CloudCode);
+            }
+            if batch_json {
+                if let Some(error) = batch_parse_error(&body) {
+                    return Err(error);
+                }
+            }
+            return Ok(Preparation::default());
         };
         if cloud && !value.get("request").is_some_and(Value::is_object) {
-            return Err(());
+            return Err(PrepareError::CloudCode);
         }
+        if batch_json && !value.is_object() {
+            return Err(PrepareError::Batch(
+                "Invalid request body: must be a JSON object",
+            ));
+        }
+        let inline_batch = batch_json && inline_create(&value);
         let model = if cloud {
             value
                 .get("model")
@@ -533,7 +602,9 @@ async fn prepare(
         } else {
             model
         };
-        if let Some(prepared) = candidate.and_then(|c| c.submit(&state, &body, &value, &model)) {
+        if let Some(mut prepared) = candidate.and_then(|c| c.submit(&state, &body, &value, &model))
+        {
+            prepared.inline_batch = inline_batch;
             return Ok(prepared);
         }
         let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
@@ -549,12 +620,13 @@ async fn prepare(
             daily,
             replacement,
             batch: None,
+            inline_batch,
         })
     })
     .await
     .unwrap_or_else(|_| {
         if cloud {
-            Err(())
+            Err(PrepareError::CloudCode)
         } else {
             Ok(Preparation::default())
         }
@@ -599,7 +671,12 @@ pub(super) async fn forward(
     }
     let prepared = match prepare(&state, route, &headers, &body, candidate, strict_batch).await {
         Ok(p) => p,
-        Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request"),
+        Err(PrepareError::CloudCode) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request")
+        }
+        Err(PrepareError::Batch(message)) => {
+            return batch_error(StatusCode::BAD_REQUEST, message, "INVALID_ARGUMENT")
+        }
     };
     let daily = prepared.daily || daily_client(&headers, None);
     let base = match &base_override {
@@ -641,6 +718,15 @@ pub(super) async fn forward(
         Ok(resp) => resp,
         Err(_) => {
             state.errors_total.fetch_add(1, Ordering::Relaxed);
+            // No response headers: use the pinned inline error envelope.
+            // Never repeat an ambiguously delivered, possibly billable POST.
+            if prepared.inline_batch {
+                return batch_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to forward batch request",
+                    "INTERNAL",
+                );
+            }
             return error_response(StatusCode::BAD_GATEWAY, "upstream unreachable");
         }
     };

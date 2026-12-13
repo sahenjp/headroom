@@ -8,6 +8,7 @@ and the two wheels in gemini_batch_046_requirements.txt installed separately:
 Real v0.46 handlers and real Rust CLI; only the provider is simulated. Compare
 both the actual batch defaults and the separate opt-in array profiles. Assert
 file-input forwarding, a successful continuation and post-restart polls.
+Use --errors-only for just the create error and no-retry comparison.
 Compare complete parsed create and continuation JSON, including echoed and
 non-echoed annotations. Measure expected consent and dispatch differences;
 do not interpret a passing probe as overall parity. Not raw HTTP, all inputs,
@@ -53,6 +54,7 @@ INLINE = {"batch": {"input_config": {"requests": {"requests": [{
 }]}}}}
 FINAL = {"candidates": [{"content": {"role": "model", "parts": [{"text": "recovered"}]}}]}
 SOURCES = {
+    "proxy/helpers.py": "ebb724439b96dffd4153bd0e4ca13b15e461f531b289618b04fa81421004b334",
     "proxy/models.py": "a8726d918412f3f0d17d2f63a3ecb6c89127ae94601be09024506733c0241465",
     "cache/compression_store.py": "d152504af90b674001db371ca9ed462a8959905701d913a4942efd2f21543b80",
     "transforms/pipeline.py": "1fed678b17368a458da667b9f569269f81d5fc13e7bc200da2c5e0ac4f329f69",
@@ -162,6 +164,9 @@ async def reference(args):
             reply = await proxy.handle_google_batch_results(req, path.removeprefix(POLL))
         else:
             reply = await proxy.handle_google_batch_create(req, MODEL)
+        if args.stage == "failures":
+            return (reply.status_code, reply.body, reply.headers["content-type"],
+                    reply.headers.get("retry-after"))
         check(reply.status_code == 200, "Python handler failed: " + path)
         return reply.body
 
@@ -301,7 +306,47 @@ def default_result(name):
     return json.dumps(answer, indent=1).encode()
 
 
+# af9f752 handlers/batch.py: handle_google_batch_create, plus
+# helpers.invalid_request_body_message. Never expose decoder details.
+MALFORMED = (b"", b" ", b"{", b'{"synthetic-decoder-data":}', b'{"a":1,}', b"{}{}", b"not-json")
+NON_OBJECT = (b"null", b"[]", b"true", b"false", b"123", b'"synthetic-decoder-data"')
+NON_UTF8 = (bytes([255]), b'{"a":"' + bytes([192, 128]) + b'"}')
+REMOTE = ("abort", "bound-abort", "provider-400", "provider-429", "provider-500", "provider-503")
+
+
+def error_bytes(code, message, status):
+    return json.dumps({"error": {"code": code, "message": message, "status": status}},
+                      separators=(",", ":")).encode()
+
+
+def provider_error(code):
+    # Deliberately different from a local error, including whitespace.
+    return (code, json.dumps({"provider": code}, indent=1).encode(), "application/json",
+            "1" if code == 429 else None)
+
+
+async def exercise_failures(call):
+    for cases, reason in ((MALFORMED, "malformed JSON"), (NON_OBJECT, "must be a JSON object"),
+                          (NON_UTF8, "not valid UTF-8 (possibly compressed?)")):
+        expected = error_bytes(400, "Invalid request body: " + reason, "INVALID_ARGUMENT")
+        for body in cases:
+            check(await call(CREATE, body) == (400, expected, "application/json", None),
+                  "unexpected create validation error: " + reason)
+    for name in REMOTE:
+        case = deepcopy(INLINE if name == "bound-abort" else DEFAULTS["ordinary"])
+        case["batch"]["display_name"] = name
+        got = await call(CREATE, json.dumps(case, indent=1).encode())
+        if name.endswith("abort"):
+            expected = error_bytes(500, "Failed to forward batch request", "INTERNAL")
+            check(got == (500, expected, "application/json", None), "incorrect transport failure")
+        else:
+            check(got == provider_error(int(name.split("-")[1])), "changed provider failure")
+
+
 async def exercise(call, stage, keys, store=None):
+    if stage == "failures":
+        await exercise_failures(call)
+        return
     if stage == "defaults":
         for name, body in DEFAULTS.items():
             raw = await call(CREATE, json.dumps(body, indent=1).encode())
@@ -377,6 +422,18 @@ class Provider(BaseHTTPRequestHandler):
         as_query = server.python and path != GENERATE
         check(query == ("key=" + AUTH if as_query else ""), "wrong query")
         check(self.headers.get("x-goog-api-key") == (None if as_query else AUTH), "wrong key")
+        if server.failures:
+            check(path == CREATE and self.command == "POST", "unexpected call in failure probe")
+            data = json.loads(self.rfile.read(length))
+            name = data["batch"]["display_name"]
+            check(name == REMOTE[len(server.calls)], "duplicate or out-of-order failure")
+            server.calls.append(name)
+            server.creates.append(data)
+            if name.endswith("abort"):
+                # Consume the entire request, then close before sending
+                # headers: a repeat could duplicate a processed request.
+                return None
+            return provider_error(int(name.split("-")[1]))
         if server.defaults:
             if self.command == "GET":
                 name = server.created[-1]
@@ -481,14 +538,22 @@ class Provider(BaseHTTPRequestHandler):
 
     def handle_one(self):
         self.connection.settimeout(12)
+        retry = None
         try:
-            raw = self.exchange()
-            code = 200
+            raw, code = self.exchange(), 200
+            if self.server.failures:
+                if raw is None:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                code, raw, _, retry = raw
         except Exception as exc:
             self.server.errors.append(str(exc) if type(exc) is ValueError else type(exc).__name__)
             raw, code = b"{}", 400
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        if retry:
+            self.send_header("Retry-After", retry)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -517,6 +582,9 @@ def rust(args, stage, env, home, keys):
         with closing(http.client.HTTPConnection(HOST, port, timeout=15)) as conn:
             conn.request("GET" if body is None else "POST", path, body, headers)
             result = conn.getresponse()
+            if stage == "failures" and path == CREATE:
+                return (result.status, result.read(), result.getheader("content-type"),
+                        result.getheader("retry-after"))
             check(result.status == 200, "CLI request failed: " + path)
             return result.read()
 
@@ -555,23 +623,26 @@ def rust(args, stage, env, home, keys):
     for data in contents():
         check(all(s.encode() not in data for s in (RECORDS, LISTENER, AUTH, "owner=record-94",
                                                     "owner=account-94", "opaque-fixture",
-                                                    "test_label", "labels-echo")),
+                                                    "test_label", "labels-echo", "synthetic-decoder-data")),
               "synthetic context or credentials persisted")
 
 
 def pair(args, python, profile="arrays"):
     # "arrays" + "enrolled": exactly the two existing batch switches.
     # No wire option or round override. "defaults": neither switch.
-    check(profile in ("defaults", "arrays", "legacy", "strict", "enrolled", "extended"),
+    check(profile in ("defaults", "arrays", "legacy", "strict", "enrolled", "extended", "failures"),
           "unknown batch profile")
     native = profile in ("enrolled", "extended")
     defaults = profile == "defaults"
-    check(not python or profile in ("defaults", "arrays", "extended"), "wrong reference profile")
+    failures = profile == "failures"
+    check(not python or profile in ("defaults", "arrays", "extended", "failures"),
+          "wrong reference profile")
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer((HOST, 0), Provider) as server:
         server.python = python
         server.extended = native
         server.enrolled = profile == "enrolled"
         server.defaults = defaults
+        server.failures = failures
         server.pending, server.replay, server.exact = [], [], None
         server.keys, server.creates = {}, []
         server.calls, server.created, server.errors = [], [], []
@@ -587,12 +658,12 @@ def pair(args, python, profile="arrays"):
             env["HEADROOM_GEMINI_BATCH_MAX_ROUNDS"] = "3"
         if defaults:
             env = {k: v for k, v in env.items() if not k.startswith("HEADROOM_GEMINI_BATCH_")}
-        if profile in ("arrays", "enrolled"):
+        if profile in ("arrays", "enrolled", "failures"):
             check({k: v for k, v in env.items() if k.startswith("HEADROOM_GEMINI_BATCH_")} ==
                   {"HEADROOM_GEMINI_BATCH_CONTINUATION": "1", "HEADROOM_GEMINI_BATCH_USER_ARRAYS": "1"},
                   "not a two-switch test")
         try:
-            stages = (profile,) if defaults or native else ("create", "recover")
+            stages = (profile,) if defaults or native or failures else ("create", "recover")
             for stage in stages:
                 if stage == "recover":
                     expected += ["poll:pending", "poll:completed"]
@@ -611,12 +682,27 @@ def pair(args, python, profile="arrays"):
                 else:
                     rust(args, stage, env, home, server.keys)
                 check(not server.errors and not server.pending, "provider transcript incomplete")
-                if not native and not defaults:
+                if failures:
+                    check(server.calls == list(REMOTE), "wrong create count or extra request")
+                elif not native and not defaults:
                     check(server.calls == expected, "provider transcript mismatch")
             return server.calls, server.keys, server.exact, server.creates, server.replay
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+def compare_failures(args):
+    # The configured Python pipeline disables automatic create retries.
+    # A default deployment can retry; matching its POST count is not a goal.
+    ref = pair(args, True, "failures")
+    cli = pair(args, False, "failures")
+    check(stable(ref[3]) == stable(cli[3]) and len(cli[3]) == len(REMOTE),
+          "wrong submitted creates in failure tests")
+    check(not ref[4] and not cli[4], "unexpected continuation after failure")
+    return {"malformed": len(MALFORMED), "non_object": len(NON_OBJECT),
+            "non_utf8": len(NON_UTF8), "pre_header_abort": 2, "provider_passthrough": 4,
+            "create_attempts": len(cli[0]), "continuations": len(cli[4]), "retries": 0}
 
 
 def compare_defaults(args):
@@ -697,7 +783,8 @@ def main():
     parser.add_argument("--extras", required=True, type=Path)
     parser.add_argument("--port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--keys", help=argparse.SUPPRESS)
-    parser.add_argument("--stage", choices=["create", "recover", "extended", "defaults"],
+    parser.add_argument("--errors-only", action="store_true")
+    parser.add_argument("--stage", choices=["create", "recover", "extended", "defaults", "failures"],
                         help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.upstream = args.upstream.resolve(strict=True)
@@ -708,6 +795,10 @@ def main():
     if not args.candidate:
         parser.error("missing --candidate")
     args.candidate = args.candidate.resolve(strict=True)
+    failures = compare_failures(args)
+    if args.errors_only:
+        print(json.dumps(failures))
+        return
     ref, ref_keys, ref_bytes, creates, replay = pair(args, True)
     rust, rust_keys, rust_bytes, enrolled, resumed = pair(args, False)
     wire, keys, exact, sent, continuation = pair(args, False, "strict")
@@ -748,7 +839,7 @@ def main():
     matrix = compare_enrolled(args, upstream)
     defaults = compare_defaults(args)
     print(json.dumps({"file_passthrough": True, "post_restart_passthrough": True,
-                      "zero_configuration": defaults,
+                      "zero_configuration": defaults, "configured_create_errors": failures,
                       "two_switch_arrays": {"create_row_equal": True, "continuation_equal": True,
                                             "marker_length": len(alias), "matrix": matrix},
                       "legacy_wire": {"marker_length": len(full), "exact_text": raw,

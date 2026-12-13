@@ -448,7 +448,7 @@ A key-only reply to a labeled row and an echoed, reordered three-row
 batch add two creates, two polls and three continuations, bringing
 the totals to 14, 14 and 20.
 
-The optional Gemini probe separates three comparisons:
+The optional Gemini probe separates four comparisons:
 
 - **Zero configuration.** The pinned Python handlers use their normal
   pipeline; only the Gemini origin points to a local peer. Parsed JSON
@@ -468,6 +468,26 @@ The optional Gemini probe separates three comparisons:
   continuations match. Rust leaves multipart arrays alone and the
   one-round cap prevents two additional turns. The probe checks each
   of these differences, not only totals.
+- **Create errors.** With automatic retries disabled in the Python
+  reference and the two switches on in Rust, both handlers return
+  matching status, body bytes, Content-Type and Retry-After on 21 cases.
+  Seven malformed JSON bodies, six non-object values and two invalid
+  UTF-8 bodies produce local 400s. Two complete submissions interrupted
+  before response headers return 500s. Four provider responses (400,
+  429, 500 and 503) pass through. The peer sees exactly six creates,
+  no retries and no continuations. Run just this comparison by adding
+  `--errors-only` to `verify_gemini_batch_046.py`.
+
+The fixed error envelopes do not require the array switches. They apply
+to recognized model batch creates with one `application/json` content
+type, a body up to 16 MiB and no origin override. A `Content-Encoding`
+header, even `identity`, keeps the request body on the passthrough path.
+A valid but ambiguous body such as duplicate JSON keys is not a syntax
+error. Bypasses and immutable requests retain their existing behavior.
+The pre-header 500 covers the snake-case inline request list, not file
+jobs or polling. Interruption after headers, larger-body limits and the
+release's default retry policy are outside this comparison. The proxy
+does not replay a create that may already have reached the provider.
 
 `gemini_inline_orchestration` remains different. No comparison above
 establishes byte equality of HTTP headers or parity for all batch shapes.

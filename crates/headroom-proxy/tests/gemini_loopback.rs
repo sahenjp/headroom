@@ -174,6 +174,44 @@ async fn gemini_wire_contract_on_loopback() {
     }
 
     let create = "/v1beta/models/gemini-pro:batchGenerateContent";
+    // Validation is local and never echoes input or decoder diagnostics.
+    for (body, reason) in [
+        ("", "malformed JSON"),
+        (r#"{"private-data":}"#, "malformed JSON"),
+        ("[]", "must be a JSON object"),
+        ("null", "must be a JSON object"),
+        (r#""private-data""#, "must be a JSON object"),
+    ] {
+        let (code, headers, raw) = call(&app, "POST", create, &[], body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap(),
+            json!({"error":{"code":400,"message":format!("Invalid request body: {reason}"),
+                "status":"INVALID_ARGUMENT"}})
+        );
+        assert!(captured.lock().unwrap().is_empty());
+    }
+    // Don't treat an unsupported rewrite as a syntax error. Signed,
+    // compressed, bypassed or otherwise opaque traffic is still raw.
+    for extra in [
+        &[("signature", "signed")][..],
+        &[("content-encoding", "gzip")],
+        &[("x-headroom-bypass", "true")],
+        &[("x-headroom-mode", "passthrough")],
+        &[("content-type", "application/json")],
+    ] {
+        call(&app, "POST", create, extra, "{").await;
+        assert_eq!(pop().data, "{");
+    }
+    for other in [
+        "/v1beta/models/another:batchGenerateContent",
+        "/v1beta/models/gemini-pro:generateContent",
+        "/v1beta/batches/b1:cancel",
+    ] {
+        call(&app, "POST", other, &[], "{").await;
+        assert_eq!(pop().data, "{");
+    }
     let row = serde_json::to_string(
         &(0..100)
             .map(|i| json!({"long_field_name":i,"fixed_column_name":"unchanged"}))
@@ -296,5 +334,47 @@ async fn gemini_wire_contract_on_loopback() {
         );
     }
     assert!(captured.lock().unwrap().is_empty());
+    // A connection cut before response headers is not a reason to
+    // repeat a create. Only the pinned inline adapter owns this 500.
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var(
+        "GEMINI_TARGET_API_URL",
+        format!("http://{}", sink.local_addr().unwrap()),
+    );
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = count.clone();
+    let closer = tokio::spawn(async move {
+        while let Ok((conn, _)) = sink.accept().await {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(conn);
+        }
+    });
+    let (code, _, raw) = call(&app, "POST", create, &[], &payload).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap(),
+        json!({"error":{"code":500,"message":"Failed to forward batch request","status":"INTERNAL"}})
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    for (path, body, extra) in [
+        (
+            create,
+            r#"{"batch":{"input_config":{"file_name":"files/in"}}}"#,
+            &[][..],
+        ),
+        (create, payload.as_str(), &[("x-headroom-bypass", "1")]),
+        (create, "{}", &[]),
+        ("/v1beta/models/gemini-pro:generateContent", prompt, &[]),
+        ("/v1beta/batches/b1:cancel", "", &[]),
+    ] {
+        let (code, _, raw) = call(&app, "POST", path, extra, body).await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap(),
+            json!({"error":"upstream unreachable"})
+        );
+    }
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 6);
+    closer.abort();
     server_task.abort();
 }

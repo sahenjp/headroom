@@ -51,10 +51,14 @@ pub(super) struct Observability {
     warn: bool,
 }
 
-/// Static subset of the v0.46.0 proxy's RUST_LOG-style filter. A bare
-/// target selects TRACE only for that prefix. Ignore span/field directives:
-/// this listener emits bounded events and does not collect arbitrary fields.
+/// Static subset of v0.46.0's RUST_LOG-style filter.
 pub(super) fn level_for(level: &str, target: &str) -> u8 {
+    event_level(level, target, &[])
+}
+
+/// Event fields are compile-time labels only. No request data, span filters,
+/// regexes or value comparisons are involved. Evaluate once at startup.
+pub(super) fn event_level(level: &str, target: &str, fields: &[&str]) -> u8 {
     fn rank(name: &str) -> Option<u8> {
         ["off", "error", "warn", "info", "debug", "trace"]
             .iter()
@@ -64,32 +68,47 @@ pub(super) fn level_for(level: &str, target: &str) -> u8 {
     }
 
     let mut selected = 0;
-    let mut specificity = 0;
+    let mut specificity = (0, "");
     for rule in level.split(',').filter(|rule| !rule.is_empty()) {
-        if rule.contains('[') {
-            continue;
-        }
-        // The official binary falls back to INFO on an invalid filter,
-        // even if the malformed directive targeted another module.
-        if !rule
-            .trim_start()
-            .starts_with(|c: char| c.is_alphanumeric() || "-_:".contains(c))
-        {
-            return 3;
-        }
-        let (prefix, value) = match rule.split_once('=') {
-            Some((prefix, _)) if prefix.starts_with(char::is_whitespace) => return 3,
-            Some((prefix, "")) => (prefix, 5),
-            Some((prefix, name)) => match rank(name) {
-                Some(value) => (prefix, value),
-                None => return 3,
-            },
-            None => rank(rule).map_or((rule, 5), |value| ("", value)),
+        let (prefix, field, value) = if let Some((prefix, selector)) = rule.split_once('[') {
+            let Some((field, suffix)) = selector.strip_prefix('{').and_then(|s| s.split_once("}]"))
+            else {
+                continue;
+            };
+            if !fields.contains(&field) {
+                continue;
+            }
+            let value = match suffix {
+                "" | "=" => 5,
+                _ => match suffix.strip_prefix('=').and_then(rank) {
+                    Some(value) => value,
+                    None => return 3,
+                },
+            };
+            (prefix, field, value)
+        } else {
+            // The official binary falls back to INFO on an invalid filter,
+            // even if the malformed directive targeted another module.
+            if !rule
+                .trim_start()
+                .starts_with(|c: char| c.is_alphanumeric() || "-_:".contains(c))
+            {
+                return 3;
+            }
+            match rule.split_once('=') {
+                Some((prefix, _)) if prefix.starts_with(char::is_whitespace) => return 3,
+                Some((prefix, "")) => (prefix, "", 5),
+                Some((prefix, name)) => match rank(name) {
+                    Some(value) => (prefix, "", value),
+                    None => return 3,
+                },
+                None => rank(rule).map_or((rule, "", 5), |value| ("", "", value)),
+            }
         };
-        // Prefixes need not end at a module boundary. The last directive
-        // wins ties; an unrelated directive never enables a global level.
-        if target.starts_with(prefix) && prefix.len() >= specificity {
-            specificity = prefix.len();
+        // Longest target prefix wins. A matching field takes priority
+        // within a target, then lexical field order, then the last duplicate.
+        if target.starts_with(prefix) && (prefix.len(), field) >= specificity {
+            specificity = (prefix.len(), field);
             selected = value;
         }
     }
@@ -1234,6 +1253,28 @@ mod tests {
         for chunk in body.chunks(7) {
             p.feed(chunk);
         }
+    }
+
+    #[test]
+    fn one_static_field_can_narrow_a_target_but_cannot_match_values() {
+        let choose = |filter| {
+            event_level(
+                filter,
+                "headroom_core::cache_control",
+                &["message", "field", "rule"],
+            )
+        };
+        assert_eq!(choose("[{rule}]=warn"), 2);
+        assert_eq!(choose("debug,[{rule}]=off"), 0);
+        assert_eq!(choose("debug,[{unknown}]=off"), 4);
+        assert_eq!(choose("headroom_core=off,[{message}]=debug"), 0);
+        assert_eq!(choose("headroom_core=off,headroom_core[{rule}]=warn"), 2);
+        assert_eq!(choose("[{rule}]=warn,[{field}]=off"), 2);
+        assert_eq!(choose("[{field}]=warn,[{rule}]=off"), 0);
+        assert_eq!(choose("[{rule}]=warn,[{rule}]=off"), 0);
+        assert_eq!(choose("[{rule=secret}]=trace"), 0);
+        assert_eq!(choose("headroom_core[span{rule}]=trace"), 0);
+        assert_eq!(level_for("[{rule}]=trace", "headroom_core"), 0);
     }
 
     #[test]

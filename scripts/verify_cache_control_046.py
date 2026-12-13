@@ -123,7 +123,8 @@ def diagnostics(logs, reference):
     return events
 
 
-def run(command, reference, samples, *, cli=None, env=None, level="debug", mode="active"):
+def run(command, reference, samples, *, cli=None, env=None, level="debug", mode="active",
+        read_events=diagnostics):
     with BASE["peer"]() as mock, tempfile.TemporaryDirectory() as home:
         with socket.socket() as sock:
             sock.bind((HOST, 0))
@@ -176,7 +177,7 @@ def run(command, reference, samples, *, cli=None, env=None, level="debug", mode=
             if mode == "tool-text-046":
                 check(archive.is_dir() and not any(archive.iterdir()), "marked output was archived")
             out.seek(0)
-            return wire, diagnostics(out.read(), reference)
+            return wire, read_events(out.read(), reference)
 
 
 def expected(examples, enabled, debug, warnings):

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 Headroom Contributors. See ../NOTICE and ../LICENSE-APACHE.
 //! Fixed-profile adaptation of v0.46.0 cache_control.rs and compression/anthropic.rs.
-//! Emit at most one warning per field list, plus a single debug summary.
+//! At most one warning per region, one debug summary and one empty-list decision.
 //! Never log marker values (even unknown TTL strings), IDs, headers or bodies.
-use super::super::fixed_observability::level_for;
+use super::super::fixed_observability::event_level;
 use serde_json::{json, Value};
 
 const CORE: &str = "headroom_core::cache_control";
@@ -18,10 +18,15 @@ pub(super) struct Frozen {
 
 impl Frozen {
     pub(super) fn new(enabled: bool, level: &str) -> Self {
+        let fields: &[&str] = if enabled {
+            &["message", "cache_control_auto_frozen", "frozen_count"]
+        } else {
+            &["message", "cache_control_auto_frozen"]
+        };
         Self {
             enabled,
-            warn: level_for(level, CORE) >= 2,
-            debug: level_for(level, PROXY) >= 4,
+            warn: event_level(level, CORE, &["message", "field", "rule"]) >= 2,
+            debug: event_level(level, PROXY, fields) >= 4,
         }
     }
 
@@ -72,6 +77,109 @@ impl Frozen {
     }
 }
 
+/// No-op subset of the upstream live_zone_anthropic decision event.
+/// Use the real local mode rather than claiming the entire dispatcher.
+#[derive(Clone, Copy)]
+pub(super) enum EmptyDecision {
+    Off,
+    Tables,
+    Archived,
+}
+
+const DISPATCH: &str = "headroom_proxy::compression::live_zone_anthropic";
+
+impl EmptyDecision {
+    pub(super) fn selected(self, filter: &str) -> Option<Self> {
+        let common = [
+            "message",
+            "path",
+            "method",
+            "compression_mode",
+            "decision",
+            "reason",
+            "body_bytes",
+        ];
+        let active = [
+            "message",
+            "path",
+            "method",
+            "compression_mode",
+            "decision",
+            "reason",
+            "body_bytes",
+            "frozen_message_count",
+            "messages_total",
+            "latest_user_message_index",
+            "live_zone_blocks",
+            "live_zone_blocks_excluded",
+        ];
+        let fields: &[&str] = if matches!(self, Self::Off) {
+            &common
+        } else {
+            &active
+        };
+        (event_level(filter, DISPATCH, fields) >= 3).then_some(self)
+    }
+
+    pub(super) fn report(self, body: &Value, bytes: usize) {
+        let Some((count, latest)) = empty_lists(body) else {
+            return;
+        };
+        let fields = match self {
+            Self::Off => json!({
+                "message":"anthropic compression decision", "path":"/v1/messages","method":"POST",
+                "compression_mode":"off","decision":"passthrough","reason":"mode_off","body_bytes":bytes
+            }),
+            Self::Tables | Self::Archived => json!({
+                "message":"anthropic live-zone dispatch","path":"/v1/messages","method":"POST",
+                "compression_mode":if matches!(self, Self::Tables) { "tables-046" } else { "tool-text-046" },
+                "decision":"no_change","reason":"no_block_compressed","body_bytes":bytes,
+                "frozen_message_count":0,"messages_total":count,"latest_user_message_index":format!("{latest:?}"),
+                "live_zone_blocks":0,"live_zone_blocks_excluded":0
+            }),
+        };
+        eprintln!(
+            "{}",
+            json!({"level":"INFO","target":DISPATCH,"fields":fields})
+        );
+    }
+}
+
+// Restrict decisions to a verified no-op shape. A missing or ill-typed
+// array is not an empty array, nor is a list containing an unknown block.
+// Do not report a byte count before a model-suffix rewrite.
+fn empty_lists(body: &Value) -> Option<(usize, Option<usize>)> {
+    let model = body.get("model")?.as_str()?;
+    if model.trim().is_empty()
+        || model.ends_with("[1m]")
+        || body.get("max_tokens")?.as_u64()? == 0
+        || !body
+            .as_object()?
+            .iter()
+            .all(|(name, value)| match name.as_str() {
+                "model" | "max_tokens" | "messages" => true,
+                "system" | "tools" => value.as_array().is_some_and(Vec::is_empty),
+                "stream" => value.is_boolean(),
+                _ => false,
+            })
+    {
+        return None;
+    }
+    let messages = body.get("messages")?.as_array()?;
+    let mut latest = None;
+    for (i, message) in messages.iter().enumerate() {
+        if message.as_object()?.len() != 2 || !message.get("content")?.as_array()?.is_empty() {
+            return None;
+        }
+        match message.get("role")?.as_str()? {
+            "user" => latest = Some(i),
+            "assistant" => (),
+            _ => return None,
+        }
+    }
+    Some((messages.len(), latest))
+}
+
 fn blocks(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
@@ -100,6 +208,50 @@ fn ordering(body: &Value) -> [(&'static str, bool); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selectors_follow_the_actual_policy_and_decision_fields() {
+        assert!(Frozen::new(true, "[{frozen_count}]=debug").debug);
+        assert!(!Frozen::new(false, "[{frozen_count}]=debug").debug);
+        assert!(Frozen::new(false, "[{cache_control_auto_frozen}]=debug").debug);
+        assert!(Frozen::new(true, "[{rule}]=warn").warn);
+        assert!(!Frozen::new(true, "[{rule}]=warn").debug);
+        let policy = "[{messages_total}]=info";
+        assert!(EmptyDecision::Off.selected(policy).is_none());
+        assert!(EmptyDecision::Tables.selected(policy).is_some());
+        assert!(EmptyDecision::Archived.selected(policy).is_some());
+    }
+
+    #[test]
+    fn only_valid_empty_arrays_qualify_for_a_no_op_decision() {
+        let base = json!({"model":"fixture","max_tokens":1,"messages":[]});
+        assert_eq!(empty_lists(&base), Some((0, None)));
+        let mut body = base.clone();
+        body["messages"] = json!([{"role":"user","content":[]},{"role":"assistant","content":[]}]);
+        assert_eq!(empty_lists(&body), Some((2, Some(0))));
+        for value in [json!(null), json!(""), json!([]), json!({})] {
+            assert_eq!(empty_lists(&value), None);
+        }
+        for (name, value) in [
+            ("model", json!("fixture[1m]")),
+            ("max_tokens", json!(0)),
+            ("stream", json!("false")),
+            ("tools", json!([{}])),
+            ("system", json!(null)),
+            ("extra", json!([])),
+            (
+                "messages",
+                json!([{"role":"user","content":"","id":"not-empty"}]),
+            ),
+            ("messages", json!([{"role":"assistant","content":[null]}])),
+            ("messages", json!([{"role":"other","content":[]}])),
+            ("messages", json!([{"role":"user","content":[],"extra":0}])),
+        ] {
+            let mut invalid = base.clone();
+            invalid[name] = value;
+            assert_eq!(empty_lists(&invalid), None);
+        }
+    }
 
     #[test]
     fn distinct_regions_and_default_ttls() {
