@@ -3,7 +3,7 @@
 //! [`LogCompressor::compress`] classifies every line as error, warning,
 //! stack-trace frame, summary or plain, then keeps: error lines (first and
 //! last always, each with up to [`LogCompressorConfig::error_context_lines`]
-//! following context lines), warnings (deduplicated by normalized text),
+//! nearby context lines), warnings (deduplicated by normalized text),
 //! summary lines, and up to [`LogCompressorConfig::max_stack_traces`] stack
 //! traces. Long traces are collapsed to their head plus application-code
 //! frames — runtime/stdlib frames (`site-packages`, `node_modules`, cargo
@@ -15,8 +15,6 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::ccr;
-
-use super::join_lines;
 
 /// Substrings (any case) that identify a runtime/stdlib stack-trace frame.
 ///
@@ -63,7 +61,7 @@ pub enum LogFormat {
 pub struct LogCompressorConfig {
     /// Maximum error lines kept.
     pub max_errors: usize,
-    /// Plain lines kept after each error line.
+    /// Plain context lines kept on either side of a retained event.
     pub error_context_lines: usize,
     /// Always keep the first error line.
     pub keep_first_error: bool,
@@ -81,12 +79,11 @@ pub struct LogCompressorConfig {
     pub keep_summary_lines: bool,
     /// Hard cap on the compressed output line count.
     pub max_total_lines: usize,
-    /// Append a CCR retrieval marker when the output shrank enough.
+    /// Allow a retrieval marker in the store-aware candidate path.
     pub enable_ccr: bool,
     /// Minimum original lines to attempt compression, even with CCR disabled.
     pub min_lines_for_ccr: usize,
-    /// Maximum compressed/original line ratio for a CCR marker
-    /// (compressed/original <= this).
+    /// Require a strictly smaller compressed/original byte ratio than this for CCR.
     pub min_compression_ratio_for_ccr: f64,
     /// Collapse runtime frames in over-long stack traces.
     pub collapse_runtime_frames: bool,
@@ -138,11 +135,11 @@ pub struct LogCompressionResult {
     pub original: String,
     /// Line count of the input.
     pub original_line_count: usize,
-    /// Line count of the compressed body (excluding the CCR marker line).
+    /// Number of selected lines, excluding omission and retrieval summaries.
     pub compressed_line_count: usize,
     /// Format detected in the input.
     pub format_detected: LogFormat,
-    /// Compressed/original line ratio (1.0 when nothing was dropped).
+    /// Compressed/original byte ratio before any retrieval marker.
     pub compression_ratio: f64,
     /// CCR cache key of the original content (`None` without a marker).
     pub cache_key: Option<String>,
@@ -172,7 +169,36 @@ impl LogCompressor {
         Self { config }
     }
 
-    /// Compresses a build/test/lint log.
+    /// Prepare a marker-bearing candidate for callers with CCR storage.
+    ///
+    /// This method does not perform I/O. The caller must save the original
+    /// under the returned SHA-256 key before publishing the candidate, or
+    /// return the original. Never use a reference MD5 hint as a store key.
+    pub fn compress_for_ccr(
+        &self,
+        content: &str,
+        context: &str,
+        bias: f64,
+    ) -> LogCompressionResult {
+        let mut result = self.compress(content, context, bias);
+        if self.config.enable_ccr
+            && result.compressed.len() < content.len()
+            && result.compression_ratio < self.config.min_compression_ratio_for_ccr
+        {
+            let hash = ccr::ccr_hash(content);
+            result.compressed.push_str(&format!(
+                "\n[{} lines compressed to {}. Retrieve more: hash={hash}]",
+                result.original_line_count, result.compressed_line_count,
+            ));
+            result.cache_key = Some(hash);
+        }
+        result
+    }
+
+    /// Compresses a build/test/lint log without a store, as in v0.46.0.
+    ///
+    /// The result retains the original but never claims retrieval is possible.
+    /// For a storage-backed candidate use [`Self::compress_for_ccr`].
     ///
     /// `context` and `bias` are accepted for signature parity with the
     /// other transforms and reserved for future relevance-based selection;
@@ -194,7 +220,7 @@ impl LogCompressor {
                 cache_key: None,
             };
         }
-        let lines: Vec<&str> = content.lines().collect();
+        let lines: Vec<&str> = content.split('\n').collect();
         let format_detected = detect_format(content);
 
         let mut classes: Vec<LineClass> = lines.iter().map(|l| classify_line(l)).collect();
@@ -207,9 +233,11 @@ impl LogCompressor {
             }
         }
 
-        let marked = self.mark_kept_lines(&lines, &classes, &block_of);
+        let marked = self.mark_kept_lines(&lines, &classes);
         let kept_blocks = self.config.max_stack_traces.min(blocks.len());
         let out = self.assemble(&lines, &classes, &blocks, &block_of, &marked, kept_blocks);
+
+        let out = self.add_plain_context(out, &classes);
 
         let modified = out.len() < lines.len()
             || out.iter().any(|o| matches!(o, OutLine::Inserted(_)))
@@ -257,6 +285,7 @@ impl LogCompressor {
                 OutLine::Inserted(s) => s.clone(),
             })
             .collect();
+        let compressed_line_count = out.len();
         if omitted > 0 {
             let parts: Vec<String> = ["ERROR", "FAIL", "WARN", "INFO"]
                 .iter()
@@ -270,26 +299,8 @@ impl LogCompressor {
                 body.push(format!("[{omitted} lines omitted: {}]", parts.join(", ")));
             }
         }
-        let compressed_line_count = body.len();
-        let compression_ratio = if original_line_count > 0 {
-            compressed_line_count as f64 / original_line_count as f64
-        } else {
-            1.0
-        };
-
-        let mut compressed = join_lines(&body, content);
-        let mut cache_key = None;
-        if self.config.enable_ccr
-            && original_line_count >= self.config.min_lines_for_ccr
-            && compression_ratio <= self.config.min_compression_ratio_for_ccr
-        {
-            let hash = ccr::ccr_hash(content);
-            compressed.push_str(&format!(
-                "\n[{compressed_line_count} of {original_line_count} lines shown. \
-                 Retrieve original: hash={hash}]"
-            ));
-            cache_key = Some(hash);
-        }
+        let compressed = body.join("\n");
+        let compression_ratio = compressed.len() as f64 / content.len().max(1) as f64;
 
         LogCompressionResult {
             compressed,
@@ -298,19 +309,59 @@ impl LogCompressor {
             compressed_line_count,
             format_detected,
             compression_ratio,
-            cache_key,
+            cache_key: None,
         }
     }
 
-    /// Marks the original lines that survive: errors (+ context), warnings,
-    /// and summaries. Lines inside trace blocks are decided by the block
-    /// handling instead, so error context never crosses into a block.
-    fn mark_kept_lines(
-        &self,
-        lines: &[&str],
-        classes: &[LineClass],
-        block_of: &[Option<usize>],
-    ) -> Vec<bool> {
+    /// Add context on both sides of selected entries. Scan disjoint ranges
+    /// in order, even for an unusually large radius. A neighbour must never
+    /// evict a selected error, duplicate a warning or undo frame collapse.
+    fn add_plain_context(&self, out: Vec<OutLine>, classes: &[LineClass]) -> Vec<OutLine> {
+        let radius = self.config.error_context_lines;
+        let spare = self.config.max_total_lines.saturating_sub(out.len());
+        if spare == 0 || radius == 0 || out.is_empty() {
+            return out;
+        }
+        let mut extras = Vec::new();
+        let mut covered = 0;
+        for item in &out {
+            let OutLine::Original(index) = *item else {
+                continue;
+            };
+            let start = covered.max(index.saturating_sub(radius));
+            let end = index
+                .saturating_add(radius)
+                .saturating_add(1)
+                .min(classes.len());
+            extras.extend(
+                (start..end)
+                    .filter(|&i| classes[i] == LineClass::Plain)
+                    .take(spare - extras.len()),
+            );
+            if extras.len() == spare {
+                break;
+            }
+            covered = end;
+        }
+        if extras.is_empty() {
+            return out;
+        }
+        let mut result = Vec::with_capacity(out.len() + extras.len());
+        let mut extra = extras.into_iter().peekable();
+        for item in out {
+            if let OutLine::Original(index) = item {
+                while let Some(i) = extra.next_if(|&i| i < index) {
+                    result.push(OutLine::Original(i));
+                }
+            }
+            result.push(item);
+        }
+        result.extend(extra.map(OutLine::Original));
+        result
+    }
+
+    /// Mark errors, warnings and summaries independently of the context budget.
+    fn mark_kept_lines(&self, lines: &[&str], classes: &[LineClass]) -> Vec<bool> {
         let mut marked = vec![false; lines.len()];
 
         let error_indices: Vec<usize> = (0..lines.len())
@@ -332,12 +383,6 @@ impl LogCompressor {
         };
         for &e in &kept_errors {
             marked[e] = true;
-            for c in 1..=self.config.error_context_lines {
-                let j = e + c;
-                if j < lines.len() && block_of[j].is_none() {
-                    marked[j] = true;
-                }
-            }
         }
 
         let mut seen: HashSet<String> = HashSet::new();
@@ -676,9 +721,9 @@ mod tests {
         assert!(result
             .compressed
             .contains("Traceback (most recent call last):"));
-        assert!(!result.compressed.contains("tests/test_ok.py ."));
+        assert_eq!(result.compressed.matches("tests/test_ok.py .").count(), 1); // nearest to trace
         assert_eq!(result.original_line_count, 37);
-        assert_eq!(result.compressed_line_count, 8);
+        assert_eq!(result.compressed_line_count, 11);
         assert_eq!(result.cache_key, None, "selector test disables CCR");
     }
 
@@ -719,8 +764,8 @@ mod tests {
             result.compressed.contains("  --> src/main.rs:42:5"),
             "error context kept"
         );
-        assert!(!result.compressed.contains("checking filler item"));
-        assert_eq!(result.compressed_line_count, 9);
+        assert_eq!(result.compressed.matches("checking filler item").count(), 6); // three at each edge
+        assert_eq!(result.compressed_line_count, 14);
         assert_eq!(result.cache_key, None, "selector test disables CCR");
     }
 
@@ -755,7 +800,7 @@ mod tests {
             "runtime frames dropped"
         );
         assert!(result.compressed.contains("ValueError: invalid input"));
-        assert_eq!(result.compressed_line_count, 10); // header + frames + markers + errors
+        assert_eq!(result.compressed_line_count, 9); // selected lines include the frame marker, not the omission note
     }
 
     #[test]
@@ -795,7 +840,7 @@ mod tests {
         assert!(result.compressed.contains("error: failure number 4"));
         assert!(!result.compressed.contains("error: failure number 1"));
         assert!(!result.compressed.contains("error: failure number 2"));
-        assert_eq!(result.compressed_line_count, 7); // 2 errors + context + omission marker
+        assert_eq!(result.compressed_line_count, 11); // 2 errors plus 9 surrounding lines
     }
 
     #[test]
@@ -809,8 +854,8 @@ mod tests {
             ..selector_config()
         });
         let result = compressor.compress(&content, "", 1.0);
-        assert_eq!(result.compressed_line_count, 11);
-        assert_eq!(result.compressed.lines().count(), 11);
+        assert_eq!(result.compressed_line_count, 10);
+        assert_eq!(result.compressed.lines().count(), 11); // includes the omission note
     }
 
     #[test]
@@ -830,14 +875,20 @@ mod tests {
         let content = lines.join("\n");
         assert_eq!(content.lines().count(), 60);
         let compressor = LogCompressor::default();
-        let result = compressor.compress(&content, "", 1.0);
-        assert_eq!(result.compressed_line_count, 10);
+        let unmarked = compressor.compress(&content, "", 1.0);
+        assert!(unmarked.cache_key.is_none());
+        assert!(!ccr::contains_ccr_marker(&unmarked.compressed));
+        let result = compressor.compress_for_ccr(&content, "", 1.0);
+        assert_eq!(result.compressed_line_count, 13);
         assert!(result
             .compressed
-            .contains("[10 of 60 lines shown. Retrieve original: hash="));
+            .contains("[60 lines compressed to 13. Retrieve more: hash="));
         assert_eq!(result.cache_key, Some(ccr::ccr_hash(&content)));
         assert!(!result.compressed.contains("filler line 20 of"));
-        assert!(result.compression_ratio < 0.18);
+        assert_eq!(
+            result.compression_ratio,
+            unmarked.compressed.len() as f64 / content.len() as f64
+        );
     }
 
     #[test]
@@ -874,6 +925,53 @@ mod tests {
         assert!(result
             .compressed
             .contains("Tests: 1 failed, 2 passed, 1 skipped"));
+    }
+
+    #[test]
+    fn release_046_selects_only_adjacent_context_and_counts_utf8_bytes() {
+        let mut lines: Vec<String> = (0..80)
+            .map(|n| format!("INFO module {n} 正常に処理中"))
+            .collect();
+        lines[40] = "ERROR 配送の再試行が必要".to_owned();
+        let original = lines.join("\r\n");
+        let preview = LogCompressor::default().compress(&original, "", 1.0);
+        let expected = format!(
+            "{}\r\n[73 lines omitted: 73 INFO]",
+            lines[37..44].join("\r\n")
+        );
+        assert_eq!(preview.compressed, expected);
+        assert_eq!(preview.compressed_line_count, 7);
+        assert_eq!(
+            preview.compression_ratio,
+            expected.len() as f64 / original.len() as f64
+        );
+        assert_eq!(preview.original, original);
+        assert!(preview.cache_key.is_none());
+        let engine = LogCompressor::new(LogCompressorConfig {
+            min_compression_ratio_for_ccr: preview.compression_ratio,
+            ..Default::default()
+        });
+        assert_eq!(engine.compress_for_ccr(&original, "", 1.0), preview);
+    }
+
+    #[test]
+    fn context_is_bounded_and_never_displaces_selected_errors() {
+        let raw = format!(
+            "{}ERROR first\n{}ERROR last",
+            "INFO item\n".repeat(40),
+            "INFO padding\n".repeat(40)
+        );
+        let engine = LogCompressor::new(LogCompressorConfig {
+            error_context_lines: usize::MAX,
+            max_total_lines: 3,
+            ..Default::default()
+        });
+        let r = engine.compress(&raw, "", 1.0);
+        assert_eq!(r.compressed_line_count, 3);
+        assert_eq!(
+            r.compressed,
+            "INFO item\nERROR first\nERROR last\n[79 lines omitted: 79 INFO]"
+        );
     }
 
     #[test]
@@ -934,7 +1032,7 @@ mod tests {
         lines.push("error: retained anchor".to_string());
         let content = lines.join("\n");
         let result = LogCompressor::new(selector_config()).compress(&content, "", 1.0);
-        assert!(result.compressed.contains("[20 lines omitted]"));
+        assert!(result.compressed.contains("[17 lines omitted]"));
+        assert_eq!(result.compressed.matches("plain debug detail").count(), 3);
     }
-
 }

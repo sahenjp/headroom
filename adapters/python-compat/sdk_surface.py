@@ -22,6 +22,7 @@ def inventory():
 
     package_files = verify_runtime()
     import headroom
+    import headroom_local as standalone
     import headroom_rust_sdk as bridge
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
@@ -37,6 +38,25 @@ def inventory():
                      if dataclasses.is_dataclass(upstream) else [])
         if name in bridge.__all__ and getattr(bridge, name) is upstream:
             entry["status"] = "delegated"
+        elif name in standalone.__all__:
+            binding = getattr(standalone, name)
+            if binding is upstream or str(inspect.signature(binding)) != entry["signature"]:
+                raise RuntimeError("independent SDK binding changed: " + name)
+            if entry["fields"] and [f.name for f in dataclasses.fields(binding)] != entry["fields"]:
+                raise RuntimeError("independent SDK fields changed: " + name)
+            # The Python contracts and Rust equivalents share behavior, not
+            # runtime type identity or support for arbitrary provider inputs.
+            entry.update(status="partial", adapter="headroom_local." + name, methods={})
+            methods = {"TokenCounter": ("count_text", "count_message", "count_messages"),
+                       "Tokenizer": ("count_text", "count_message", "count_messages", "available"),
+                       "WasteSignals": ("total", "to_dict")}
+            for method in methods.get(name, ()):
+                ours, theirs = getattr(binding, method), getattr(upstream, method)
+                if isinstance(theirs, property):
+                    ours, theirs = ours.fget, theirs.fget
+                if str(inspect.signature(ours)) != str(inspect.signature(theirs)):
+                    raise RuntimeError("independent SDK method changed: " + method)
+                entry["methods"][method] = str(inspect.signature(theirs))
         elif name in {"compress", "densify"}:
             local = getattr(bridge.RustSDK, name)
             if call_shape(local)[1:] != call_shape(upstream):

@@ -87,7 +87,7 @@ messages, frozen prefixes and lossless mode stay protected. Text with a
 less-than sign is conservatively excluded. The worker receives only a
 tool output, not the surrounding conversation, provider keys or headers.
 
-One worker starts lazily per router and is reused over standard I/O.
+By default one worker starts lazily per router and is reused over standard I/O.
 There is no model download, remote inference or new listening socket.
 The worker uses the trained threshold, not a forced compression ratio.
 Inputs need at least 64 words, in addition to the ordinary proxy gates.
@@ -101,6 +101,26 @@ The proxy checks that selected words occur in order and that both byte and
 estimated token counts shrink **including** the marker. Before publishing
 the marker it reads the original back from CCR and checks exact equality.
 The original remains retrievable under the usual store retention policy.
+
+## Optional local readiness
+
+Only in the stateful, non-lossless profile above, an operator can also set
+`HEADROOM_KOMPRESS_NATIVE_PREFLIGHT=1`. This starts **one worker per router**
+in the background when the router is built with a running Tokio runtime.
+The executable pin, asset checks and worker startup canary still apply.
+The proxy sends a fixed two-word stdio handshake, below the inference
+threshold, with no request, user, account or CCR data. It never uses a
+provider, discovers credentials, downloads a model or retries on traffic.
+
+The ordinary proxy's `GET /stats` reports `kompress_native_preflight` as
+`pending`, `passed` or `failed` only when this mode was selected. Use the
+same listener authentication as for other stats. This is the result of
+the startup exchange, not an ongoing health check or latency guarantee.
+The listener remains available and eligible text passes through unchanged
+while the preflight is pending. An invalid configuration, runtime failure
+or 20 s preflight timeout leaves the worker unavailable until restart.
+Each later request is still subject to its usual 20 s limit. The fixed
+origin profile, stateless mode and lossless mode never start this check.
 
 ## Strict verification
 
@@ -128,6 +148,11 @@ server, an upstream fixture and a temporary SQLite store:
 cargo build --locked -p headroom-cli
 python3 scripts/verify_proxy_046.py target/debug/headroom --fixtures "$FIXTURES"
 ```
+
+For a separate preflight run, add `--preflight` to the verification
+command above. It checks disabled modes, a bad pin, listener authorization,
+empty CCR storage before traffic and the handshake, then sends the same
+requests. This does not replace verification of the default lazy profile.
 
 Use an optimized worker. On slow or busy CPUs even a valid request may
 exceed the 20 s deadline and pass through unchanged. The test treats such

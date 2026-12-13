@@ -115,6 +115,8 @@ proxy's own listener credential.
    "$auth" chatgpt proxy --live-sse --allow-inference "$profile" MODEL_SLUG 2
    # OR
    "$auth" copilot proxy --allow-inference APP_CLIENT_ID "$package" MODEL 2
+   # OR: Copilot with incremental single-message text output
+   "$auth" copilot proxy --chat-sse --allow-inference APP_CLIENT_ID "$package" MODEL 2
    ```
 
 2. In another terminal start the stock CLI with the **loopback URL**
@@ -141,7 +143,8 @@ proxy's own listener credential.
    {"model":"MODEL","messages":[{"role":"user","content":"Summarize the reviewed text."}],"stream":false}
    ```
 
-   In Bash, set `route=/v1/responses` for ChatGPT or
+   **Only for Copilot with `--chat-sse`**, change the Copilot body above
+   to `"stream":true`. In Bash, set `route=/v1/responses` for ChatGPT or
    `route=/v1/chat/completions` for Copilot. Put only the reviewed body
    in `request.json`. This example reads the **current local ticket**
    without echo, passes it to curl over stdin, and disables curl's startup
@@ -188,11 +191,11 @@ redirects.
   Incomplete streams and provider errors do not return partial text in
   this buffered mode. See
   [usage guidance](https://developers.openai.com/siwc/ui-ux-guidelines).
-- **Copilot** accepts one user text message per non-streaming request.
-  Each attempt starts a fresh SDK session with tools disabled. It returns
-  a local Chat Completions envelope around the final assistant text,
-  without invented usage counts. No multi-turn SDK history or API emulation
-  beyond this text shape.
+- **Copilot** accepts one user text message per request, non-streaming by
+  default. Each attempt starts a fresh SDK session with tools disabled.
+  The adapter wraps assistant text in a local Chat Completions envelope
+  without inventing usage counts. No multi-turn SDK history or API
+  emulation beyond this text shape.
 
 ### Incremental ChatGPT output
 
@@ -219,6 +222,33 @@ possible, otherwise closes the connection. It never synthesizes a
 successful completion or retries. A disconnect or cancellation stops
 the local relay but cannot guarantee cancellation of provider usage.
 The CLI attempts revocation after the plan ends, including on error.
+
+### Incremental Copilot output
+
+Only `copilot proxy --chat-sse --allow-inference` accepts `"stream":true`
+at `/v1/chat/completions`. It uses the verified official SDK runtime,
+not an alternative HTTP endpoint. Each request gets a new isolated
+session. It emits only the root assistant's text, never reasoning,
+tool data or service diagnostics. The supported shape is one plain
+assistant message, not a sequence of tool or agent turns.
+
+The adapter subscribes before sending and reads the generated SDK
+[data field `deltaContent`](https://docs.rs/crate/copilot-sdk/2.0.12/source/src/generated/session_events/payloads.rs).
+A successful stream needs matching accumulated text, final message,
+non-aborted session idle and SDK completion response. **Require both
+`finish_reason: "stop"` and `data: [DONE]`**. On error or premature
+EOF discard earlier output. A failure after HTTP 200 emits a generic
+`incomplete_stream` error if possible, without a success marker.
+Never retry automatically.
+
+The SDK's subscription queue is unbounded. The adapter caps all incoming
+SDK traffic at 16 MiB per process, pauses new IPC reads during local writes
+and limits each turn to 16,384 observed events, 64 KiB per text delta,
+4 MiB of text and 8 MiB of re-encoded SSE. The session and local write
+limits above also apply; the SDK wait is limited to 120 seconds.
+Interruption or disconnect closes the local SDK transport and drops the
+private process. This does **not** revoke GitHub App access or guarantee
+cancellation of provider usage. Revoke the app in GitHub Settings if needed.
 
 ## Verification and scope
 
@@ -247,6 +277,8 @@ identity verification, model choice, complete SSE and revocation. The
 RS256 fixture has only a synthetic signed identity and public key. The
 Copilot test drives the actual SDK against a fake protocol peer, including
 refused wrong-host and wrong-session requests and a missing token callback.
+Its streaming fixture withholds completion until a real HTTP reader sees
+the first delta and checks mismatched receipts, cancellation and truncation.
 No real account, browser UI, provider entitlement, model availability,
 live Copilot runtime or billing was tested.
 

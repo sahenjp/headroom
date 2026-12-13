@@ -21,6 +21,9 @@ use tokio::{
 use super::{Runtime, Session};
 use crate::{oidc, Error, Result};
 
+#[path = "sdk_live.rs"]
+mod live;
+
 impl Session {
     /// Run one inference with the caller-supplied verified runtime.
     /// The session is consumed by this one-shot method. No credential is
@@ -83,6 +86,40 @@ impl Runner {
     ) -> Result<String> {
         let client = Client::from_streams(ClientMode::Empty, reader, writer, cwd.to_owned())
             .map_err(|_| Error::Transport)?;
+        let session = Self::open(active, &client, cwd, model, false).await?;
+        let outcome = async {
+            let event = session
+                .send_and_wait(
+                    MessageOptions::new(input).with_wait_timeout(Duration::from_secs(120)),
+                )
+                .await
+                .map_err(|_| Error::Transport)?
+                .ok_or(Error::InvalidResponse)?;
+            if event.event_type != "assistant.message" {
+                return Err(Error::InvalidResponse);
+            }
+            let account = active.lock().await;
+            let grant = account.0.grant.as_ref().ok_or(Error::Reauthorize)?;
+            event.data["content"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 4 * 1024 * 1024 && !grant.reflected_text(s))
+                .map(str::to_owned)
+                .ok_or(Error::InvalidResponse)
+        }
+        .await;
+        // Do not return backend diagnostics or replay an ambiguous request.
+        let _ = session.disconnect().await;
+        let _ = client.stop().await;
+        outcome
+    }
+
+    async fn open(
+        active: &Arc<Mutex<Session>>,
+        client: &Client,
+        cwd: &Path,
+        model: &str,
+        streaming: bool,
+    ) -> Result<copilot_sdk::session::Session> {
         client
             .verify_protocol_version()
             .await
@@ -102,7 +139,8 @@ impl Runner {
                 let issued = Arc::clone(&issued);
                 async move {
                     let cancel = GitHubTokenProviderResult::Cancelled;
-                    if args.host != "github.com"
+                    if issued.load(Ordering::Acquire)
+                        || args.host != "github.com"
                         || args.session_id.as_deref() != Some(id.as_str())
                         || args.reason != GitHubTokenRequestReason::Initial
                     {
@@ -131,7 +169,7 @@ impl Runner {
                 }
             })
         };
-        let options = CreateSessionOptions::default()
+        let mut options = CreateSessionOptions::default()
             .with_session_id(id.as_str())
             .with_client_name("headroom")
             .with_model(model)
@@ -147,37 +185,19 @@ impl Runner {
             })
             .with_tools(|t| t.with_available_tools(Vec::<String>::new()))
             .with_permissions(|p| p.deny_all_permissions());
+        if streaming {
+            options.events.streaming = Some(true);
+        }
         let session = client
             .create_session(options)
             .await
             .map_err(|_| Error::Denied)?;
-        let outcome = async {
-            if session.id().as_str() != id || !issued.load(Ordering::Acquire) {
-                return Err(Error::Denied);
-            }
-            let event = session
-                .send_and_wait(
-                    MessageOptions::new(input).with_wait_timeout(Duration::from_secs(120)),
-                )
-                .await
-                .map_err(|_| Error::Transport)?
-                .ok_or(Error::InvalidResponse)?;
-            if event.event_type != "assistant.message" {
-                return Err(Error::InvalidResponse);
-            }
-            let account = active.lock().await;
-            let grant = account.0.grant.as_ref().ok_or(Error::Reauthorize)?;
-            event.data["content"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4 * 1024 * 1024 && !grant.reflected_text(s))
-                .map(str::to_owned)
-                .ok_or(Error::InvalidResponse)
+        if session.id().as_str() != id || !issued.load(Ordering::Acquire) {
+            let _ = session.disconnect().await;
+            let _ = client.stop().await;
+            return Err(Error::Denied);
         }
-        .await;
-        // Do not return backend diagnostics or replay an ambiguous request.
-        let _ = session.disconnect().await;
-        let _ = client.stop().await;
-        outcome
+        Ok(session)
     }
 }
 

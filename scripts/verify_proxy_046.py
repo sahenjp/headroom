@@ -174,6 +174,50 @@ def lossless(binary, upstream):
     print("lossless: 3 configurations x 5 HTTP/WS paths, no CCR database")
 
 
+def local_status(port, path="/stats", *, authorized=True):
+    with contextlib.closing(http.client.HTTPConnection(HOST, port, timeout=3)) as conn:
+        headers = {"X-Headroom-Token": LISTENER} if authorized else {}
+        conn.request("GET", path, headers=headers)
+        reply = conn.getresponse()
+        assert reply.status == (200 if authorized else 401), (path, reply.status)
+        return json.loads(reply.read())
+
+
+def preflight_result(port, target):
+    # This does not extend the worker budget; a single missing/wrong result
+    # is a failed run even if the service correctly passes requests through.
+    deadline = time.monotonic() + 23
+    while time.monotonic() < deadline:
+        status = local_status(port)["kompress_native_preflight"]
+        if status == target:
+            assert local_status(port, "/v1/retrieve/stats")["entries"] == 0
+            return
+        assert status == "pending", ("preflight", status)
+        time.sleep(.1)
+    raise TimeoutError("local preflight did not finish")
+
+
+def preflight_guards(binary, upstream, settings):
+    switch = "HEADROOM_KOMPRESS_NATIVE_PREFLIGHT"
+    enabled = {**settings, switch: "1"}
+    for env, flags in [({switch: "1"}, []), (settings, []),
+                       (enabled, ["--stateless"]), (enabled, ["--lossless"])]:
+        with proxy(binary, upstream, env, *flags) as (port, _):
+            assert "kompress_native_preflight" not in local_status(port)
+    # A bad pin must neither launch the model nor fall back to TextCrusher.
+    denied = {**enabled, "HEADROOM_KOMPRESS_NATIVE_BIN_SHA256": "0" * 64}
+    content = "Do not drop the original text when worker verification fails. " * 100
+    payload = {"messages": [{"role": "tool", "tool_call_id": "t", "content": content}, *TAIL]}
+    with proxy(binary, upstream, denied) as (port, _):
+        local_status(port, authorized=False)
+        preflight_result(port, "failed")
+        for _ in range(2):
+            result = json.loads(post(port, "/v1/compress", payload))
+            assert result["messages"] == payload["messages"] and not result["transforms"]
+        preflight_result(port, "failed")
+    print("preflight: explicit flags, stateful mode, auth and bad-pin passthrough verified")
+
+
 def neural(binary, upstream, settings, fixtures):
     raw = (fixtures / "a2be78d0ec4ca47e.json").read_bytes()
     assert hashlib.sha256(raw).hexdigest() == "617b892ad8dce33a71ac83624bd13285f6d7a2f1edf2979900ea9e92bb1d9cb2"
@@ -191,6 +235,8 @@ def neural(binary, upstream, settings, fixtures):
     for wire in ["0", "1"]:
         env = {**settings, "HEADROOM_RESPONSES_NATIVE_WIRE": wire, "HEADROOM_KOMPRESS_RESPONSES": "1"}
         with proxy(binary, upstream, env) as (port, db):
+            if env.get("HEADROOM_KOMPRESS_NATIVE_PREFLIGHT") == "1":
+                preflight_result(port, "passed")
             unknown = json.dumps({"input": data["input"][1:]}).encode()
             assert post(port, "/v1/responses", unknown) == unknown
             assert post(port, "/v1/responses", body, {"X-Headroom-Bypass": "true"}) == body
@@ -232,7 +278,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--fixtures", type=Path, help="add opt-in neural checks using the pinned Kompress fixture directory")
+    parser.add_argument("--preflight", action="store_true",
+                        help="also opt in to the local worker readiness handshake; requires --fixtures")
     args = parser.parse_args()
+    if args.preflight and not args.fixtures:
+        parser.error("--preflight requires --fixtures")
     binary = args.binary.resolve(strict=True)
     with ThreadingHTTPServer((HOST, 0), Echo) as server:
         task = threading.Thread(target=server.serve_forever, daemon=True)
@@ -245,6 +295,9 @@ def main():
                 for key in WORKER_KEYS:
                     name = "HEADROOM_KOMPRESS_NATIVE_" + key
                     env[name] = os.environ[name]
+                if args.preflight:
+                    preflight_guards(binary, upstream, env)
+                    env["HEADROOM_KOMPRESS_NATIVE_PREFLIGHT"] = "1"
                 neural(binary, upstream, env, args.fixtures)
         finally:
             server.shutdown()

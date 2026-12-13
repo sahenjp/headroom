@@ -34,7 +34,10 @@ Use `--enable-responses-streaming false` to forward Responses SSE without
 the telemetry parser. An explicit disable via `--disable-features` or
 `HEADROOM_DISABLE_FEATURES` for `openai_responses_streaming` wins even
 over `--enable-responses-streaming true`. Other rollout controls are
-not emulated. Durations are positive up to 24 h, request bodies and WS
+not emulated. The fixed listener accepts `--rollout-channel stable`
+(`HEADROOM_ROLLOUT_CHANNEL`; aliases `prod` and `production`).
+Explicit CLI values take precedence. Unsupported preview channels are
+rejected before binding, not silently downgraded. Durations are positive up to 24 h, request bodies and WS
 frames up to 128 MiB. The shutdown timeout bounds draining rather than
 waiting indefinitely on hung peers.
 
@@ -67,8 +70,10 @@ upstream binary used as the oracle below.
 Linux x86-64, recent Rust for the upstream AWS dependencies, Python 3.12,
 OpenSSL, and a preloaded Cargo cache are needed for this recipe. Prepare
 the [hash-locked SDK environment](../adapters/python-compat/README.md#inspect-the-pinned-sdk-surface)
-separately. Run from this port's repository root. None of these commands
-downloads dependencies, launches real sign-in or calls a cloud service.
+separately. For the Gemini handler probe also supply a new isolated target
+directory and the two matching wheels from the [hashed add-on lock](../scripts/gemini_batch_046_requirements.txt).
+Run from this port's repository root. None of these commands downloads
+dependencies, launches real sign-in or calls a cloud service.
 
 ```sh
 set -eu
@@ -76,6 +81,10 @@ set -eu
 # RUSTC_BIN is the matching compiler itself (e.g. rustup which rustc), not a shim.
 : "${RUSTC_BIN:?}"
 : "${PINNED_SOURCE:?}" "${ORACLE_TARGET:?}" "${SDK_PY:?}"
+: "${GEMINI_EXTRAS:?}" "${WHEELHOUSE:?}"
+"$SDK_PY" -Im pip install --no-index --find-links "$WHEELHOUSE" \
+  --no-deps --require-hashes --only-binary=:all: --target "$GEMINI_EXTRAS" \
+  -r scripts/gemini_batch_046_requirements.txt
 port_target="$PWD/target"
 (
   cd "$PINNED_SOURCE"
@@ -88,7 +97,7 @@ port_target="$PWD/target"
 export CARGO_TARGET_DIR="$port_target"
 cargo build --offline --locked -p headroom-core
 cargo build --offline --locked -p headroom-cli --bin headroom
-cargo build --offline --locked -p headroom-core --example verify_046
+cargo build --offline --locked -p headroom-core --example verify_046 --example sdk_046
 cargo test --offline --locked -p headroom-proxy --test sse_contract_046 \
   --no-run --message-format=json > "$port_target/contract-build.jsonl"
 contract=$(python3 -I -c '
@@ -103,10 +112,27 @@ python3 -I -B scripts/compat_046.py \
   --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
   --python "$SDK_PY" --sse-contract "$contract" \
   --codec "$port_target/debug/examples/verify_046" \
+  --sdk-example "$port_target/debug/examples/sdk_046" \
+  --gemini-extras "$GEMINI_EXTRAS" \
   --candidate-core "$port_target/debug/libheadroom_core.rlib" \
   --native-core "$ORACLE_TARGET/debug/libheadroom_core.rlib" \
   --rustc "$RUSTC_BIN"
 ```
+
+The optional Gemini probe compares selected file and restart paths, plus
+a same-process positive control with 200 recovered records. Matching
+the lifecycle does not imply identical marker keys or JSON whitespace.
+The gate records these wire differences separately in `gemini_inline_orchestration`.
+The upstream registry is process-local;
+passing a result through after restart is not a failed recovery. This
+test does not establish file processing, equal cache capacities or live
+cloud access. If omitting these add-ons, omit the two variables, pip step
+and `--gemini-extras` flag: this row stays unverified.
+
+The SDK example is an optional local probe for selected estimator and
+waste vectors, not a replacement for the full Python package. Its result
+appears under `python_bridge.local_examples`. A missing example is reported
+as unverified; none of its counts changes the native export inventory.
 
 The optional native-core probe uses the same Rust compiler to build two
 temporary harnesses. It checks the 53 pinned TextCrusher, log and diff
@@ -114,6 +140,13 @@ cases against the current no-store Rust reference, comparing the actual
 bodies and public result fields. Older captured outputs can differ from
 the native reference; the standalone script reports such drift separately.
 Do not run this with third-party binaries or untrusted libraries.
+
+Log comparison uses `LogCompressor::compress()`, a preview without a
+store or retrieval marker. Storage-backed callers instead request
+`compress_for_ccr()` and must persist the exact original before publishing
+its marker. The proxy and MCP preserve their local SHA-256 identities;
+a reference capture's legacy MD5 hint does not become a trusted lookup.
+The direct comparisons do not cover every selection heuristic.
 
 The JSON report separates **pass**, **different**, **reference_only**,
 **unverified** and **error**. Exit 1 means a known difference or missing

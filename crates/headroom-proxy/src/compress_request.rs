@@ -541,21 +541,23 @@ fn compress_tool_output(
             r.compressed
         }
         ContentType::BuildOutput => {
-            let r = LogCompressor::default().compress(&original, query, 1.0);
-            if r.compressed.len() >= original.len() {
+            // A no-store log preview is lossy. Publish only a backed
+            // marker, after saving the original under its SHA-256 key.
+            let r = LogCompressor::default().compress_for_ccr(&original, query, 1.0);
+            let Some(key) = r.cache_key.as_deref() else {
                 return Ok(false);
-            }
-            if let Some(key) = r.cache_key.as_deref() {
-                if !stash(
+            };
+            if r.compressed.len() >= original.len()
+                || !stash(
                     store,
                     key,
                     &original,
                     &r.compressed,
                     "log_compressor",
                     summary,
-                ) {
-                    return Ok(false);
-                }
+                )
+            {
+                return Ok(false);
             }
             summary.strategies.push("log_compressor".into());
             r.compressed

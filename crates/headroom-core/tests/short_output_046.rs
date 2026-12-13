@@ -48,7 +48,7 @@ fn log_and_diff_keep_all_short_output_including_crlf_and_whitespace() {
             assert!(d.cache_key.is_none());
         }
         for suffix in ["\n", "\nmore"] {
-            let a = logs.compress(&(log.clone() + suffix), "", 1.0);
+            let a = logs.compress_for_ccr(&(log.clone() + suffix), "", 1.0);
             let b = diffs.compress(&(diff.clone() + suffix), "");
             assert_eq!((a.original_line_count, b.original_line_count), (50, 50));
             assert!(a.compressed_line_count < 50 && b.compressed_line_count < 50);

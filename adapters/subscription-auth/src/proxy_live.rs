@@ -3,6 +3,10 @@
 
 use super::*;
 
+#[cfg(feature = "copilot-sdk")]
+#[path = "copilot_live.rs"]
+mod copilot;
+
 const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store, no-transform\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\n";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);

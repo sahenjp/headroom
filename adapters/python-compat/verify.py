@@ -722,7 +722,9 @@ if __name__ == "__main__":
                           LITELLM_TELEMETRY="False", AWS_EC2_METADATA_DISABLED="true",
                           PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
+        from verify_local import LocalTests, PairedTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         if len(sys.argv) == 3:
             for name, pin in [("headroom-ai", "0.46.0"), ("langchain-core", "1.6.1"),
                               ("litellm", "1.101.3"), ("starlette", "1.3.1"), ("httpx", "0.28.1")]:
@@ -732,6 +734,7 @@ if __name__ == "__main__":
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FrameworkTests))
             if "--reference" in sys.argv:
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

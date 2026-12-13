@@ -51,20 +51,20 @@ const SAMPLE_WINDOWS: usize = 16;
 /// Approximate bytes in each oversized-blob sample window.
 const SAMPLE_WINDOW_BYTES: usize = 1024;
 
-static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static CODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?m)(?:def |class |function |const |let |var |import |from |if \(|for \(|while \(|switch \(|try \{|catch \(|=>|->|\{\{|\}\}|;$)",
     )
     .expect("code pattern must compile")
 });
 
-static JSON_START_RE: LazyLock<Regex> =
+pub(super) static JSON_START_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[\[\{]").expect("json start pattern must compile"));
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://\S+").expect("url pattern must compile"));
 
-static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         .expect("uuid pattern must compile")
 });
@@ -316,7 +316,7 @@ fn special_overhead(text: &str) -> usize {
 /// True for dense-script codepoints: CJK symbols/punctuation, Hiragana +
 /// Katakana, CJK Unified (+ Ext A), Hangul syllables, CJK compatibility
 /// ideographs, fullwidth forms, and CJK Extension B.
-fn is_cjk_char(c: char) -> bool {
+pub(super) fn is_cjk_char(c: char) -> bool {
     matches!(c,
         '\u{1100}'..='\u{11ff}'
         | '\u{3000}'..='\u{303f}'

@@ -10,6 +10,10 @@ use std::{net::SocketAddr, time::Duration};
     about = "Loopback reverse proxy for one trusted HTTP(S) origin"
 )]
 pub struct Options {
+    /// Select the stable rollout policy. Other channels fail before the listener binds.
+    #[arg(long, env = "HEADROOM_ROLLOUT_CHANNEL", default_value = "stable",
+        value_parser = StableRollout::parse, hide_env_values = true)]
+    rollout_channel: StableRollout,
     /// Bind a loopback IPv4 or IPv6 socket.
     #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
@@ -70,16 +74,31 @@ fn body_limit(text: &str) -> Result<usize, String> {
     Ok(bytes as usize)
 }
 
-fn responses_enabled(flag: bool, disabled: &str) -> anyhow::Result<bool> {
-    let mut enabled = flag;
-    for name in disabled.split([',', ';']) {
-        match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "" => {}
-            "openai_responses_streaming" => enabled = false,
-            _ => anyhow::bail!("unrecognized or unsupported rollout feature for this profile"),
+/// A validated capability for this fixed-origin listener's sole policy.
+/// Match v0.46.0 (af9f752) RolloutChannel::from_str for stable values.
+/// Never silently downgrade a requested preview or activate a provider.
+#[derive(Clone, Copy, Debug)]
+struct StableRollout;
+
+impl StableRollout {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "stable" | "prod" | "production" => Ok(Self),
+            _ => Err("this listener supports only the stable rollout channel"),
         }
     }
-    Ok(enabled)
+
+    fn responses_enabled(self, flag: bool, disabled: &str) -> anyhow::Result<bool> {
+        let mut enabled = flag;
+        for name in disabled.split([',', ';']) {
+            match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "" => {}
+                "openai_responses_streaming" => enabled = false,
+                _ => anyhow::bail!("unrecognized or unsupported rollout feature for this profile"),
+            }
+        }
+        Ok(enabled)
+    }
 }
 
 impl Options {
@@ -91,10 +110,9 @@ impl Options {
             enable_conversations_passthrough: self.enable_conversations_passthrough,
             log_level: self.log_level,
             metrics_require_loopback: self.metrics_require_loopback,
-            enable_responses_streaming: responses_enabled(
-                self.enable_responses_streaming,
-                &self.disable_features,
-            )?,
+            enable_responses_streaming: self
+                .rollout_channel
+                .responses_enabled(self.enable_responses_streaming, &self.disable_features)?,
             upstream: self.upstream,
             max_body_bytes: self.max_body_bytes,
             timeout: self.upstream_timeout,
@@ -124,6 +142,39 @@ async fn shutdown() {
 mod tests {
     use super::*;
     #[test]
+    fn only_stable_policy_can_resolve_the_responses_gate() {
+        for value in [
+            "",
+            " ",
+            "stable",
+            " Stable ",
+            "PROD",
+            "production",
+            "PrOdUcTiOn",
+        ] {
+            let policy = StableRollout::parse(value).unwrap();
+            assert!(policy.responses_enabled(true, "").unwrap());
+            assert!(!policy.responses_enabled(false, "").unwrap());
+            assert!(!policy
+                .responses_enabled(true, " ;OPENAI-Responses-Streaming, ")
+                .unwrap());
+            assert!(policy.responses_enabled(true, "unknown").is_err());
+        }
+        for value in [
+            "beta",
+            "preview",
+            "canary",
+            "nightly",
+            "dev",
+            "development",
+            "stabel",
+            "stable,canary",
+        ] {
+            assert!(StableRollout::parse(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn sizes_and_deadlines_are_bounded_and_explicit() {
         assert_eq!(body_limit("100MB").unwrap(), 100_000_000);
         assert_eq!(body_limit("8 KiB").unwrap(), 8192);
@@ -135,9 +186,6 @@ mod tests {
         assert_eq!(duration("1m 30s").unwrap(), Duration::from_secs(90));
         assert_eq!(duration("4sec").unwrap(), Duration::from_secs(4));
         assert_eq!(body_limit("1.5KB").unwrap(), 1500);
-        assert!(!responses_enabled(true, " ;OPENAI-Responses-Streaming, ").unwrap());
-        assert!(!responses_enabled(false, "").unwrap());
-        assert!(responses_enabled(true, "unknown").is_err());
         for value in ["90", "0ms", "-1m", "25h", "∞"] {
             assert!(duration(value).is_err());
         }

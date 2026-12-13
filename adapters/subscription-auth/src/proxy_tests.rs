@@ -290,8 +290,25 @@ async fn deadline_and_cancellation_close_without_a_provider_request() {
 #[test]
 fn copilot_only_accepts_single_user_text_without_tools() {
     let valid = json!({"model":"test-model","messages":[{"role":"user","content":"question"}]});
-    let parse = |v: &Value| chat_request(v.to_string().as_bytes(), "test-model");
+    let parse = |v: &Value| chat_request(v.to_string().as_bytes(), "test-model", false);
     assert_eq!(parse(&valid).unwrap(), "question");
+    let live = |v: &Value| chat_request(v.to_string().as_bytes(), "test-model", true);
+    assert_eq!(live(&valid), Err(Error::InvalidRequest));
+    let mut streaming = valid.clone();
+    streaming["stream"] = true.into();
+    assert_eq!(live(&streaming).unwrap(), "question");
+    for field in [
+        "url",
+        "base_url",
+        "headers",
+        "tools",
+        "authorization",
+        "stream_options",
+    ] {
+        let mut suspect = streaming.clone();
+        suspect[field] = "not-supported".into();
+        assert_eq!(live(&suspect), Err(Error::InvalidRequest));
+    }
     for (field, value) in [
         ("model", json!("other")),
         ("stream", json!(true)),

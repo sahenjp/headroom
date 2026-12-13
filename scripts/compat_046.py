@@ -189,7 +189,7 @@ def request(port, path, method="GET", body=None, headers=CONTROL):
 
 
 @contextmanager
-def listener(exe, server, profile, *extra, disabled=None):
+def listener(exe, server, profile, *extra, disabled=None, channel=None):
     native = profile in {"reference", "stable"}
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
@@ -197,6 +197,8 @@ def listener(exe, server, profile, *extra, disabled=None):
     with tempfile.TemporaryDirectory() as home:
         env = environment(home)
         env.update(HEADROOM_PROXY_TOKEN="listener-example")
+        if channel is not None:
+            env["HEADROOM_ROLLOUT_CHANNEL"] = channel
         if disabled is not None:
             env["HEADROOM_DISABLE_FEATURES"] = disabled
         url = f"http://{HOST}:{server.server_port}"
@@ -418,6 +420,16 @@ def native_rollout(candidate, native):
               "unexpected rollout policy")
         digests.append(result["snapshot_digest"])
     check(len(set(digests)) == 3, "effective veto and requested switch were conflated")
+    # Exercise the policy selector, not just the presence of a flag.
+    variants = [(["--rollout-channel", "stable"], None), ([], "prod"),
+                (["--rollout-channel", "production"], "canary")]
+    for flags, channel in variants:
+        for exe, profile in [(native, "stable"), (candidate, "fixed")]:
+            with peer() as mock, listener(exe, mock, profile, *flags, channel=channel) as port:
+                status, _, body = request(port, "/rollout/status")
+                check(status == 200 and not mock.observed, "local stable selector expected")
+                if json.loads(body)["snapshot_digest"] != digests[0]:
+                    return {"status": "different", "reason": "stable selector or precedence differs"}
     expected = fixed_stats(native, "reference")
     actual = fixed_stats(candidate, "fixed")
     check(expected["requests"]["total"] == 1 and expected["tokens"]["input"] == 30
@@ -425,6 +437,7 @@ def native_rollout(candidate, native):
     if actual != expected:
         return {"status": "different", "reason": "fixed-origin aggregate or restart mismatch"}
     return {"status": "unverified", "stable_profiles_matched": len(digests),
+            "stable_selector_matches": len(variants),
             "fixed_stats_fields_matched": sorted(expected),
             "snapshot_digests": digests,
             "scope": "stable public responses only; other channels, compression and TLS policy unverified"}
@@ -488,13 +501,46 @@ def sdk_inventory(python):
                                                     for k in ("partial", "delegated", "unimplemented")}}
 
 
-def sdk_loopback(python, candidate):
+def sdk_loopback(python, candidate, *, example=None):
     _, err = command([python, "-E", "-s", "-B", ROOT / "adapters/python-compat/verify.py",
                       candidate, "--reference"], timeout=300)
     result = re.search(r"Ran (\d+) tests?", err)
-    check(result and int(result.group(1)) >= 29 and re.search(r"^OK$", err, re.M),
+    check(result and int(result.group(1)) >= 33 and re.search(r"^OK$", err, re.M),
           "SDK loopback tests absent, skipped or incomplete")
-    return {"tests": int(result.group(1)), "scope": "offline adapter including reference worker"}
+    local_report = {"status": "unverified"}
+    if example:
+        output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_local.py",
+                                  example], timeout=180)
+        counts = json.loads(output)
+        check(counts == {"batches": 66, "concurrent": 275, "messages": 65, "texts": 275, "waste": 131}
+              and "Ran 4 tests" in detail and re.search(r"^OK$", detail, re.M),
+              "local SDK example incomplete")
+        local_report = {"status": "pass", "counts": counts, "sha256": sha256(example),
+                        "scope": "local estimator and waste vectors only"}
+    return {"tests": int(result.group(1)), "local_examples": local_report,
+            "scope": "offline adapter including reference worker"}
+
+
+def gemini_restart_and_file(python, candidate, source, extras):
+    out, _ = command([python, "-IB", ROOT / "scripts/verify_gemini_batch_046.py",
+                      "--candidate", candidate, "--upstream", source, "--extras", extras],
+                     timeout=240)
+    data = json.loads(out)
+    check(all(data[key] is True for key in ("file_passthrough", "post_restart_passthrough",
+                                           "same_process_continuation"))
+          and type(data["post_restart_continuations"]) is int
+          and data["post_restart_continuations"] == 0 and data["ttl_seconds"] == 86400
+          and data["recovered_records"] == 200
+          and all(type(data[k]) is bool for k in ("same_markers", "candidate_exact_text",
+                                                   "reference_exact_text")),
+          "incomplete file or restart comparison")
+    # The lifecycle can match independently of marker identity or formatting.
+    return {"file_passthrough": True, "post_restart_passthrough": True,
+            "same_process_continuation": True, "post_restart_continuations": 0,
+            "ttl_seconds": 86400, "recovered_records": data["recovered_records"],
+            "same_markers": data["same_markers"], "reference_exact_text": data["reference_exact_text"],
+            "candidate_exact_text": data["candidate_exact_text"],
+            "scope": "selected local Python and CLI paths; not service access, quotas or capacity"}
 
 
 def local(script, candidate):
@@ -546,6 +592,8 @@ def main():
     parser.add_argument("--upstream", required=True, type=Path, help="pristine v0.46.0 checkout")
     parser.add_argument("--native-proxy", type=Path, help="unmodified upstream headroom-proxy executable")
     parser.add_argument("--python", type=Path, help="locked headroom-ai 0.46.0 Linux x86_64 venv interpreter")
+    parser.add_argument("--sdk-example", type=Path, help="port sdk_046 example executable")
+    parser.add_argument("--gemini-extras", type=Path, help="isolated pinned FastAPI extras directory")
     parser.add_argument("--codec", type=Path, help="port verify_046 example executable")
     parser.add_argument("--sse-contract", type=Path, help="port sse_contract_046 test executable")
     parser.add_argument("--native-core", type=Path, help="upstream headroom-core Cargo rlib")
@@ -576,6 +624,12 @@ def main():
     gate.run("decoder", codec, paths["codec"], source)
     gate.run("lossless_cli", local, "verify_proxy_046.py", exe)
     gate.run("local_tls", local, "verify_wss.py", exe)
+    lifecycle = gate.run("gemini_restart_and_file_behavior", gemini_restart_and_file, python,
+                         exe, source, paths["gemini_extras"])
+    differs = lifecycle and (not lifecycle["same_markers"] or
+                             lifecycle["candidate_exact_text"] != lifecycle["reference_exact_text"])
+    gate.add("gemini_inline_orchestration", "different" if differs else "unverified",
+             scope="marker identity and recovery format; capacity and dispatch limits also differ")
     inventory = gate.run("python_export_contract", sdk_inventory, python)
     if inventory:
         full = inventory["fully_native"] == inventory["total"]
@@ -585,14 +639,13 @@ def main():
             gate.add("python_delegated_types", "reference_only", names=inventory["delegated"])
     else:
         gate.add("python_independent_implementation", "unverified", reason="no complete inventory")
-    gate.run("python_bridge", sdk_loopback, python, exe)
+    gate.run("python_bridge", sdk_loopback, python, exe, example=paths["sdk_example"])
     # These are independent obligations. Replace a row with an actual
     # contract check when it becomes available. A passing mock never
     # authorizes real credentials, provider access or a release.
     for key, scope in {
         "provider_accounts": "Live OpenAI, GitHub and provider entitlements; no interactive sign-in",
-        "cloud_dispatch": "Live AWS/Vertex dispatch, binary protocols and profile resolution",
-        "gemini_persistence": "File batches, restart recovery and full Python orchestration",
+        "cloud_dispatch": "Live AWS/Vertex and Gemini dispatch, binary protocols, capacity and profile resolution",
         "external_integrations": "Editor installation, SDK/CLI integrations and packaging",
     }.items():
         gate.add(key, "unverified", scope=scope)

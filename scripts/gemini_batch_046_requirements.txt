@@ -1,0 +1,6 @@
+# Optional add-ons to the locked SDK environment (Linux CPython 3.12).
+# Pure Python wheels from headroomlabs-ai/headroom@af9f752c802aa9f249aa5be89e10f3f6bccb5623 uv.lock.
+# python3 -m pip install --no-deps --only-binary=:all: --require-hashes \
+#   --target /new/isolated/gemini-extras -r scripts/gemini_batch_046_requirements.txt
+annotated-doc==0.0.4 --hash=sha256:571ac1dc6991c450b25a9c2d84a3705e2ae7a53467b5d111c24fa8baabbed320
+fastapi==0.136.3 --hash=sha256:3d2a69bdf04b7e9f3afa292c3bc7a98816bbfafa10bc9b45f3f3700d2f761620

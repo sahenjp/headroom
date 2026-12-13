@@ -415,7 +415,10 @@ async fn check_upstream(state: &SharedState) -> bool {
         Ok(resp) if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND)
 }
 
-async fn stats(State(state): State<SharedState>) -> Response {
+async fn stats(
+    State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
+) -> Response {
     let by_client = state.by_client.lock().unwrap().clone();
     let events = state.ledger.read_all();
     let aggregate = aggregate(&events);
@@ -426,9 +429,7 @@ async fn stats(State(state): State<SharedState>) -> Response {
     } else {
         0.0
     };
-    json_response(
-        StatusCode::OK,
-        &json!({
+    let mut report = json!({
             "service": "headroom-proxy", "version": state.version,
             "uptime_seconds": state.started.elapsed().as_secs_f64(),
             "api_requests": state.requests_total.load(Ordering::Relaxed),
@@ -444,8 +445,11 @@ async fn stats(State(state): State<SharedState>) -> Response {
             },
             "savings": {"per_project": aggregate["by_project"].clone()},
             "per_project": aggregate["by_project"].clone(),
-        }),
-    )
+    });
+    if let Some(result) = native.preflight_result() {
+        report["kompress_native_preflight"] = json!(result);
+    }
+    json_response(StatusCode::OK, &report)
 }
 
 async fn retrieve_stats(State(state): State<SharedState>) -> Response {

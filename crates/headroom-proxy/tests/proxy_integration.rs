@@ -837,3 +837,76 @@ async fn native_http_alias_changes_only_the_original_string_token() {
         }
     }
 }
+
+#[tokio::test]
+async fn release_046_log_context_and_marker_require_a_retrievable_original() {
+    let _env = isolated_proxy_env().await;
+    let raw = (0..140)
+        .map(|i| {
+            if i == 121 {
+                "ERROR delivery task failed".to_string()
+            } else {
+                format!("INFO queue {i}: this delivery requires confirmation")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let modest_saving = format!(
+        "{}{}",
+        "Finished INFO processing each status entry\n".repeat(40),
+        "INFO information about another status entry\n".repeat(20)
+    );
+    for (log, with_store) in [
+        (&raw, false),
+        (&modest_saving, false),
+        (&modest_saving, true),
+        (&raw, true),
+    ] {
+        let mut state = test_state("http://127.0.0.1:9");
+        let setup = Arc::get_mut(&mut state).unwrap();
+        setup.cache_mode = false;
+        if !with_store {
+            setup.store = None;
+        }
+        let app = build_router(state);
+        let input = serde_json::json!({"mode":"default","messages":[
+            {"role":"assistant","tool_calls":[{"type":"function","id":"x","function":{"name":"custom_tool","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"x","content":log},
+            {"role":"assistant","content":"ok"}, {"role":"user","content":"next"},
+            {"role":"assistant","content":"ok"}, {"role":"user","content":"again"}
+        ]});
+        let req = Request::post("/v1/compress")
+            .body(Body::from(input.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if !with_store || log == &modest_saving {
+            assert_eq!(result["messages"], input["messages"]);
+            assert_eq!(result["transforms"], serde_json::json!([]));
+            continue;
+        }
+        assert_eq!(result["transforms"], serde_json::json!(["log_compressor"]));
+        let text = result["messages"][1]["content"].as_str().unwrap();
+        let key = headroom_core::ccr::ccr_hash(log);
+        assert!(text.starts_with("INFO queue 118:"));
+        assert!(text.contains("ERROR delivery task failed"));
+        assert!(text.contains("INFO queue 124:"));
+        assert!(text.ends_with(&format!(
+            "[140 lines compressed to 7. Retrieve more: hash={key}]"
+        )));
+        let get = Request::get(format!("/v1/retrieve/{key}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(get).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored["original_content"], *log);
+    }
+}

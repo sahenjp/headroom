@@ -98,7 +98,7 @@ impl Plan {
         mut turn: impl AsyncFnMut(&str) -> Result<String>,
     ) -> Result<u8> {
         self.serve(CHAT, display, stop, async |body| {
-            let prompt = chat_request(body, &self.model)?;
+            let prompt = chat_request(body, &self.model, false)?;
             let text = turn(&prompt).await?;
             let answer = serde_json::json!({
                 "id":format!("chatcmpl-{}", oidc::random()?),
@@ -482,7 +482,7 @@ fn responses_request(body: &[u8], model: &str) -> Result<Value> {
 }
 
 #[cfg(feature = "copilot-sdk")]
-fn chat_request(body: &[u8], model: &str) -> Result<String> {
+fn chat_request(body: &[u8], model: &str, streaming: bool) -> Result<String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Chat {
@@ -499,7 +499,7 @@ fn chat_request(body: &[u8], model: &str) -> Result<String> {
     }
     let chat: Chat = serde_json::from_slice(body).map_err(|_| Error::InvalidRequest)?;
     let [message] = chat.messages;
-    if chat.stream
+    if chat.stream != streaming
         || chat.model != model
         || message.role != "user"
         || !crate::valid_prompt(model, &message.content)

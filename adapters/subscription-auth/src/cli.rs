@@ -98,6 +98,19 @@ fn parse(args: &[String]) -> Result<Command<'_>> {
             Ok(Command::Copilot(app, package, Action::Prompt(model)))
         }
         #[cfg(feature = "copilot-sdk")]
+        [p, mode, live, a, app, package, model, attempts]
+            if p == "copilot"
+                && mode == "proxy"
+                && live == "--chat-sse"
+                && a == "--allow-inference" =>
+        {
+            Ok(Command::Copilot(
+                app,
+                package,
+                Action::Live(plan(model, attempts)?),
+            ))
+        }
+        #[cfg(feature = "copilot-sdk")]
         [p, mode, a, app, package, model, attempts]
             if p == "copilot" && mode == "proxy" && a == "--allow-inference" =>
         {
@@ -167,6 +180,14 @@ pub(super) async fn run(args: &[String]) -> Result<()> {
             .map_err(|_| TERMINAL)?;
             let session = login.finish().await.map_err(|_| SIGN_IN)?;
             match action {
+                Action::Live(plan) => {
+                    writeln!(tty, "Copilot SSE: provisional until stop and [DONE]. Ctrl-C cancels the local relay.").map_err(|_| TERMINAL)?;
+                    let count = plan
+                        .copilot_chat_sse(session, runtime, display(&mut tty), shutdown()?)
+                        .await
+                        .map_err(|_| INFERENCE)?;
+                    json!({"completed":count})
+                }
                 Action::Proxy(plan) => {
                     let count = plan
                         .copilot(session, runtime, display(&mut tty), shutdown()?)
@@ -378,7 +399,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_transport_is_never_implicit_or_enabled_for_copilot() {
+    fn responses_live_transport_is_never_implicit_or_enabled_for_copilot() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(matches!(
             parse(&args(&[
@@ -415,6 +436,28 @@ mod tests {
             "1"
         ]))
         .is_err());
+    }
+
+    #[cfg(feature = "copilot-sdk")]
+    #[test]
+    fn chat_sse_requires_separate_copilot_consent() {
+        let mut args = [
+            "copilot",
+            "proxy",
+            "--chat-sse",
+            "--allow-inference",
+            "app",
+            "/pkg",
+            "m",
+            "1",
+        ]
+        .map(String::from);
+        assert!(matches!(
+            parse(&args),
+            Ok(Command::Copilot(_, _, Action::Live(_)))
+        ));
+        args[3] = "ask".into();
+        assert!(parse(&args).is_err());
     }
 
     #[test]

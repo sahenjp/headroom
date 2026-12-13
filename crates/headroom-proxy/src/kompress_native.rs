@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::{timeout_at, Instant};
 
 const REQUEST_BUDGET: Duration = Duration::from_secs(20);
@@ -61,7 +61,7 @@ impl Launch {
     }
 
     #[cfg(target_os = "linux")]
-    fn start(self) -> Option<Process> {
+    fn start(self, deadline: Instant) -> Option<Process> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
         use std::os::fd::AsRawFd;
@@ -75,7 +75,10 @@ impl Launch {
         }
         let mut hash = Sha256::new();
         let n = std::io::copy(&mut file.by_ref().take(MAX_EXECUTABLE + 1), &mut hash).ok()?;
-        if n != meta.len() || format!("{:x}", hash.finalize()) != self.digest {
+        if n != meta.len()
+            || format!("{:x}", hash.finalize()) != self.digest
+            || Instant::now() >= deadline
+        {
             return None;
         }
         // Execute the very same opened inode, not a subsequent path lookup.
@@ -110,7 +113,7 @@ impl Launch {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn start(self) -> Option<Process> {
+    fn start(self, _deadline: Instant) -> Option<Process> {
         None
     }
 }
@@ -142,6 +145,29 @@ async fn exchange(
     Some(line)
 }
 
+// Sub-64-word handshake: the pinned worker validates its assets, loads
+// ONNX and runs its own latency canary before accepting a line. The
+// exchange itself neither scores a user prompt nor writes a CCR entry.
+const HANDSHAKE: &[u8] = br#"{"content":"local preflight","target_ratio":null}"#;
+
+fn valid_handshake(line: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(line).is_ok_and(|body| {
+        body == serde_json::json!({
+            "compressed":"local preflight",
+            "original_tokens":2, "compressed_tokens":2, "compression_ratio":1.0,
+            "model_used":"chopratejas/kompress-v2-base"
+        })
+    })
+}
+
+async fn preflight(launch: Launch, deadline: Instant) -> Option<Process> {
+    let mut process = tokio::task::spawn_blocking(move || launch.start(deadline))
+        .await
+        .ok()??;
+    let line = exchange(&mut process.input, &mut process.output, HANDSHAKE).await?;
+    valid_handshake(&line).then_some(process)
+}
+
 enum State {
     Launch(Launch),
     Ready(Process),
@@ -156,6 +182,7 @@ enum State {
 pub(crate) struct Native {
     worker: Option<Arc<Mutex<Option<State>>>>,
     responses: bool,
+    readiness: Option<watch::Receiver<&'static str>>,
 }
 
 impl Native {
@@ -167,13 +194,64 @@ impl Native {
         if !has_store || get("HEADROOM_KOMPRESS_NATIVE").is_none_or(|v| v != "1") {
             return Self::default();
         }
-        let spec = Launch::read(&get).map(State::Launch);
+        let spec = Launch::read(&get);
+        let (worker, readiness) =
+            if get("HEADROOM_KOMPRESS_NATIVE_PREFLIGHT").is_some_and(|v| v == "1") {
+                let worker = Arc::new(Mutex::new(None));
+                let rx = Self::start_preflight(worker.clone(), spec);
+                (worker, Some(rx))
+            } else {
+                // No extra inference or child process in the existing lazy profile.
+                (Arc::new(Mutex::new(spec.map(State::Launch))), None)
+            };
         Self {
-            worker: Some(Arc::new(Mutex::new(spec))),
+            worker: Some(worker),
+            readiness,
             // Existing installations opted in to Messages and Chat only.
             // Expanding what the model can see requires a second explicit opt-in.
             responses: get("HEADROOM_KOMPRESS_RESPONSES").is_some_and(|v| v == "1"),
         }
+    }
+
+    // Reserve no request input during boot. The empty slot makes every
+    // concurrent attempt return unchanged, including after startup failure.
+    fn start_preflight(
+        worker: Arc<Mutex<Option<State>>>,
+        spec: Option<Launch>,
+    ) -> watch::Receiver<&'static str> {
+        let (tx, rx) = watch::channel("pending");
+        let (Some(launch), Ok(runtime)) = (spec, tokio::runtime::Handle::try_current()) else {
+            tx.send_replace("failed");
+            return rx;
+        };
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        runtime.spawn(async move {
+            let process = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = timeout_at(deadline, preflight(launch, deadline)) => result.ok().flatten(),
+            };
+            if let Some(process) = process.filter(|_| Instant::now() < deadline) {
+                *worker.lock().await = Some(State::Ready(process));
+                tx.send_replace("passed");
+            } else {
+                tx.send_replace("failed");
+            }
+        });
+        rx
+    }
+
+    // This is the once-only handshake result, not a promise about any
+    // later inference or worker availability. No health request launches it.
+    pub(crate) fn preflight_result(&self) -> Option<&'static str> {
+        let rx = self.readiness.as_ref()?;
+        let closed = rx.has_changed().is_err();
+        let result = *rx.borrow();
+        Some(if closed && result == "pending" {
+            "failed"
+        } else {
+            result
+        })
     }
 
     pub(crate) fn responses_attempt(&self, config: &RequestCompressConfig) -> Option<Attempt> {
@@ -240,7 +318,7 @@ impl Attempt {
         // At most one in-flight request, no queue of copies of tool results.
         let mut slot = self.worker.try_lock().ok()?;
         let mut process = match slot.take()? {
-            State::Launch(launch) => launch.start()?,
+            State::Launch(launch) => launch.start(self.deadline)?,
             State::Ready(process) => process,
             #[cfg(test)]
             State::Mock(reply) => {
@@ -316,6 +394,44 @@ mod tests {
             .is_none());
         let invalid = Native::from_config(true, |_| Some("1".into()));
         assert!(invalid.worker.unwrap().try_lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn preflight_is_opt_in_and_does_not_replace_missing_workers() {
+        for (store, enabled, flag, result) in [
+            (false, "1", "1", None),
+            (true, "0", "1", None),
+            (true, "1", "true", None),
+            (true, "1", "0", None),
+            (true, "1", "1", Some("failed")),
+        ] {
+            let native = Native::from_config(store, |name| match name {
+                "HEADROOM_KOMPRESS_NATIVE" => Some(enabled.into()),
+                "HEADROOM_KOMPRESS_NATIVE_PREFLIGHT" => Some(flag.into()),
+                _ => None,
+            });
+            assert_eq!(native.preflight_result(), result);
+            if let Some(worker) = &native.worker {
+                assert!(worker.try_lock().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_validates_the_worker_echo_and_metadata() {
+        let request: Value = serde_json::from_slice(HANDSHAKE).unwrap();
+        assert_eq!(request["content"], "local preflight");
+        let reply = serde_json::json!({
+            "compressed":"local preflight", "original_tokens":2, "compressed_tokens":2,
+            "compression_ratio":1.0, "model_used":"chopratejas/kompress-v2-base"
+        });
+        assert!(valid_handshake(&serde_json::to_vec(&reply).unwrap()));
+        for key in reply.as_object().unwrap().keys() {
+            let mut bad = reply.clone();
+            bad[key] = Value::Null;
+            assert!(!valid_handshake(&serde_json::to_vec(&bad).unwrap()));
+        }
+        assert!(!valid_handshake(b"{}"));
     }
 
     #[test]
@@ -401,6 +517,7 @@ mod tests {
         let native = Native {
             worker: Some(worker.clone()),
             responses: false,
+            readiness: None,
         };
         let run = |cfg| {
             native

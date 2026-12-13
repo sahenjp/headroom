@@ -38,17 +38,17 @@ async fn result(io: &mut DuplexStream, request: &Value, v: Value) {
     send(io, json!({"jsonrpc":"2.0","id":request["id"],"result":v})).await;
 }
 
-async fn fake_runtime(mut io: DuplexStream, authorize: bool) {
-    let hello = receive(&mut io).await;
+async fn prepare(io: &mut DuplexStream, authorize: bool, streaming: bool) -> String {
+    let hello = receive(io).await;
     assert_eq!(hello["method"], "connect");
     assert!(!hello.to_string().contains("ghu_fixture"));
     result(
-        &mut io,
+        io,
         &hello,
         json!({"ok":true,"protocolVersion":4,"version":"fixture"}),
     )
     .await;
-    let create = receive(&mut io).await;
+    let create = receive(io).await;
     assert_eq!(create["method"], "session.create");
     let options = &create["params"];
     assert_eq!(options["model"], "test-model");
@@ -56,6 +56,11 @@ async fn fake_runtime(mut io: DuplexStream, authorize: bool) {
     assert_eq!(options["enableConfigDiscovery"], false);
     assert_eq!(options["github"]["telemetryEnabled"], false);
     assert!(!options.to_string().contains("ghu_fixture"));
+    if streaming {
+        assert_eq!(options["events"]["streaming"], true);
+    } else {
+        assert_ne!(options["events"]["streaming"], true);
+    }
     let registration = &options["github"]["tokenProviderRegistrationId"];
     let id = options["sessionId"].as_str().unwrap();
     assert!(registration.is_string());
@@ -67,11 +72,11 @@ async fn fake_runtime(mut io: DuplexStream, authorize: bool) {
             ("github.com", id, "initial", true),
             ("github.com", id, "initial", false),
         ] {
-            send(&mut io,json!({
+            send(io,json!({
                 "jsonrpc":"2.0","id":500,"method":"gitHubToken.getToken",
                 "params":{"registrationId":registration,"host":host,"sessionId":session,"reason":reason}
             })).await;
-            let token = receive(&mut io).await;
+            let token = receive(io).await;
             assert!(!token.to_string().contains("ghr_fixture"));
             if ok {
                 assert_eq!(token["result"]["accessToken"], "ghu_fixture");
@@ -82,10 +87,15 @@ async fn fake_runtime(mut io: DuplexStream, authorize: bool) {
             }
         }
     }
-    result(&mut io, &create, json!({"sessionId":id})).await;
-    let patch = receive(&mut io).await;
+    result(io, &create, json!({"sessionId":id})).await;
+    let patch = receive(io).await;
     assert_eq!(patch["method"], "session.options.update");
-    result(&mut io, &patch, json!({"success":true})).await;
+    result(io, &patch, json!({"success":true})).await;
+    id.to_owned()
+}
+
+async fn fake_runtime(mut io: DuplexStream, authorize: bool) {
+    let id = prepare(&mut io, authorize, false).await;
     if authorize {
         let prompt = receive(&mut io).await;
         assert_eq!(prompt["method"], "session.sendAndWait");
@@ -228,3 +238,6 @@ async fn bounded_chat_proxy_uses_separate_real_sdk_sessions_on_one_grant() {
     assert_eq!(Arc::strong_count(&active), 1);
     assert!(mock.requests.try_recv().is_err());
 }
+
+#[path = "sdk_live_tests.rs"]
+mod live;

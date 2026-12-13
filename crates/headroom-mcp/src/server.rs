@@ -326,7 +326,7 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
             ("search_compressor".to_string(), r.compressed)
         }
         ContentType::BuildOutput => {
-            let r = LogCompressor::default().compress(content, "", 1.0);
+            let r = LogCompressor::default().compress_for_ccr(content, "", 1.0);
             ("log_compressor".to_string(), r.compressed)
         }
         ContentType::GitDiff => {

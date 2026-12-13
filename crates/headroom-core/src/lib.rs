@@ -5,6 +5,7 @@
 pub mod ccr;
 pub mod compaction;
 pub mod content;
+pub mod sdk;
 pub mod tag_protector;
 pub mod tokens;
 pub mod transforms;

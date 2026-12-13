@@ -46,6 +46,56 @@ callback = LocalCompression(client=client)
 # Register callback using your application's normal LiteLLM configuration.
 ```
 
+## Standalone counters and waste signals
+
+`headroom_local.py` is independent of the Python SDK. It implements the
+v0.46.0 `TokenCounter`, `Tokenizer`, `count_tokens_text`,
+`count_tokens_messages` and `WasteSignals` contracts. Supply a trusted
+counter: calls and exceptions pass through to it. A model label does
+not select a provider. The native equivalents live in
+[`headroom_core::sdk`](../../crates/headroom-core/src/sdk.rs).
+
+To use the offline Rust estimator, build the optional local helper with
+`cargo build --locked -p headroom-core --example sdk_046`. From the
+repository root with `adapters/python-compat` on the import path:
+
+```python
+from subprocess import PIPE, Popen
+from headroom_local import RustEstimator, Tokenizer, WasteSignals
+
+# Use only your own trusted build. Your application owns the process.
+with Popen(["target/debug/examples/sdk_046"], stdin=PIPE, stdout=PIPE, env={}) as proc:
+    counter = RustEstimator(stdin=proc.stdin, stdout=proc.stdout)
+    tokenizer = Tokenizer(counter, model="local")
+    print(tokenizer.count_messages([{"role": "user", "content": "確認"}]))
+    print(counter.waste(WasteSignals(reread_tokens=11, reread_compressed_tokens=6)))
+```
+
+Use one counter per pair of dedicated binary pipes. Calls share a lock;
+the caller manages process lifetime and deadlines. The helper uses only
+stdin/stdout, without credentials or a listener. Its estimator uses SDK
+rounding and tool overhead, not the proxy's conservative estimates. It is
+not a provider tokenizer or a billing estimate. It supports text, plain
+chat, named and legacy calls with string arguments, common nested tool
+results, and fixed-cost image/audio blocks. Unsupported shapes (including
+documents), floating-point or oversized serialized tool inputs, and
+requests over 2 MiB fail rather than changing counters. Native waste
+fields are signed 64-bit integers; compressed re-reads are reported but
+not counted twice. The Python data class uses Python integers.
+
+To run paired checks in the pinned environment described below:
+
+```sh
+python -I -B adapters/python-compat/verify_local.py "$PWD/target/debug/examples/sdk_046"
+```
+
+This compares the native process with the installed v0.46.0 estimator
+and waste calculations using synthetic inputs. The public API sources
+are [tokenizer](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/tokenizer.py)
+and [configuration](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py).
+The local classes are independent, not drop-in identities for those
+types. No proxy or SDK default changes.
+
 ## Optional v0.46.0 SDK result API
 
 Use `headroom_rust_sdk.py` alongside `headroom_rust_compat.py`. Install
@@ -246,10 +296,11 @@ The first command checks the installed SDK manifest and emits JSON:
 every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
-compression, simulation and shared-context methods. Changed signatures,
+compression, simulation, shared-context and local counter methods. Changed signatures,
 missing exports or a mismatching SDK fail the check. A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-four have partial bridge support and 78 are not provided by this adapter.
+nine have partial bridge support (including five independent local APIs),
+and 73 are not provided by this adapter.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

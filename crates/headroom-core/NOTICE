@@ -31,6 +31,11 @@ tests/embedded_046.rs adapts additional v0.46.0 cases from
 tests/test_recursive_json.py (Apache-2.0) to an opt-in helper restricted
 to whitespace-only minification of embedded record arrays.
 
+src/transforms/log_compressor.rs adapts the v0.46.0 Rust transform's
+nearby context, selected counts, byte ratio and no-store result behavior
+under Apache-2.0. The port retains its own severity and frame selection,
+reserves space for selected events, and uses SHA-256 for CCR storage.
+
 The remaining code in this crate is under the repository's MIT license.
 No optional Python or frontend components are included.
 
