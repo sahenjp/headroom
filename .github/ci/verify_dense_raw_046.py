@@ -11,7 +11,7 @@ TREE = "64d70561e911eae65e87b7532b8942c4ae2cc030"
 LOCK = "a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5"
 CANDIDATE = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
 CORPUS = "ba9c90d60102beb1e84b50468f28e4b6bd94cb3788fe78fd10428fbb8b710c61"
-DRIVER = "8ffa037dca256e881a484d98c566b05e4cd69f5a75aca5eccd957b72a23b6017"
+DRIVER = "049c54afec9bacf9947fea7d99c9d3601488dc35eb47531653fdcaee65de8e25"
 GROUPS = {"plain-197":197,"extra-96":96,"CJK-321":321,"extended-433":433}
 FIELDS = ("compressed","original_tokens","compressed_tokens","compression_ratio","kept_segments","total_segments")
 phase = "inputs"
@@ -176,28 +176,204 @@ def isolated(work, env, image, args, payload, timeout, limit):
                                          env=env,capture_output=True,timeout=10)
                 check(removed.returncode==0 or not inspect(cid))
 
-def runtime(work, binaries, payload):
+LIBS = ("libc.so.6","libgcc_s.so.1","libm.so.6","ld-linux-x86-64.so.2")
+KNOWN = {*LIBS,"libstdc++.so.6","libpthread.so.0","libdl.so.2","librt.so.1",
+         "libz.so.1","libcrypto.so.3","libssl.so.3","libsqlite3.so.0","libonnxruntime.so"}
+LOADER = "/lib64/ld-linux-x86-64.so.2"
+
+def elf(path, contents, label, env, driver):
+    check(path.resolve(strict=True)==path and path.is_file() and not path.is_symlink())
+    check(path.stat().st_size==len(contents) and contents.startswith(b"\x7fELF"))
+    stdout = helper.command(["/usr/bin/readelf","-W","-h","-d","-l",str(path)],env,path.parent,timeout=15)
+    check(len(stdout)<128*1024 and helper.read(path,80*1024**2)==contents)
+    data = stdout.decode("ascii")
+    check(re.search(r"Class:\s+ELF64",data) and re.search(r"Machine:\s+Advanced Micro Devices X86-64",data))
+    interpreter = re.findall(r"\[Requesting program interpreter: ([^]]+)\]",data)
+    names = re.findall(r"\(NEEDED\)\s+Shared library: \[([^]]+)\]",data)
+    check(len(names)==data.count("(NEEDED)")==len(set(names)))
+    ok = interpreter==[LOADER] or (not driver and not interpreter)
+    paths = sum(data.count("("+tag+")") for tag in ("RPATH","RUNPATH","AUDIT","DEPAUDIT","FILTER","AUXILIARY"))
+    missing = set(names)-set(LIBS)
+    print("ELF:",label,"size:",len(contents),"interpreter valid:",ok,"special paths:",paths,
+          "needed:",sorted(set(names)&KNOWN),"unknown:",len(set(names)-KNOWN),
+          "absent:",len(missing),flush=True)
+    return ok and not paths and not missing
+
+def diagnosis(code, stdout, stderr, cap):
+    panic = re.fullmatch(rb"probe-panic ([0-9]{1,4})\n",stderr)
+    if panic and int(panic[1])<=1054:
+        return "panic-index-"+str(int(panic[1]))
+    if max(len(stdout),len(stderr))>=cap:
+        return "output-cap"
+    if b"error while loading shared libraries" in stderr:
+        return "loader"
+    if code in (125,126,127):
+        return "launch"
+    if code:
+        return "nonzero"
+    if stderr:
+        return "stderr"
+    return "clean"
+
+def raw_run(work,env,image,name,single,payload,limit):
+    # Inspect only our private, unstarted container before attaching any input.
+    # Keep its verified full ID for removal even when later inspection fails.
+    global phase
+    import resource, signal, uuid
+    check(name in ("product","oracle") and re.fullmatch("sha256:[a-f0-9]{64}",image))
+    check(work.resolve(strict=True)==work and 0<len(payload)<=2*1024**2)
+    part = ("smoke_" if single else "aggregate_")+name
+    nonce = "dense-"+uuid.uuid4().hex
+    argv = ["/bin/"+name]+(["--smoke"] if single else [])
+    def control(*args,seconds=6):
+        return subprocess.run(["docker","container",*args],env=env,cwd=work,
+                              stdin=subprocess.DEVNULL,capture_output=True,timeout=seconds)
+    def info(identity,*fields):
+        fmt = "\n".join("{{json ."+field+"}}" for field in fields)
+        r = control("inspect","--format",fmt,identity)
+        check(r.returncode==0 and not r.stderr and len(r.stdout)<8192)
+        values = [json.loads(line) for line in r.stdout.splitlines()]
+        check(len(values)==len(fields))
+        return values
+    def recover():
+        # Retry discovery by this nonce only, including on a create timeout.
+        for _ in range(2):
+            try:
+                key,alias,source = info(nonce,"Id","Name","Image")
+                check(re.fullmatch("[0-9a-f]{64}",key) and alias=="/"+nonce and source==image)
+                return key
+            except (ValueError,TypeError,OSError,subprocess.TimeoutExpired):
+                continue
+        raise ValueError("identity unavailable")
+    def remove(key):
+        for _ in range(2):
+            try:
+                control("rm","--force",key)
+                left = control("ls","-aq","--no-trunc","--filter","id="+key)
+                if left.returncode==0 and not left.stderr and not left.stdout.strip():
+                    return
+            except (OSError,subprocess.TimeoutExpired):
+                continue
+        raise ValueError("cleanup unavailable")
+    def interrupt(*_):
+        raise TimeoutError()
+    def cap():
+        resource.setrlimit(resource.RLIMIT_FSIZE,(limit,limit))
+    cid = None
+    code = None
+    previous = signal.signal(signal.SIGTERM,interrupt)
+    try:
+        phase = part+"_create"
+        created = control("create","--name",nonce,"-i","--pull=never","--network=none",
+                          "--read-only","--user=65534:65534","--cap-drop=ALL",
+                          "--security-opt=no-new-privileges","--log-driver=none",
+                          "--pids-limit=32","--memory=512m","--memory-swap=512m","--cpus=2",
+                          image,*argv,seconds=20)
+        phase = part+"_identity"
+        cid = recover()
+        check(created.returncode==0 and not created.stderr and created.stdout.strip()==cid.encode())
+        phase = part+"_restrictions"
+        fields = ("State.Status","Config.Cmd","Config.User","Config.OpenStdin","Config.Tty",
+                  "HostConfig.NetworkMode","HostConfig.ReadonlyRootfs","HostConfig.Privileged",
+                  "HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                  "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove",
+                  "HostConfig.CapDrop","HostConfig.CapAdd","HostConfig.SecurityOpt","Mounts")
+        measured = info(cid,*fields)
+        check(measured[:15]==["created",argv,"65534:65534",True,False,"none",True,False,32,
+                              512*1024**2,512*1024**2,2000000000,"none",False,["ALL"]])
+        check(measured[15] in (None,[]) and measured[16]==["no-new-privileges"] and measured[17] in (None,[]))
+        phase = part+"_start"
+        with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
+            result = subprocess.run(["docker","container","start","-ai",cid],env=env,cwd=work,
+                                    input=payload,stdout=out,stderr=err,preexec_fn=cap,
+                                    timeout=20 if single else 120)
+            code = result.returncode
+            out.seek(0)
+            err.seek(0)
+            result.stdout,result.stderr = out.read(limit+1),err.read(limit+1)
+            print("Raw process:",part,"exit:",code,"category:",diagnosis(code,result.stdout,result.stderr,limit),
+                  "stdout bytes:",len(result.stdout),"stderr bytes:",len(result.stderr),flush=True)
+            return result
+    finally:
+        checkpoint = phase
+        try:
+            if cid is None:
+                phase = part+"_recover"
+                cid = recover()
+            try:
+                phase = part+"_state"
+                state,oom,exitcode = info(cid,"State.Status","State.OOMKilled","State.ExitCode")
+                check(type(oom) is bool and type(exitcode) is int)
+                print("Raw state:",part,"exited:",state=="exited","OOM:",oom,"exit:",exitcode,flush=True)
+                if code is not None:
+                    check(state=="exited" and not oom and code==exitcode)
+            finally:
+                phase = part+"_cleanup"
+                remove(cid)
+                phase = checkpoint if code is None else part+"_state"
+        finally:
+            signal.signal(signal.SIGTERM,previous)
+
+def smoke_check(records,payload):
+    i, = [i for i,row in enumerate(records) if row[1]=="unicode_d46b3fb761b1"]
+    fields = payload.split(b"\0")
+    check(len(fields)==1054*3+1 and not fields[-1])
+    request = b"\0".join(fields[i*3:i*3+3])+b"\0"
+    expected = b"0\0"+b"\0".join(exact(records[i][3]))+b"\0"
+    check(len(request)==711 and helper.digest(request)=="dc5b6c5e7a31bdd2390b89cb1e94a7be7a7bdbacb22bee24848b8b0edc45cc3a")
+    check(len(expected)==325 and helper.digest(expected)=="a73cb99881e43fd8bf436551a557ca59adb1c4ef3085859d147e9830ce8e6e24")
+    return request,expected
+
+def runtime(work, binaries, payload, records):
+    global phase
+    phase = "smoke_fixture"
+    smoke,expected = smoke_check(records,payload)
     env = {"HOME":str(work/"home"),"PATH":"/usr/bin:/bin","LANG":"C"}
+    phase = "elf_drivers"
+    approved = [elf(work/name,data,name,env,True) for name,data in binaries.items()]
     files = {"bin/"+name:binary for name,binary in binaries.items()}
-    for name in ("libc.so.6","libgcc_s.so.1","libm.so.6","ld-linux-x86-64.so.2"):
+    for name in LIBS:
+        phase = "host_"+name
         host = Path("/usr/lib/x86_64-linux-gnu")/name
         check(host.stat().st_uid==0 and not host.stat().st_mode & 0o022)
         dest = "lib64/" if name.startswith("ld-") else "lib/x86_64-linux-gnu/"
         files[dest+name] = helper.read(host)
+        approved.append(elf(host,files[dest+name],name,env,False))
+    phase = "elf_closure"
+    check(len(approved)==6 and all(approved))
+    phase = "capsule"
     tarpath = work/"raw.tar"
     with tarfile.open(tarpath,"x") as tar:
         for name,data in sorted(files.items()):
             info = tarfile.TarInfo(name)
             info.size,info.mode = len(data),0o555
             tar.addfile(info,io.BytesIO(data))
+    with tarfile.open(tarpath,"r:") as tar:
+        check(tar.getnames()==sorted(files))
+        for member in tar.getmembers():
+            check(member.isfile() and member.mode==0o555 and member.size==len(files[member.name]))
+            check(tar.extractfile(member).read()==files[member.name])
+    phase = "image_import"
     with tarpath.open("rb") as src:
         image = helper.command(["docker","image","import","-"],env,work,stdin=src).decode().strip()
     check(re.fullmatch("sha256:[a-f0-9]{64}",image))
-    def execute(name):
-        run = isolated(work,env,image,["--pids-limit=32",image,"/bin/"+name],payload,120,4*1024**2)
-        check(run.returncode==0 and not run.stderr and len(run.stdout)<=4*1024**2)
+    def execute(name, single):
+        global phase
+        phase = ("smoke_" if single else "aggregate_")+name
+        limit = 65536 if single else 4*1024**2
+        run = raw_run(work,env,image,name,single,smoke if single else payload,limit)
+        phase = ("smoke_" if single else "aggregate_")+name+"_output"
+        check(run.returncode==0 and not run.stderr and len(run.stdout)<limit)
+        phase += "_protocol"
+        if single:
+            check(run.stdout==expected)
+            print("Exact release smoke:",name,"unicode_d46b3fb761b1 six fields",flush=True)
+        else:
+            check(len(unpack(run.stdout))==1054)
         return run.stdout
-    return execute("oracle"),execute("product")
+    for name in ("oracle","product"):
+        execute(name,True)
+    return execute("oracle",False),execute("product",False)
 
 def unpack(raw):
     parts = raw.split(b"\0")
@@ -296,7 +472,7 @@ def main():
         binary = link(work,"product",candidate,ROOT,bridge/"main",helper.read(bridge/"main.jsonl"))
         check(binary!=oracle)
         phase = "isolated_runtime"
-        outputs = runtime(work,{"oracle":oracle,"product":binary},payload)
+        outputs = runtime(work,{"oracle":oracle,"product":binary},payload,records)
         phase = "final_pins"
         receipt()
         check(corpus(repo)==(records,payload) and helper.digest(helper.read(CI/"dense_046.rs"))==DRIVER)
@@ -308,6 +484,9 @@ def main():
 if __name__=="__main__":
     try:
         main()
+    except subprocess.TimeoutExpired:
+        print("Dense raw timeout at",phase)
+        sys.exit(2)
     except (Exception,SystemExit):
         print("Dense raw comparison stopped at",phase)
         sys.exit(2)

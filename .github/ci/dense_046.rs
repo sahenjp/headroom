@@ -5,15 +5,27 @@ use headroom_core::transforms::text_crusher::TextCrusher;
 use std::io::{self, Read, Write};
 
 fn main() {
-    const LIMIT: usize = 2 * 1024 * 1024;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static FRAME: AtomicUsize = AtomicUsize::new(1054);
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("probe-panic {}", FRAME.load(Ordering::Relaxed));
+    }));
+    let smoke = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag.to_str() == Some("--smoke") => true,
+        _ => panic!(),
+    };
+    let records = if smoke { 1 } else { 1054 };
+    let limit = if smoke { 711 } else { 2 * 1024 * 1024 };
     let mut buffer = String::new();
-    io::stdin().take((LIMIT + 1) as u64).read_to_string(&mut buffer).unwrap();
-    assert!(buffer.len() <= LIMIT && buffer.ends_with('\0'));
+    io::stdin().take((limit + 1) as u64).read_to_string(&mut buffer).unwrap();
+    assert!(buffer.len() <= limit && buffer.ends_with('\0'));
     let mut fields = buffer.split_terminator('\0');
     let mut out = io::BufWriter::new(io::stdout().lock());
     let engine = TextCrusher::default();
     let mut produced = 0usize;
-    for index in 0..1054 {
+    for index in 0..records {
+        FRAME.store(index, Ordering::Relaxed);
         let ratio = fields.next().unwrap();
         let ratio = if ratio == "-" {
             None
