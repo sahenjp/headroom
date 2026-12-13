@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == '887b4fca9cf5f76c435118d5b5fdf3df276c3b22' &&
-            github.event.head_commit.message == 'ci: trial phase B measured script only 7c4cc479 887b4fca 4f252fa0') }}
+      ${{ !(github.event.before == '34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f' &&
+            github.event.head_commit.message == 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1356,8 +1356,8 @@ jobs:
   phase-b:
     name: Rust 1.100.1 / frozen 30-row measurement (strict exit; not release)
     if: >-
-      github.event.before == '887b4fca9cf5f76c435118d5b5fdf3df276c3b22' &&
-      github.event.head_commit.message == 'ci: trial phase B measured script only 7c4cc479 887b4fca 4f252fa0'
+      github.event.before == '34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f' &&
+      github.event.head_commit.message == 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B measured script only 7c4cc479 887b4fca 4f252fa0'
-          parent=887b4fca9cf5f76c435118d5b5fdf3df276c3b22
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c'
+          parent=34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = a431f8d8dcd5f5c70fcdf78eb72dec3b6cab119d
+          test "$(git rev-parse "$parent^{tree}")" = 8474cb1ff5c676d25b33cbf4b2240a1c7fd33915
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = e12f9c178db852e32bd54de4e3536fe0b81ef8725accccd3b62ae053033f8b68
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = cc53f47e3944c4f6662b279d83870ec8f6db8c10e6f54f78fbf0a1f47da3c0ae
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -1918,6 +1918,36 @@ jobs:
               stage = "output"
               import base64
               log = result.stdout
+              if log.startswith(b"stop:script:denied:"):
+                  need(code==2 and not result.stderr and len(log)<=1600 and log.endswith(b"\n"))
+                  allowed = {
+                      ("728ad2cd4b328d5b179e0ff8344115a0744cd37a5f3836fc5380e609ea188135",
+                       "4f252fa0be5a2cc33679a0c7330651d3666921abd8f2ba90a00580136f680310"),
+                      ("728ad2cd4b328d5b179e0ff8344115a0744cd37a5f3836fc5380e609ea188135",
+                       "cce3c69c0b843dfc68f42c3579d7ed5055ce482f06557a7050e0b18817d3921b"),
+                      ("a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64",
+                       "762b57b3c0e13aba108d6c8614890182f84ee7cacf0152641b398729e3cfc7d7"),
+                      ("0ae28c0cd062bbd8b8ecc26d7d164fbbea9652a1a3693f3b956c1eae5145dade",
+                       "1b71197fd7517b7d396ce15511859678bd6273cf705c2f7c61ee9ef27e62073c"),
+                      ("0ae28c0cd062bbd8b8ecc26d7d164fbbea9652a1a3693f3b956c1eae5145dade",
+                       "6d5645645afd13c0b9a657da24cef0b6094fcd511eedb25204ee9758c917d900"),
+                      ("13e088adc14fca8b6aa8177c044e12701e6ad4b28ff10e65f2267a90109c9942",
+                       "94d1ae967e61333f022b5435bd258f2608098f885041475e350cbb736f00022d"),
+                  }
+                  known = {r[-1] for r in records.values() if r[1]=="wheel:base"}
+                  reports = []
+                  for line in log[len(b"stop:script:denied:"):-1].split(b";"):
+                      match = re.fullmatch(rb"([a-f0-9]{64}):([a-f0-9]{64}):([0-9a-f]{2}):([01][0-7]{5}):"
+                                           rb"(elf|python|other-header|other):(mode|format|header|body):([a-f0-9]{64})",line)
+                      need(match)
+                      row = tuple(x.decode("ascii") for x in match.groups())
+                      need(row[:2] in allowed and row[0] in known)
+                      reports.append(row)
+                  need(1<=len(reports)<=6 and len({r[:2] for r in reports})==len(reports))
+                  for h,k,system,mode,kind,cause,raw in reports:
+                      print("Refused script wheel-sha256",h,"member-name-sha256",k,"format",system,mode,kind,
+                            "cause",cause,"payload-sha256",raw,flush=True)
+                  raise ValueError()
               refused = re.fullmatch(rb"stop:scheme:denied:([1-9][0-9]{0,4})((?::[0-9a-f]{64}:[0-9a-f]{64}){1,8})\n",log)
               if refused:
                   need(code==2 and not result.stderr)
@@ -2098,11 +2128,11 @@ jobs:
               ".github/ci/verify_dense_cargo_046.py": "aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43"
           }
           modules = {
-              "image.py": "5fcd39328d7fe5da3336c57c284a8677074bb50862eec780053b4e1e35317b41",
+              "image.py": "eed89f00e2c16e4727c7be5f0251f32c3f783a082a093ed5d3aeff7889d9c2cb",
               "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
               "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
               "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
-              "launch.py": "909482c9a3278e8828f752ba0638e1849fde6e3411d8c162a41279b94ecf74ad",
+              "launch.py": "024b017ff84caf4962f86421df3799b93877f972b75a115ee1917d42fe113021",
               "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
           }
           stage = "inputs"
@@ -2915,25 +2945,125 @@ jobs:
                       files.add(name)
                   need(len(files)+len(dirs)<=80000)
 
-          # One observed .data member only. The relative path below is RECORD metadata,
-          # never a filesystem destination or an archive extraction argument.
-          AST_WHEEL = "728ad2cd4b328d5b179e0ff8344115a0744cd37a5f3836fc5380e609ea188135"
-          AST_FILE = "ast_grep_cli-0.42.1-py3-none-manylinux_2_28_x86_64.whl"
-          AST_MEMBER = "ast_grep_cli-0.42.1.data/scripts/ast-grep"
-          AST_NAME = "4f252fa0be5a2cc33679a0c7330651d3666921abd8f2ba90a00580136f680310"
-          AST_RECORD = "ast_grep_cli-0.42.1.dist-info/RECORD"
-          AST_REL = "../../../bin/ast-grep"
+          # Only the six full identities observed on this frozen wheel set.
+          # RECORD paths are relative metadata, never extraction inputs.
+          AST = "728ad2cd4b328d5b179e0ff8344115a0744cd37a5f3836fc5380e609ea188135"
+          JMES = "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64"
+          PATCH = "0ae28c0cd062bbd8b8ecc26d7d164fbbea9652a1a3693f3b956c1eae5145dade"
+          POINTER = "13e088adc14fca8b6aa8177c044e12701e6ad4b28ff10e65f2267a90109c9942"
+          SCRIPT_WHEELS = {
+              AST: ("ast_grep_cli-0.42.1-py3-none-manylinux_2_28_x86_64.whl", ("ast-grep-cli","0.42.1"),
+                  7579720, "ast_grep_cli-0.42.1.dist-info/RECORD"),
+              JMES: ("jmespath-1.1.0-py3-none-any.whl", ("jmespath","1.1.0"),
+                  20419, "jmespath-1.1.0.dist-info/RECORD"),
+              PATCH: ("jsonpatch-1.33-py2.py3-none-any.whl", ("jsonpatch","1.33"),
+                  12898, "jsonpatch-1.33.dist-info/RECORD"),
+              POINTER: ("jsonpointer-3.0.0-py2.py3-none-any.whl", ("jsonpointer","3.0.0"),
+                  7595, "jsonpointer-3.0.0.dist-info/RECORD"),
+          }
+          # A Python pin is (body size, body SHA, exact #!python LF script SHA, installed script SHA).
+          # No shebang, line-ending, interpreter or optional-argument variants.
+          SCRIPTS = {
+              (AST,"ast_grep_cli-0.42.1.data/scripts/ast-grep"): (
+                  "4f252fa0be5a2cc33679a0c7330651d3666921abd8f2ba90a00580136f680310","ast-grep",None),
+              (AST,"ast_grep_cli-0.42.1.data/scripts/sg"): (
+                  "cce3c69c0b843dfc68f42c3579d7ed5055ce482f06557a7050e0b18817d3921b","sg",None),
+              (JMES,"jmespath-1.1.0.data/scripts/jp.py"): (
+                  "762b57b3c0e13aba108d6c8614890182f84ee7cacf0152641b398729e3cfc7d7","jp.py",
+                  # jmespath/jmespath.py@6ff419a8b171d055a9bfc6904605bceb8b7a80ef bin/jp.py
+                  (1676,"58ea70c8ead421ca8e8ee2f299bf337f894dff6103b181b54406ce3850666ecc",
+                   "3c33be32db89ef63e1efceabd80c34e70679ab6d86260b9ebfd1b4c415e8388f",
+                   "128902a3af489a8680d3f1a3c8818cb9102e22f14b0b5188a3386bfcd2d52ad2")),
+              (PATCH,"jsonpatch-1.33.data/scripts/jsondiff"): (
+                  "1b71197fd7517b7d396ce15511859678bd6273cf705c2f7c61ee9ef27e62073c","jsondiff",
+                  # stefankoegl/python-json-patch@0b0520328504050ee09d835d4df294838e055c38 bin/jsondiff
+                  (1178,"6549e8d3e79284b013d3bcf20e3adfda187e838a159504a73d9f2a8fa4a17940",
+                   "6b079860452d280519b8f860a6bad8a3e6de1aad3fe891367662131d2fe982c8",
+                   "b8dc6212296c95c09f6a8d463515daf508a47fbc1588c80c35e9f2797a253f76")),
+              (PATCH,"jsonpatch-1.33.data/scripts/jsonpatch"): (
+                  "6d5645645afd13c0b9a657da24cef0b6094fcd511eedb25204ee9758c917d900","jsonpatch",
+                  # stefankoegl/python-json-patch@0b0520328504050ee09d835d4df294838e055c38 bin/jsonpatch
+                  (3839,"63fd39d9d1ac18af45928b07a4328c000b2e556e0b09d66b2a418fae00c9e330",
+                   "a9376e9b4a0772b326244d436be87eb1f507404610069d5743e403d03d7a7478",
+                   "baa9c9cc073cc4b0a3d4e0c6159f3ef82e3dfb3de1f5e0f831ed3ac3adf48812")),
+              (POINTER,"jsonpointer-3.0.0.data/scripts/jsonpointer"): (
+                  "94d1ae967e61333f022b5435bd258f2608098f885041475e350cbb736f00022d","jsonpointer",
+                  # stefankoegl/python-json-pointer@f3643addecf9dc66cb7bd120532a8373f19b1e23 bin/jsonpointer
+                  (1764,"7a784851010c02c031ee0826c615b0ac7db54e9d0da13002281dbb8b8d0b040a",
+                   "66a52857ec4935d76b20f0c85621758d77956c93bee668cd4a5fa57ab735a47c",
+                   "2d5dafe047bfc94d7528cea598492883614e1cbf3e6b21212d695b229828b211")),
+          }
+          HEADER = b"#!python\n"
+          BIN_HEADER = b"#!/tmp/sdk/bin/python\n"
 
           class RefusedScheme(Exception):
               pass
 
+          class RefusedScript(Exception):
+              pass
+
           def script_member(wheel,name):
-              return wheel==AST_WHEEL and name==AST_MEMBER
+              return (wheel,name) in SCRIPTS
 
           def script_identity(p,wheel,kver,size):
-              if wheel==AST_WHEEL:
-                  need(p==Path("/wheels/base")/AST_FILE and kver==("ast-grep-cli","0.42.1") and size==7579720)
-                  need(hashlib.sha256(AST_MEMBER.encode("ascii")).hexdigest()==AST_NAME)
+              if wheel in SCRIPT_WHEELS:
+                  f,kv,n,_ = SCRIPT_WHEELS[wheel]
+                  need(p==Path("/wheels/base")/f and kver==kv and size==n)
+
+          def script_profile(i,wheel,data):
+              key,_,pin = SCRIPTS[wheel,i.filename]
+              need(hashlib.sha256(i.filename.encode("ascii")).hexdigest()==key)
+              mode = i.external_attr >> 16
+              kind = ("elf" if data.startswith(b"\x7fELF") else "python" if data.startswith(HEADER)
+                      else "other-header" if data.startswith(b"#!") else "other")
+              h = hashlib.sha256(data).hexdigest()
+              if i.create_system!=3 or mode!=(stat.S_IFREG|0o755) or i.is_dir():
+                  why = "mode"
+              elif pin is None:
+                  why = None if kind=="elf" else "format"
+              elif kind!="python":
+                  why = "header"
+              else:
+                  size,body,raw,_ = pin
+                  why = None if (len(data)==len(HEADER)+size and h==raw and
+                                 hashlib.sha256(data[len(HEADER):]).hexdigest()==body) else "body"
+              if why:
+                  return f"{wheel}:{key}:{i.create_system:02x}:{mode:06o}:{kind}:{why}:{h}"
+              return None
+
+          def check_scripts(plan):
+              # Only the six reviewed entries are classified; no writes, execution or imports
+              # from the distributions. A mismatch stops before venv creation or extraction.
+              import zipfile
+              refusals = []
+              by_hash = {h:p for p,(_,h,_) in plan.items()}
+              need(len(by_hash)==81 and len(SCRIPTS)==6)
+              for wheel,name in SCRIPTS:
+                  mark("scheme",wheel,name)
+                  with zipfile.ZipFile(by_hash[wheel]) as z:
+                      i = z.getinfo(name)
+                      need(i.filename==name and 0<i.file_size<=96*1024**2)
+                      data = z.read(i)
+                      need(len(data)==i.file_size)
+                      refusal = script_profile(i,wheel,data)
+                      if refusal:
+                          refusals.append(refusal)
+              if refusals:
+                  raise RefusedScript(refusals)
+
+          def python_script(data,pin):
+              n,body,raw,installed = pin
+              need(data.startswith(HEADER) and len(data)==n+len(HEADER))
+              need(hashlib.sha256(data).hexdigest()==raw)
+              tail = data[len(HEADER):]
+              need(hashlib.sha256(tail).hexdigest()==body)
+              revised = BIN_HEADER+tail
+              need(len(revised)==n+len(BIN_HEADER) and hashlib.sha256(revised).hexdigest()==installed)
+              return revised
+
+          def fields(data):
+              value = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+              return ["sha256="+value,str(len(data))]
 
           def descriptor(i,wheel):
               name = i.filename
@@ -2949,15 +3079,15 @@ jobs:
                   need(stat.S_IFMT(mode) in (0,stat.S_IFREG))
               if script_member(wheel,name):
                   mark("scheme",wheel,name)
-                  need(not i.is_dir() and i.create_system==3 and stat.S_ISREG(mode))
-                  need(mode&0o7777==0o755 and 0<i.file_size<=96*1024**2)
+                  need(not i.is_dir() and 0<i.file_size<=96*1024**2)
               return parts,mode
 
           def scan_schemes(plan):
               # Already in the no-network container. Inspect only central directory entries;
               # no member bytes, side effects, package imports or conditional approvals.
               import zipfile
-              count = expanded = packed = refused = wanted = 0
+              count = expanded = packed = refused = 0
+              wanted = set()
               pairs = []
               layouts = {"base":(set(),set()),"extras":(set(),set())}
               need(len(plan)==81)
@@ -2981,7 +3111,8 @@ jobs:
                           mark("collision",wheel,i.filename)
                           reserve(layouts[p.parent.name],parts,i.is_dir())
                           if script_member(wheel,i.filename):
-                              wanted += 1
+                              need((wheel,i.filename) not in wanted)
+                              wanted.add((wheel,i.filename))
                           elif any(t.casefold().endswith(".data") for t in parts):
                               refused += 1
                               if len(pairs)<8:
@@ -2989,21 +3120,32 @@ jobs:
               need(packed==94959613 and count<=40000)
               if refused:
                   raise RefusedScheme(refused,pairs)
-              need(wanted==1)
+              need(wanted==set(SCRIPTS) and len(wanted)==6)
 
-          def spread_record(source):
-              # Called only after the complete original RECORD has authenticated every file.
+          def spread_record(source,edits):
+              # The original RECORD was already checked against every original file.
               import csv, io
               def rows(data):
                   return list(csv.reader(io.StringIO(data.decode("utf-8"),newline=""),strict=True))
               before = rows(source)
-              key = AST_MEMBER.encode("ascii")
-              rel = AST_REL.encode("ascii")
-              need(source.count(key)==1 and rel not in source)
-              need(sum(r[0]==AST_MEMBER for r in before)==1 and not any(r[0]==AST_REL for r in before))
-              patched = source.replace(key,rel,1)
-              expected = [[AST_REL,*r[1:]] if r[0]==AST_MEMBER else r for r in before]
-              need(rows(patched)==expected and patched.replace(rel,key,1)==source)
+              need(len(edits) in (1,2) and all(len(r)==3 for r in before))
+              patched = source
+              reverse = []
+              for key,(old,rel,new) in edits.items():
+                  row, = [r for r in before if r[0]==key]
+                  need(row[1:]==old and not any(r[0]==rel for r in before))
+                  a = ",".join(row).encode("ascii")
+                  b = ",".join([rel,*new]).encode("ascii")
+                  need(patched.count(a)==1 and b not in patched)
+                  patched = patched.replace(a,b,1)
+                  reverse.append((a,b))
+              expected = [[edits[r[0]][1],*edits[r[0]][2]] if r[0] in edits else r for r in before]
+              need(rows(patched)==expected)
+              restored = patched
+              for a,b in reversed(reverse):
+                  need(restored.count(b)==1)
+                  restored = restored.replace(b,a,1)
+              need(restored==source)
               return patched
 
           PY
@@ -3041,10 +3183,15 @@ jobs:
                   plan[file] = ((k,v),h,int(size))
               need(len(plan)==81)
               scan_schemes(plan)
-              script = sdk/"bin/ast-grep"
+              check_scripts(plan)
               site = groups[0][1]
-              need(os.path.relpath(script,site)==AST_REL)
-              source_record = patched_record = None
+              bindir = sdk/"bin"
+              scripts,revised = {},{}
+              for key,(_,leaf,pin) in SCRIPTS.items():
+                  need(leaf==P(leaf).name and leaf not in ("",".","..") and key[1].endswith("/scripts/"+leaf))
+                  scripts[key] = bindir/leaf
+                  need(os.path.relpath(scripts[key],site)=="../../../bin/"+leaf)
+              need(len({p.name.casefold() for p in scripts.values()})==6)
               total = packed = count = 0
               versions, paths, installed, batches = [], set(), {}, []
               protected = {n.casefold() for n in sys.stdlib_module_names}|{"__hello__","__phello__","scripts"}
@@ -3077,7 +3224,7 @@ jobs:
                       need(len(fn) in (5,6) and (norm(fn[0]),fn[1])==kver)
                       dist = fn[0]+"-"+fn[1]+".dist-info"
                       with zipfile.ZipFile(p) as z:
-                          actual, written, approved = {}, set(), {}
+                          actual, written, approved, routed = {}, set(), {}, {}
                           batches.append((p,dest,wheel,approved))
                           need(len(z.infolist())+count<=40000)
                           for i in z.infolist():
@@ -3110,15 +3257,18 @@ jobs:
                                   continue
                               need(stat.S_IFMT(mode) in (0,stat.S_IFREG) and name.casefold() not in paths)
                               paths.add(name.casefold())
-                              out = script if spread else dest/name
+                              out = scripts[wheel,name] if spread else dest/name
                               mark("member",wheel,name)
-                              need(out not in installed and (out==script if spread else out.is_relative_to(dest)))
+                              need(out not in installed and (out.parent==bindir if spread else out.is_relative_to(dest)))
                               b = z.read(i)
                               need(len(b)==i.file_size)
                               if label=="extras":
                                   need(not b.startswith(b"\x7fELF") and not name.endswith((".so",".pyd",".dll",".dylib")))
                               if spread:
-                                  need(label=="base" and dest==site and b.startswith(b"\x7fELF"))
+                                  need(label=="base" and dest==site and script_profile(i,wheel,b) is None)
+                                  pin = SCRIPTS[wheel,name][2]
+                                  need((pin is None)==(wheel==AST))
+                                  routed[name] = (fields(b),None if pin is None else b)
                               wheel_elf(P(name),b,wheel)
                               approved[name] = 0o555 if mode&0o111 else 0o444
                               h = hashlib.sha256(b).digest()
@@ -3148,26 +3298,43 @@ jobs:
                               for k,h,size in csv.reader(f,strict=True):
                                   need(actual.pop(k)==[h,size])
                           need(not actual)
-                          if wheel==AST_WHEEL:
-                              need(record==AST_RECORD and dest==site and script in installed)
-                              need(source_record is None and z.getinfo(record).file_size<=2*1024**2)
-                              source_record = installed[dest/record]
+                          if wheel in SCRIPT_WHEELS:
+                              need(record==SCRIPT_WHEELS[wheel][3] and dest==site)
+                              need(set(routed)=={n for w,n in SCRIPTS if w==wheel})
+                              edits = {}
+                              for name,(old,data) in routed.items():
+                                  out = scripts[wheel,name]
+                                  need(out in installed and out not in revised)
+                                  new = old
+                                  if data is not None:
+                                      changed = python_script(data,SCRIPTS[wheel,name][2])
+                                      revised[out] = (installed[out],changed)
+                                      installed[out] = hashlib.sha256(changed).hexdigest()
+                                      new = fields(changed)
+                                  edits[name] = (old,"../../../bin/"+out.name,new)
+                              need(z.getinfo(record).file_size<=2*1024**2 and dest/record not in revised)
                               original = z.read(record)
-                              need(hashlib.sha256(original).hexdigest()==source_record)
-                              patched_record = spread_record(original)
-                              installed[dest/record] = hashlib.sha256(patched_record).hexdigest()
+                              need(hashlib.sha256(original).hexdigest()==installed[dest/record])
+                              patched = spread_record(original,edits)
+                              revised[dest/record] = (installed[dest/record],patched)
+                              installed[dest/record] = hashlib.sha256(patched).hexdigest()
+                          else:
+                              need(not routed)
                   mark("wheel-plan")
                   need(not hashes)
               need(not plan and packed==94959613)
               need(not set(dict(versions[0])) & set(dict(versions[1])))
-              need(source_record and patched_record and script in installed)
+              need(all(p in installed for p in scripts.values()))
+              expected = {site/data[3] for data in SCRIPT_WHEELS.values()}|{p for k,p in scripts.items() if k[0]!=AST}
+              need(set(revised)==expected and len(expected)==8)
               mark("venv")
               quiet(sys.executable,"-IB","-m","venv","--without-pip","--copies",sdk)
               need(py.resolve(strict=True)==py and sha(py)==sha(P("/usr/bin/python3.12")))
-              mark("collision",AST_WHEEL,AST_MEMBER)
-              bindir = sdk/"bin"
-              need(bindir.resolve(strict=True)==bindir and bindir.is_dir() and not os.path.lexists(script))
-              need(not any(q.name.casefold()==script.name for q in bindir.iterdir()))
+              need(bindir.resolve(strict=True)==bindir and bindir.is_dir())
+              existing = {q.name.casefold() for q in bindir.iterdir()}
+              for (wheel,name),out in scripts.items():
+                  mark("collision",wheel,name)
+                  need(out.name.casefold() not in existing and not os.path.lexists(out))
               extra.mkdir(mode=0o700)
               for _,dest,*_ in groups:
                   need(dest.resolve(strict=True)==dest and not list(dest.iterdir()))
@@ -3179,7 +3346,7 @@ jobs:
                       for name,mode in approved.items():
                           mark("extract",wheel,name)
                           spread = script_member(wheel,name)
-                          out = script if spread else dest/name
+                          out = scripts[wheel,name] if spread else dest/name
                           need(out.resolve(strict=False)==out)
                           if spread:
                               need(dest==site and mode==0o555 and not os.path.lexists(out))
@@ -3188,9 +3355,10 @@ jobs:
                               continue
                           out.parent.mkdir(parents=True,exist_ok=True)
                           b = z.read(name)
-                          if wheel==AST_WHEEL and name==AST_RECORD:
-                              need(hashlib.sha256(b).hexdigest()==source_record)
-                              b = patched_record
+                          if out in revised:
+                              digest,changed = revised[out]
+                              need(hashlib.sha256(b).hexdigest()==digest)
+                              b = changed
                           need(hashlib.sha256(b).hexdigest()==installed[out])
                           with out.open("xb") as f:
                               need(f.write(b)==len(b))
@@ -3198,9 +3366,12 @@ jobs:
               mark("installed")
               for p,h in installed.items():
                   need(p==p.resolve(strict=True) and p.stat().st_nlink==1 and sha(p)==h)
-              mark("record",AST_WHEEL,AST_MEMBER)
-              need(script.stat().st_mode&0o7777==0o555 and stat.S_ISREG(script.lstat().st_mode))
-              need((site/AST_RECORD).read_bytes()==patched_record and not os.path.lexists(site/AST_MEMBER))
+              for (wheel,name),p in scripts.items():
+                  mark("record",wheel,name)
+                  need(p.stat().st_mode&0o7777==0o555 and stat.S_ISREG(p.lstat().st_mode))
+                  need(not os.path.lexists(site/name))
+              for p,(_,changed) in revised.items():
+                  need(p.read_bytes()==changed)
               mark("sdk")
               check = r'''
           import importlib.metadata as md, importlib.util as iu, json, re, runpy, sys
@@ -3303,6 +3474,9 @@ jobs:
 
           try:
               launch()
+          except RefusedScript as denied:
+              print("stop:script:denied:"+";".join(denied.args[0]),flush=True)
+              sys.exit(2)
           except RefusedScheme as denied:
               total,pairs = denied.args
               print("stop:scheme:denied:"+str(total)+"".join(":"+h+":"+k for h,k in pairs),flush=True)
@@ -3537,12 +3711,12 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          5fcd39328d7fe5da3336c57c284a8677074bb50862eec780053b4e1e35317b41  image.py
+          eed89f00e2c16e4727c7be5f0251f32c3f783a082a093ed5d3aeff7889d9c2cb  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
-          32396f94801005c96c4a1fe7f7a26c42d5c07fddbe8cf7030e3ff53a15cf0bbf  main.py
+          07b5f0794d9379d76085c427e878babfd5b805fa4bc8f67776a83e7e3a434da4  main.py
           da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468  wheels.py
           d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b  proxy.py
-          909482c9a3278e8828f752ba0638e1849fde6e3411d8c162a41279b94ecf74ad  launch.py
+          024b017ff84caf4962f86421df3799b93877f972b75a115ee1917d42fe113021  launch.py
           736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6  sanitizer.py
           SHA
           )
