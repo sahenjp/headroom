@@ -149,6 +149,56 @@ a complete parser or provider certification. Contracts adapted from
 and [utils.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/utils.py),
 © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
+## Preview an explicit transform pipeline
+
+`headroom_pipeline.TransformPipeline` is a standard-library, offline subset of
+the SDK's [explicit transform API](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/transforms/pipeline.py).
+It is **not** the default pipeline. Inspect synthetic or redacted messages
+without loading a model, logging prompts, or registering extensions.
+
+```python
+from headroom_analysis import CacheAligner, CacheAlignerConfig
+from headroom_context import HeadroomConfig
+from headroom_pipeline import ToolJsonMinifier, TransformPipeline
+
+pipe = TransformPipeline(
+    HeadroomConfig(discover_pipeline_extensions=False, generate_diff_artifact=True),
+    transforms=[CacheAligner(CacheAlignerConfig(enabled=True)), ToolJsonMinifier()],
+)
+messages = [
+    {"role": "system", "content": "Summarize the rows."},
+    {"role": "tool", "tool_call_id": "rows", "content": '[ { "n" : 1 }, { "n" : 2 } ]'},
+]
+preview = pipe.simulate(messages, "local-character-v046", model_limit=8000,
+                        tool_call_ids=("rows",), frozen_message_count=1)
+print(preview.diff_artifact.total_tokens_saved)
+```
+
+- Use `apply(..., record_metrics=False)` for the same detached result.
+  Supply a positive `model_limit`; it does not enforce truncation. The only
+  label uses the SDK's fixed four-character counter, **not** a billing or
+  context guarantee. Only the diff option, detector switch and explicit
+  stage order matter. There is no implicit router, tool discovery, external
+  callback, provider, circuit breaker, metric store or telemetry.
+- Provide up to 2,048 plain role/content text messages (128 KiB each,
+  512 KiB total). Tool messages also require unique short ASCII IDs and
+  may include a boolean `is_error`. Only select IDs whose content represents
+  JSON **data**. Never select signed or byte-sensitive tool output. Each call
+  starts with no selected IDs. User text, frozen prefixes, errors and
+  unselected tools remain untouched.
+- `ToolJsonMinifier` is a **custom** stage, not SmartCrusher. It removes
+  only insignificant JSON whitespace in complete objects and arrays, and
+  only for a lower estimated count. It preserves numeric lexemes and string
+  escapes. It leaves duplicate keys, numeric overflows and unpaired
+  surrogate escapes alone even when the SDK native minifier accepts them.
+- The detector returns markers and warnings without logging. The pipeline
+  aggregates timings, optional per-stage diffs and, for savings above 100
+  tokens, waste signals from the original text up to
+  `waste_signal_token_limit` (default and maximum 100,000 tokens).
+  Paired tests use the SDK's real pipeline, detector and character counter
+  with a test-only custom stage backed by `headroom._core.minify_json`.
+  They check timing keys and linkage, not equal wall-clock durations.
+
 ## Preview provider cache policies locally
 
 `headroom_cache_policy.py` and `headroom_google_cache.py` use only the
@@ -731,14 +781,15 @@ every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c8
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
 compression, simulation, metric queries, shared-context, counter, scoring, hook,
-cache-detector, cache-policy and exact response replay methods.
+cache-detector, cache-policy, explicit pipeline and exact response replay methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-46 have partial support (including five counter/waste APIs, six local
+47 have partial support (including five counter/waste APIs, six local
 scoring interfaces, seven hook/lifecycle exports, nine parser, cache
 and diagnostic interfaces, two configuration records, eleven cache-policy
-exports and two exact response replay interfaces), and 36 are absent.
+exports, two exact response replay interfaces and the explicit pipeline),
+and 35 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

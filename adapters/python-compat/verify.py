@@ -920,7 +920,7 @@ class ReferenceTests(unittest.TestCase):
         client = next(e for e in report["exports"] if e["name"] == "HeadroomClient")
         self.assertEqual(client["status"], "partial")
         self.assertTrue({"get_stats", "get_metrics", "get_summary"} <= client["methods"].keys())
-        for name, count in (("SemanticCache", 5), ("SemanticCacheLayer", 3)):
+        for name, count in (("SemanticCache", 5), ("SemanticCacheLayer", 3), ("TransformPipeline", 2)):
             entry = next(e for e in report["exports"] if e["name"] == name)
             self.assertEqual(entry["status"], "partial")
             self.assertEqual(len(entry["methods"]), count)
@@ -1017,6 +1017,7 @@ if __name__ == "__main__":
         from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
         from verify_metric_history import HistoryTests, PairedHistoryTests
+        from verify_pipeline import PairedPipelineTests, PipelineTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
         from verify_semantic_cache import PairedSemanticTests, SemanticTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
@@ -1027,6 +1028,7 @@ if __name__ == "__main__":
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HistoryTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PipelineTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SemanticTests))
         if len(sys.argv) == 3:
@@ -1045,6 +1047,7 @@ if __name__ == "__main__":
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHistoryTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedPipelineTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedRelevanceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedSemanticTests))
 

@@ -596,14 +596,7 @@ fn retrieve_tool(ctx: &McpContext, hash: &str) -> String {
     // ask the shared proxy store before reporting a miss.
     if !ctx.proxy_url.trim().is_empty() {
         match fetch_original_from_proxy(&ctx.proxy_url, &normalized) {
-            Some(ProxyFetch::Found(original)) => {
-                return json!({
-                    "hash": normalized,
-                    "source": "proxy",
-                    "original_content": original,
-                })
-                .to_string();
-            }
+            Some(ProxyFetch::Found(hit)) => return hit.render(&normalized),
             Some(ProxyFetch::Expired) => {
                 return json!({
                     "error": EXPIRED_GUIDANCE_MESSAGE,
@@ -624,10 +617,88 @@ fn retrieve_tool(ctx: &McpContext, hash: &str) -> String {
     .to_string()
 }
 
+// The v0.46.0 CCR proxy returns five public fields in addition to the
+// original. Select them individually, never flatten the upstream object.
+// Outer None means absent/invalid; inner None is an explicit nullable value.
+#[derive(Default, serde::Serialize)]
+struct ProxyHit {
+    original_content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_item_count: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compressed_item_count: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_name: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retrieval_count: Option<i64>,
+}
+
+impl ProxyHit {
+    fn select_metadata(&mut self, object: &Value, hash: &str) {
+        // Preserve legacy string/alias hits, but never enrich an ambiguous
+        // response, a different hash or a body that also claims an error.
+        if object.get("hash").and_then(Value::as_str) != Some(hash)
+            || !object["original_content"].is_string()
+            || object.get("original").is_some()
+            || object.get("error").is_some()
+            || object
+                .get("found")
+                .is_some_and(|v| v.as_bool() != Some(true))
+            || object
+                .get("status")
+                .is_some_and(|v| v.as_str() != Some("found"))
+        {
+            return;
+        }
+        let count = |key: &str| object.get(key)?.as_i64().filter(|n| *n >= 0);
+        let items = |key: &str| {
+            if object.get(key).is_some_and(Value::is_null) {
+                Some(None)
+            } else {
+                count(key).map(Some)
+            }
+        };
+        self.original_tokens = count("original_tokens");
+        self.original_item_count = items("original_item_count");
+        self.compressed_item_count = items("compressed_item_count");
+        self.retrieval_count = count("retrieval_count");
+        self.tool_name = match object.get("tool_name") {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(name))
+                if (1..=128).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+            {
+                Some(Some(name.clone()))
+            }
+            _ => None,
+        };
+    }
+
+    fn render(self, hash: &str) -> String {
+        #[derive(serde::Serialize)]
+        struct Reply<'a> {
+            hash: &'a str,
+            source: &'static str,
+            #[serde(flatten)]
+            hit: ProxyHit,
+        }
+        serde_json::to_string(&Reply {
+            hash,
+            source: "proxy",
+            hit: self,
+        })
+        .expect("proxy hit contains only typed JSON fields")
+    }
+}
+
 /// Outcome of the proxy retrieval fallback (`{proxy}/v1/retrieve/{hash}`).
 enum ProxyFetch {
     /// The proxy store had the original content.
-    Found(String),
+    Found(ProxyHit),
     /// The proxy stored it once but it aged out of its TTL (#258).
     Expired,
 }
@@ -646,6 +717,7 @@ const PROXY_FETCH_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 /// unrecognised response — the caller fails open to the miss message.
 fn fetch_original_from_proxy(base_url: &str, hash: &str) -> Option<ProxyFetch> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let hash = hash.to_owned();
     let url = format!("{}/v1/retrieve/{hash}", base_url.trim_end_matches('/'));
     let spawned = std::thread::Builder::new()
         .name("headroom-mcp-proxy-fetch".to_string())
@@ -675,7 +747,7 @@ fn fetch_original_from_proxy(base_url: &str, hash: &str) -> Option<ProxyFetch> {
                         return None;
                     }
                     let body = response.text().await.ok()?;
-                    parse_proxy_body(&body)
+                    parse_proxy_body(&body, &hash)
                 })
             })();
             let _ = tx.send(fetch);
@@ -691,12 +763,15 @@ fn fetch_original_from_proxy(base_url: &str, hash: &str) -> Option<ProxyFetch> {
 /// bare JSON string body) is a hit, `"status": "expired"` is the aged-out
 /// case, anything else is a miss. Mirrors the contract of the headroom-proxy
 /// `/v1/retrieve/{hash}` endpoint.
-fn parse_proxy_body(body: &str) -> Option<ProxyFetch> {
-    // Bare JSON string: the body is the original content itself.
-    if let Ok(Value::String(original)) = serde_json::from_str::<Value>(body) {
-        return Some(ProxyFetch::Found(original));
-    }
+fn parse_proxy_body(body: &str, hash: &str) -> Option<ProxyFetch> {
     let value: Value = serde_json::from_str(body).ok()?;
+    // Bare JSON string: the body is the original content itself.
+    if let Value::String(original_content) = value {
+        return Some(ProxyFetch::Found(ProxyHit {
+            original_content,
+            ..Default::default()
+        }));
+    }
     if value.get("status").and_then(Value::as_str) == Some("expired") {
         return Some(ProxyFetch::Expired);
     }
@@ -707,7 +782,12 @@ fn parse_proxy_body(body: &str) -> Option<ProxyFetch> {
         .get("original_content")
         .or_else(|| value.get("original"))
         .and_then(Value::as_str)?;
-    Some(ProxyFetch::Found(original.to_string()))
+    let mut hit = ProxyHit {
+        original_content: original.to_owned(),
+        ..Default::default()
+    };
+    hit.select_metadata(&value, hash);
+    Some(ProxyFetch::Found(hit))
 }
 
 fn stats_tool(ctx: &McpContext) -> String {
@@ -1321,6 +1401,7 @@ mod tests {
 
     /// Hash the mock proxy answers with 200 + content; others get 404/410.
     const PROXY_FOUND_HASH: &str = "111111111111111111111111";
+    const PROXY_METADATA_HASH: &str = "0123456789ab";
     const PROXY_EXPIRED_HASH: &str = "222222222222222222222222";
 
     #[derive(Default)]
@@ -1345,6 +1426,16 @@ mod tests {
             (
                 StatusCode::OK,
                 json!({"found": true, "status": "found", "hash": hash, "original_content": "remote original payload"}),
+            )
+        } else if hash == PROXY_METADATA_HASH {
+            (
+                StatusCode::OK,
+                json!({
+                    "hash":hash, "source":"untrusted", "original_content":"fixture 雪\n",
+                    "original_tokens":17, "original_item_count":15, "compressed_item_count":2,
+                    "tool_name":"fixture-table", "retrieval_count":3,
+                    "query_context":"private", "diagnostics":{"other":"private"},
+                }),
             )
         } else if hash == PROXY_EXPIRED_HASH {
             (
@@ -1399,6 +1490,100 @@ mod tests {
             proxy_url: base.to_string(),
             ..test_context()
         }
+    }
+
+    // Equivalent to the public object returned through the v0.46.0
+    // headroom_retrieve callback. The proxy may also send private fields.
+    #[test]
+    fn retrieve_proxy_metadata_survives_mcp_dispatch_once() {
+        let _env = env_guard();
+        let _token = EnvVarGuard::set("HEADROOM_PROXY_TOKEN", "");
+        let (base, state) = spawn_mock_proxy();
+        let ctx = context_with_proxy(&base);
+        let params = json!({"name":"headroom_retrieve","arguments":{"hash":PROXY_METADATA_HASH}});
+        let response = dispatch(&ctx, &request(1, "tools/call", params))
+            .result
+            .unwrap();
+        assert_eq!(response["isError"], false);
+        assert_eq!(
+            parse(response["content"][0]["text"].as_str().unwrap()),
+            json!({
+                "hash":PROXY_METADATA_HASH, "source":"proxy", "original_content":"fixture 雪\n",
+                "original_tokens":17, "original_item_count":15, "compressed_item_count":2,
+                "tool_name":"fixture-table", "retrieval_count":3,
+            })
+        );
+        let seen = state.auth_headers.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].is_empty());
+    }
+
+    fn proxy_result(reply: Value) -> Value {
+        match parse_proxy_body(&reply.to_string(), PROXY_METADATA_HASH) {
+            Some(ProxyFetch::Found(hit)) => parse(&hit.render(PROXY_METADATA_HASH)),
+            _ => panic!("expected a synthetic proxy hit"),
+        }
+    }
+
+    #[test]
+    fn retrieve_proxy_metadata_distinguishes_null_zero_and_omission() {
+        let canonical = json!({
+            "hash":PROXY_METADATA_HASH, "original_content":"exact", "found":true, "status":"found",
+            "original_tokens":0, "original_item_count":null, "compressed_item_count":null,
+            "tool_name":null, "retrieval_count":0,
+        });
+        assert_eq!(
+            proxy_result(canonical),
+            json!({
+                "hash":PROXY_METADATA_HASH, "source":"proxy", "original_content":"exact",
+                "original_tokens":0, "original_item_count":null, "compressed_item_count":null,
+                "tool_name":null, "retrieval_count":0,
+            })
+        );
+        let minimal =
+            json!({"hash":PROXY_METADATA_HASH,"source":"proxy","original_content":"exact"});
+        for body in [
+            json!("exact"),
+            json!({"original":"exact","hash":PROXY_METADATA_HASH,"original_tokens":9}),
+            json!({"original_content":"exact","hash":PROXY_METADATA_HASH}),
+            json!({"original_content":"exact","original_tokens":9}),
+            json!({"original_content":"exact","hash":PROXY_FOUND_HASH,"original_tokens":9}),
+            json!({"original_content":"exact","hash":PROXY_METADATA_HASH,"error":"private","original_tokens":9}),
+            json!({"original_content":"exact","hash":PROXY_METADATA_HASH,"original":"other","original_tokens":9}),
+            json!({"original_content":"exact","hash":PROXY_METADATA_HASH,"status":"miss","original_tokens":9}),
+        ] {
+            assert_eq!(proxy_result(body), minimal);
+        }
+    }
+
+    #[test]
+    fn retrieve_proxy_metadata_filters_bad_fields_independently() {
+        for name in [
+            json!("line\nbreak"),
+            json!("x".repeat(129)),
+            json!({"other":"private"}),
+            json!(true),
+        ] {
+            let body = json!({
+                "original_content":"exact","hash":PROXY_METADATA_HASH, "original_tokens":-1,
+                "original_item_count":1.5, "compressed_item_count":"2", "tool_name":name,
+                "retrieval_count":4, "extra":"private",
+            });
+            assert_eq!(
+                proxy_result(body),
+                json!({"hash":PROXY_METADATA_HASH,"source":"proxy","original_content":"exact","retrieval_count":4})
+            );
+        }
+        let name = "a".repeat(128);
+        assert_eq!(
+            proxy_result(json!({
+                "hash":PROXY_METADATA_HASH, "original_content":"ok", "original_tokens":null,
+                "original_item_count":false,"compressed_item_count":i64::MAX,"retrieval_count":u64::MAX,
+                "tool_name":name,
+            })),
+            json!({"hash":PROXY_METADATA_HASH,"source":"proxy","original_content":"ok",
+                   "compressed_item_count":i64::MAX,"tool_name":name})
+        );
     }
 
     #[test]
@@ -1487,19 +1672,21 @@ mod tests {
 
     #[test]
     fn parse_proxy_body_accepts_found_expired_and_string_forms() {
-        let found =
-            parse_proxy_body(r#"{"found": true, "status": "found", "original_content": "abc"}"#);
-        assert!(matches!(found, Some(ProxyFetch::Found(ref s)) if s == "abc"));
-        let alias = parse_proxy_body(r#"{"found": true, "original": "xyz"}"#);
-        assert!(matches!(alias, Some(ProxyFetch::Found(ref s)) if s == "xyz"));
-        let bare = parse_proxy_body(r#""plain string body""#);
-        assert!(matches!(bare, Some(ProxyFetch::Found(ref s)) if s == "plain string body"));
+        let parse_hit = |body: &str| parse_proxy_body(body, PROXY_FOUND_HASH);
+        let found = parse_hit(r#"{"found": true, "status": "found", "original_content": "abc"}"#);
+        assert!(matches!(found, Some(ProxyFetch::Found(ref s)) if s.original_content == "abc"));
+        let alias = parse_hit(r#"{"found": true, "original": "xyz"}"#);
+        assert!(matches!(alias, Some(ProxyFetch::Found(ref s)) if s.original_content == "xyz"));
+        let bare = parse_hit(r#""plain string body""#);
+        assert!(
+            matches!(bare, Some(ProxyFetch::Found(ref s)) if s.original_content == "plain string body")
+        );
         assert!(matches!(
-            parse_proxy_body(r#"{"status": "expired"}"#),
+            parse_hit(r#"{"status": "expired"}"#),
             Some(ProxyFetch::Expired)
         ));
-        assert!(parse_proxy_body(r#"{"found": false, "status": "miss"}"#).is_none());
-        assert!(parse_proxy_body("not json at all").is_none());
+        assert!(parse_hit(r#"{"found": false, "status": "miss"}"#).is_none());
+        assert!(parse_hit("not json at all").is_none());
     }
 
     // ---- headroom_stats output (#102) ----
