@@ -136,7 +136,13 @@ fn prompt(reader: impl Read) -> Result<String> {
     Ok(text)
 }
 
+#[path = "acceptance_cli.rs"]
+mod acceptance;
+
 pub(super) async fn run(args: &[String]) -> Result<()> {
+    if args.get(1).is_some_and(|s| s == "acceptance") {
+        return acceptance::run(args).await;
+    }
     #[cfg(feature = "copilot-sdk")]
     if let [provider, action, package] = args {
         if provider == "copilot" && action == "verify-runtime" {

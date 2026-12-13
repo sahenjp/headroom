@@ -9,8 +9,10 @@ terminal, never stdout or stderr. Do not share them or record the terminal.
 
 No sign-in or runtime download occurs at build time. **Only
 `--allow-inference` can send a prompt; each request may consume plan
-usage or credits.** One-shot commands read up to 1 MiB of reviewed UTF-8
-from stdin and print one JSON object with a `text` field. Errors are
+usage or credits.** Ordinary one-shot commands read up to 1 MiB of reviewed UTF-8
+from stdin and print one JSON object with a `text` field. The separate
+[operator acceptance command](#operator-acceptance-offline-unless-explicitly-approved)
+uses a fixed prompt and reports only a receipt. Errors are
 deliberately generic. Never retry an ambiguous failure without checking
 provider usage first.
 
@@ -93,6 +95,64 @@ tools and permission approvals are disabled. Runtime state is isolated
 in a temporary directory removed on normal exit; this is not an OS sandbox.
 The local grant is dropped, not remotely revoked: review or revoke GitHub
 App access in GitHub Settings. No persisted login or session resumption.
+
+## Operator acceptance: offline unless explicitly approved
+
+A mock, a local profile and a verified archive do **not** establish
+provider entitlement. Use this check only on your own trusted terminal,
+never in CI or on somebody else's account. It does not provision apps,
+register profiles, read ambient keys or accept arbitrary prompts.
+
+1. **Check locally.** Use the binary built above and an existing protected
+   profile or the pinned GitHub package. Set `model` to the exact low-cost
+   text model approved for this test; no `auto`, placeholder or URL.
+   Choose one provider:
+
+   ```sh
+   "$auth" chatgpt acceptance "$profile" "$model"
+   "$auth" copilot acceptance "$app_client_id" "$package" "$model"
+   ```
+
+   A valid local check exits **nonzero** with `entitlement is UNVERIFIED`.
+   ChatGPT validates the existing profile and binds then closes a local
+   callback listener. Copilot checks the public client ID format and
+   verifies the archive without running it. No sign-in, model request or
+   app permission check is made. Fix local errors before proceeding.
+
+2. **Review access and cost separately.** Confirm the selected account,
+   app registration, organization approval, entitlement and permitted
+   model with the operator. The ChatGPT request is limited to
+   `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`.
+   GitHub requires your dedicated App with only the necessary Copilot
+   permission and expiring grants. Its device request asks only for
+   `offline_access`. An empty returned scope cannot prove the GitHub App's
+   permissions. Decline any unexpected permissions.
+
+3. **Only after approval**, run one command for the selected provider:
+
+   ```sh
+   "$auth" chatgpt acceptance --approved-app --allow-inference "$profile" "$model"
+   "$auth" copilot acceptance --approved-app --allow-inference "$app_client_id" "$package" "$model"
+   ```
+
+   Both flags and the fresh phrase from the private terminal are required.
+   A wrong phrase or a reply after two minutes cancels before sign-in.
+   Complete the provider approval yourself. The one request asks
+   `Reply with exactly HEADROOM_OK and nothing else.` This may consume
+   plan usage or credits; a short prompt is **not a price cap**.
+
+4. **Require exit 0** and a receipt with `one_canary: passed`. The check
+   accepts only the exact answer. It does not print the answer, account,
+   app ID, model, credentials or provider diagnostics in the receipt.
+   ChatGPT also requires `cleanup: revocation_confirmed`; if revocation
+   fails, disconnect the app in ChatGPT Settings. Copilot reports
+   `cleanup: local_only`; review and revoke GitHub App access in GitHub
+   Settings when finished. Do not retry a failure without checking usage.
+
+This tests one model and one direct text turn, not every subscription,
+streaming mode or tool. For offline regression only, run
+`cargo test --locked --offline acceptance` (add `--features copilot-sdk`
+for SDK cases). No real account is required for those tests.
 
 ## Use with `headroom proxy`
 

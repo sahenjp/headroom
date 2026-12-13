@@ -3,6 +3,8 @@
 //! and crates/headroom-proxy/tests/integration_stats.rs.
 use super::*;
 
+mod signed;
+
 fn frame(kind: &str, data: Value) -> Vec<u8> {
     encode(kind, data.to_string().as_bytes())
 }

@@ -222,10 +222,23 @@ changes are needed.
 * The translator supports text, ordered tool calls and results, base64
   PNG/JPEG/GIF/WebP user images, tool choices, and ephemeral cache markers
   on system, text, tool and result blocks. Consecutive parallel results
-  precede sibling content. It does not fetch URLs or S3 objects. Use
-  native Invoke for extended thinking; unsupported Converse content is
-  rejected rather than silently dropped. Tool choice `none` omits tools;
-  requests that also need prior tool history are rejected.
+  precede sibling content. It does not fetch URLs or S3 objects. Tool choice
+  `none` omits tools; requests that also need prior tool history are rejected.
+* For explicit `thinking` requests, the [v0.46.0 signed-block contract](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/tests/test_litellm_thinking_fidelity.py)
+  is supported for a narrow set of Claude 4.5 and 4.6 system model IDs in
+  the pinned LiteLLM 1.101.3 catalog. Use `{"type":"enabled","budget_tokens":1024}`
+  with a budget of at least 1,024 and below `max_tokens`, or
+  `{"type":"adaptive"}` on 4.6. Do not combine these with sampling controls,
+  forced tool choice, display overrides or opaque profile ARNs. This does
+  not expand the existing model allowlist or choose a different target.
+* A signed assistant block must be first, at most one per turn. The adapter
+  preserves the supplied strings and leaves cryptographic verification
+  to the provider. Limits per block are 1 MiB
+  of text and 64 KiB of printable non-space ASCII signature. A streamed
+  block is buffered until closed; unsigned provider output is suppressed.
+  Replaying an unsigned block, a redacted block, or a document is rejected
+  before inference. The pinned Messages conversion does not preserve
+  documents or round-trip redacted data through Converse.
 * SSE converts the final AWS metadata frame to a single terminal
   `message_delta` and `message_stop`. The initial usage is zero until that
   frame arrives. Partial tool arguments are emitted as `input_json_delta`

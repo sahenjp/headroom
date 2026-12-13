@@ -94,9 +94,6 @@ impl Invocation {
             // Match v0.46.0's Bedrock filter for oversized MCP connector names.
             tools.retain(|t| t["name"].as_str().is_some_and(|n| n.chars().count() <= 64));
         }
-        // Only the Invoke fields survive: no model, stream flag, endpoint,
-        // first-party context_management, caller version or beta flags.
-        metadata::invoke_fields(fields);
         Ok(Self {
             model,
             stream,
@@ -117,6 +114,12 @@ async fn send(
         (Wire::Converse, true) => "converse-stream",
     };
     let url = signer.destination(&target.id, action, None)?;
+    // Only the generated Converse payload can opt in to signed content.
+    let signed = target.wire == Wire::Converse
+        && call
+            .body
+            .pointer("/additionalModelRequestFields/thinking")
+            .is_some();
     let body = Bytes::from(serde_json::to_vec(&call.body).map_err(|_| BAD)?);
     if body.len() > MAX_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -157,7 +160,7 @@ async fn send(
             mode,
             false,
             signer.stats.clone(),
-            Some(MessageStream::new(call.model, target.wire)),
+            Some(MessageStream::new(call.model, target.wire, signed)),
         );
         return Ok((
             [
@@ -180,7 +183,7 @@ async fn send(
     }
     let mut message: Value = serde_json::from_slice(&bytes).map_err(|_| UPSTREAM)?;
     if target.wire == Wire::Converse {
-        message = converse::response(&message).ok_or(UPSTREAM)?;
+        message = converse::response(&message, signed).ok_or(UPSTREAM)?;
     }
     normalize_message(&mut message, &call.model).ok_or(UPSTREAM)?;
     signer.stats.record_json(Some(&message));
@@ -224,12 +227,20 @@ pub(super) async fn invoke(State(signer): State<Arc<Signer>>, request: Request) 
         Err(status) => return error(status),
     };
     if target.wire == Wire::Converse {
-        let Some(body) = converse::request(&call.body) else {
+        let Some(body) = converse::request(&call.body, &target.id) else {
             return error(BAD);
         };
         call.body = body;
-    } else if native_history(&mut call.body).is_none() {
-        return error(BAD);
+    } else {
+        // The native field filter removes display, whereas Converse must
+        // see the original config to reject unsupported combinations.
+        let Some(fields) = call.body.as_object_mut() else {
+            return error(BAD);
+        };
+        metadata::invoke_fields(fields);
+        if native_history(&mut call.body).is_none() {
+            return error(BAD);
+        }
     }
     // Bound time to a complete JSON response or to streaming headers. Once
     // streaming, the signed client's per-read timeout applies to the body.
@@ -370,14 +381,14 @@ pub(super) struct MessageStream {
 }
 
 impl MessageStream {
-    fn new(model: String, wire: Wire) -> Self {
+    fn new(model: String, wire: Wire, signed: bool) -> Self {
         Self {
             model,
             phase: Phase::Start,
             input: [0; 3],
             next_index: 0,
             saw_tool: false,
-            converse: (wire == Wire::Converse).then(converse::Stream::default),
+            converse: (wire == Wire::Converse).then(|| converse::Stream::new(signed)),
         }
     }
 
@@ -387,7 +398,7 @@ impl MessageStream {
 
     pub(super) fn translate(&mut self, kind: &str, event: Value) -> Option<Vec<Value>> {
         let events = match &mut self.converse {
-            Some(state) => state.events(kind, &event, &self.phase)?,
+            Some(state) => state.events(kind, &event, &self.phase, self.next_index)?,
             None if kind == "chunk" => vec![event],
             None => return None,
         };

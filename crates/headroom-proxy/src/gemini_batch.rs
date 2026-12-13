@@ -10,6 +10,9 @@ use headroom_core::ccr::{ccr_hash, contains_ccr_marker};
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 
+mod wire_046;
+pub(crate) use wire_046::Binding as Wire046;
+
 pub(crate) const RETRIEVE: &str = "headroom_retrieve";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 32;
@@ -117,10 +120,11 @@ pub(crate) fn carries_marker(wire: &str, hash: &str) -> bool {
 struct Replay {
     body: Value,
     allowed: HashMap<String, String>,
+    native: Option<wire_046::Recovery>,
 }
 
 impl Replay {
-    fn new(original: &Value, sent: &Value) -> Option<Self> {
+    fn new(original: &Value, sent: &Value, binding: Option<&Wire046>) -> Option<Self> {
         // Use the effective declarations (including siblings) that reached
         // Google, not tool names or a destination supplied in the result.
         let tools = sent["tools"].as_array()?;
@@ -135,11 +139,12 @@ impl Replay {
         }
         let before = original["contents"].as_array()?;
         let after = sent["contents"].as_array()?;
-        if before.len() != after.len() {
+        if before.len() != after.len() || (binding.is_some() && before.len() != 1) {
             return None;
         }
         let mut contents = Vec::new();
         let mut allowed = HashMap::new();
+        let mut native = None;
         for (a, b) in before.iter().zip(after) {
             if a.get("role") != b.get("role") {
                 return None;
@@ -151,7 +156,9 @@ impl Replay {
             };
             let source = text(a)?;
             let wire = text(b)?;
-            if source != wire {
+            if let Some(binding) = binding {
+                native = Some(binding.recovery(&source, &wire)?);
+            } else if source != wire {
                 let hash = ccr_hash(&source);
                 if contains_ccr_marker(&source) || !carries_marker(&wire, &hash) {
                     return None;
@@ -168,14 +175,18 @@ impl Replay {
                 body["systemInstruction"] = json!({"parts":[{"text":instruction}]});
             }
         }
-        Some(Self { body, allowed })
+        Some(Self {
+            body,
+            allowed,
+            native,
+        })
     }
 
     fn next_turn(&mut self, result: &Value) -> Option<Vec<u8>> {
         // One model turn may contain several parallel retrievals. Do not
         // intercept a mixed client-tool turn, or read anything from another row.
         let parts = only_candidate(result)?;
-        if parts.len() > 64 {
+        if parts.len() > 64 || self.native.as_ref().is_some_and(|n| !n.accepts(parts)) {
             return None;
         }
         let mut answers = Vec::new();
@@ -212,11 +223,16 @@ impl Replay {
                 return None;
             }
             let hash = call["args"]["hash"].as_str()?;
-            let original = self.allowed.get(hash)?;
-            // Separate native calls can legitimately ask for the same row
-            // hash. Preserve their positions and distinguish their call IDs.
-            // v0.46.0 CompressionStore defaults to zero for non-array inputs.
-            let count = serde_json::from_str::<Vec<Value>>(original).map_or(0, |v| v.len());
+            let (original, count) = if let Some(native) = &self.native {
+                // Only accepts() authorizes this one bound function call. The
+                // v0.46 SmartCrusher mirror leaves original_item_count unset
+                // (store default 0); do not change actual item accounting.
+                (&native.compact, 0)
+            } else {
+                let value = self.allowed.get(hash)?;
+                let count = serde_json::from_str::<Vec<Value>>(value).map_or(0, |v| v.len());
+                (value, count)
+            };
             let mut answer = json!({"name":RETRIEVE,"response":{
                 "hash":hash,"original_content":original,"original_item_count":count
             }});
@@ -396,10 +412,10 @@ where
     resolve(
         trusted_model,
         batch_name,
-        original,
-        forwarded,
+        (original, forwarded),
         &status,
         1,
+        None,
         send,
     )
     .await?
@@ -411,10 +427,10 @@ where
 pub(crate) async fn resolve<F, Fut>(
     trusted_model: &str,
     batch_name: &str,
-    original: &[u8],
-    forwarded: &[u8],
+    (original, forwarded): (&[u8], &[u8]),
     status: &Value,
     max_rounds: u8,
+    binding: Option<&Wire046>,
     mut send: F,
 ) -> Option<Completed>
 where
@@ -440,6 +456,9 @@ where
         return None;
     }
     let rows = status["response"]["responses"].as_array()?;
+    if binding.is_some_and(|b| rows.len() != 1 || !b.bound(original, forwarded)) {
+        return None;
+    }
     if rows.is_empty() || rows.len() > MAX_ROWS {
         return None;
     }
@@ -469,7 +488,7 @@ where
         {
             continue;
         }
-        let Some(mut replay) = Replay::new(source, effective) else {
+        let Some(mut replay) = Replay::new(source, effective, binding) else {
             continue;
         };
         let mut current = &row["response"];

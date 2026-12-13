@@ -4,6 +4,8 @@
 const HELP: &str = "\
 Usage: headroom-subscription-auth chatgpt register PROFILE
        headroom-subscription-auth chatgpt models PROFILE
+       headroom-subscription-auth chatgpt acceptance [--approved-app --allow-inference] PROFILE MODEL
+       headroom-subscription-auth copilot acceptance [--approved-app --allow-inference] APP_CLIENT_ID RUNTIME_TGZ MODEL
        headroom-subscription-auth chatgpt --allow-inference PROFILE MODEL
        headroom-subscription-auth chatgpt proxy --allow-inference PROFILE MODEL ATTEMPTS
        headroom-subscription-auth chatgpt proxy --live-sse --allow-inference PROFILE MODEL ATTEMPTS
@@ -14,7 +16,8 @@ Usage: headroom-subscription-auth chatgpt register PROFILE
 
 Unix only. Use a private terminal and an absolute profile path in a 0700 directory.
 Only registration metadata is saved. The Copilot command requires --features copilot-sdk.
-Inference sends UTF-8 stdin or local proxy requests (1 MiB max) and can consume
+Acceptance defaults to offline preflight (nonzero); a live check also needs private terminal consent.
+Inference sends a fixed canary, UTF-8 stdin or local proxy requests (1 MiB max) and can consume
 your subscription or credits. Proxy accepts 1 to 16 attempts over 15 minutes;
 each needs its own ticket from the private terminal. Never share these tickets.
 Live SSE is opt-in. Require response.completed for ChatGPT, stop and [DONE] for Copilot.

@@ -596,3 +596,7 @@ async fn proxy_never_returns_partial_failed_or_credential_bearing_sse() {
 #[cfg(unix)]
 #[path = "responses_live_tests.rs"]
 mod live;
+
+#[cfg(unix)]
+#[path = "acceptance_chatgpt_tests.rs"]
+mod acceptance;

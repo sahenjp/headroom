@@ -1,0 +1,18 @@
+[package]
+name = "headroom-text-046"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "Apache-2.0"
+description = "Opt-in, offline prose preview using the Headroom v0.46.0 Rust TextCrusher"
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+# v0.46.0 uses the dictionary and sentence constructors, not auto/LSTM.
+icu_segmenter = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }
+regex = "=1.13.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }

@@ -1,6 +1,6 @@
 //! Explicit fixed-origin mode; ordinary provider routing remains separate.
 use clap::Parser;
-use headroom_proxy::server::fixed_origin::FixedOrigin;
+use headroom_proxy::server::fixed_origin::{FixedOrigin, Interceptor};
 use std::{net::SocketAddr, time::Duration};
 
 #[derive(Parser)]
@@ -50,9 +50,42 @@ pub struct Options {
     /// Maximum HTTP body and WebSocket frame size. Hard ceiling: 128 MiB.
     #[arg(long, default_value = "100MB", value_parser = body_limit)]
     max_body_bytes: usize,
+    /// Intercept LLM JSON POSTs. Off mode still handles admission and cache metadata.
+    #[arg(long, env = "HEADROOM_PROXY_COMPRESSION", default_value_t = false)]
+    compression: bool,
+    /// Only the metadata-only off profile is implemented. No lossy or live-zone changes.
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_COMPRESSION_MODE",
+        value_enum,
+        default_value = "off"
+    )]
+    compression_mode: CompressionMode,
+    /// Optional tighter interceptor limit. Oversize selected bodies get HTTP 413.
+    #[arg(long, value_parser = body_limit)]
+    compression_max_body_bytes: Option<usize>,
+    /// Merge beta tokens only for explicitly named, credential-scoped sessions.
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_BETA_HEADER_STICKY",
+        value_enum,
+        default_value = "enabled"
+    )]
+    beta_header_sticky: Sticky,
     /// Maximum graceful shutdown drain time.
     #[arg(long, default_value = "30s", value_parser = duration)]
     graceful_shutdown_timeout: Duration,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CompressionMode {
+    Off,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Sticky {
+    Enabled,
+    Disabled,
 }
 
 fn duration(text: &str) -> Result<Duration, String> {
@@ -102,7 +135,17 @@ impl StableRollout {
 }
 
 impl Options {
+    fn interceptor(&self) -> Option<Interceptor> {
+        self.compression.then_some(match self.compression_mode {
+            CompressionMode::Off => Interceptor::Off {
+                max_body_bytes: self.compression_max_body_bytes,
+                beta_header_sticky: matches!(self.beta_header_sticky, Sticky::Enabled),
+            },
+        })
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
+        let interceptor = self.interceptor();
         let settings = FixedOrigin {
             listen: self.listen,
             stats: self.stats,
@@ -120,7 +163,7 @@ impl Options {
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
         settings
-            .run_with_response_request(shutdown(), self.enable_responses_streaming)
+            .run_with_interceptor(shutdown(), self.enable_responses_streaming, interceptor)
             .await?;
         Ok(())
     }
@@ -172,6 +215,37 @@ mod tests {
         ] {
             assert!(StableRollout::parse(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn metadata_only_requires_the_master_switch_and_rejects_live_zone() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                ["headroom-proxy", "--upstream", "http://127.0.0.1:8888"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let enabled = parse(&[
+            "--compression",
+            "--compression-mode",
+            "off",
+            "--compression-max-body-bytes",
+            "1KiB",
+            "--beta-header-sticky",
+            "disabled",
+        ])
+        .unwrap()
+        .interceptor();
+        assert!(matches!(
+            enabled,
+            Some(Interceptor::Off {
+                max_body_bytes: Some(1024),
+                beta_header_sticky: false
+            })
+        ));
+        assert!(parse(&["--compression", "--compression-mode", "live_zone"]).is_err());
+        assert!(parse(&["--compression", "--compression-max-body-bytes", "0B"]).is_err());
     }
 
     #[test]

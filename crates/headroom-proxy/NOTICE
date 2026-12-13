@@ -19,3 +19,11 @@ src/fixed_rollout.rs adapts the v0.46.0 rollout registry and provenance
 from crates/headroom-core/src/rollout.rs and crates/headroom-proxy/src/
 {config,health}.rs at the same revision (Apache-2.0). It reports only
 the stable fixed-origin profile, without feature activation or overrides.
+
+src/fixed_compression.rs adapts the v0.46.0 metadata-only interceptor,
+Anthropic model-id normalization, OpenAI key derivation, scoped beta
+header union and client classification from the same revision's
+crates/headroom-proxy/src/{proxy.rs,compression/mod.rs,cache_stabilization/
+{openai_cache_key,beta_sticky}.rs} and crates/headroom-core/src/auth_mode.rs
+(Apache-2.0). Changes preserve signed and ambiguous bytes, require explicit
+credential-scoped sessions and bound the local working set.

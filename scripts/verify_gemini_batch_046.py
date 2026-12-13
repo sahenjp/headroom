@@ -7,8 +7,9 @@ and the two wheels in gemini_batch_046_requirements.txt installed separately:
 
 Real v0.46 handlers and real Rust CLI; only the provider is simulated. Compare
 file-input forwarding, a successful continuation and the two post-restart
-polls. Does not compare the compression algorithm, file contents, routing
-middleware on the Python side or credentials (Python moves keys into queries).
+polls. Also compare the complete inline create and continuation JSON for
+the single 200-string profile. Not raw HTTP, other compression inputs, file
+contents, Python middleware or credentials (Python moves keys into queries).
 """
 
 import argparse
@@ -204,6 +205,7 @@ class Provider(BaseHTTPRequestHandler):
                                    row["contents"][0]["parts"][0]["text"])
                 check(marker, "missing marker")
                 server.keys[name] = marker.group(1)
+                server.creates.append(payload)
                 check(row["tools"][0]["functionDeclarations"][0]["name"] == "headroom_retrieve",
                       "no effective retrieval tool")
             server.created.append(name)
@@ -215,6 +217,7 @@ class Provider(BaseHTTPRequestHandler):
         check(isinstance(text, str) and json.loads(text) == json.loads(RECORDS),
               "wrong recovered records")
         server.exact = text == RECORDS
+        server.replay = payload
         server.calls.append("continue")
         return json.dumps(FINAL).encode()
 
@@ -294,14 +297,16 @@ def rust(args, stage, env, home, keys):
               "synthetic context or credentials persisted")
 
 
-def pair(args, python):
+def pair(args, python, *, wire=False):
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer((HOST, 0), Provider) as server:
         server.python = python
-        server.keys = {}
+        server.keys, server.creates = {}, []
         server.calls, server.created, server.errors = [], [], []
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         env = environment(home, server.server_port)
+        if wire:
+            env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "1"
         expected = ["create:file", "create:pending", "create:completed",
                     "poll:file", "poll:completed", "continue"]
         try:
@@ -319,7 +324,7 @@ def pair(args, python):
                 else:
                     rust(args, stage, env, home, server.keys)
                 check(not server.errors and server.calls == expected, "provider transcript mismatch")
-            return server.calls, server.keys, server.exact
+            return server.calls, server.keys, server.exact, server.creates, server.replay
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -342,12 +347,36 @@ def main():
     if not args.candidate:
         parser.error("missing --candidate")
     args.candidate = args.candidate.resolve(strict=True)
-    ref, ref_keys, ref_bytes = pair(args, True)
-    rust, rust_keys, rust_bytes = pair(args, False)
-    check(ref == rust, "different lifecycle")
+    ref, ref_keys, ref_bytes, creates, replay = pair(args, True)
+    rust, rust_keys, rust_bytes, _, _ = pair(args, False)
+    wire, keys, exact, sent, continuation = pair(args, False, wire=True)
+    check(ref == rust == wire, "different lifecycle")
+    compact = json.dumps(json.loads(RECORDS), separators=(",", ":"), ensure_ascii=False)
+    alias = hashlib.sha256(compact.encode()).hexdigest()[:12]
+    check(keys == ref_keys == {"pending": alias, "completed": alias}, "wire marker mismatch")
+    check(not ref_bytes and not exact, "expected compact wire recovery")
+    check(rust_bytes and set(rust_keys.values()) == {hashlib.sha256(RECORDS.encode()).hexdigest()[:24]},
+          "wire option leaked into the existing array profile")
+
+    # Compare actual parsed provider requests, including tool definition,
+    # metadata, unmodified first user turn, result hash and recovery string.
+    # Sorting only object keys still distinguishes booleans, numbers, text
+    # (including whitespace inside the records string) and list order.
+    def stable(obj):
+        return json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    check(len(sent) == 2 and stable(creates) == stable(sent), "inline create JSON differs")
+    check(stable(replay) == stable(continuation), "continuation JSON differs")
+    contents = continuation["contents"]
+    check(contents[0]["parts"][0]["text"] == RECORDS, "initial user input changed")
+    recovered = contents[-1]["parts"][0]["functionResponse"]["response"]
+    check(recovered["original_content"] == compact and recovered["original_item_count"] == 0,
+          "pinned SmartCrusher recovery differs")
     print(json.dumps({"file_passthrough": True, "post_restart_passthrough": True,
                       "same_process_continuation": True, "post_restart_continuations": 0,
                       "ttl_seconds": 86400, "recovered_records": 200,
+                      "wire_046": {"create_row_equal": True, "continuation_equal": True,
+                                   "same_markers": True, "post_restart_passthrough": True,
+                                   "recovered_records": len(json.loads(recovered["original_content"]))},
                       "same_markers": ref_keys == rust_keys,
                       "reference_exact_text": ref_bytes, "candidate_exact_text": rust_bytes,
                       "scope": ("File reference JSON, same-process CCR, post-restart pending and "

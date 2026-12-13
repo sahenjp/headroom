@@ -489,6 +489,7 @@ async fn prepare(
     headers: &HeaderMap,
     body: &Bytes,
     candidate: Option<batch_runtime::Candidate>,
+    strict_batch: bool,
 ) -> Result<Preparation, ()> {
     let cloud = route.provider == Provider::CloudCode;
     if route.op == Operation::Passthrough {
@@ -536,7 +537,9 @@ async fn prepare(
             return Ok(prepared);
         }
         let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
-        let replacement = if skip {
+        // Rejected opt-in wire fixtures must remain byte-identical, even
+        // when they would otherwise qualify for ordinary lossless rewriting.
+        let replacement = if skip || strict_batch {
             None
         } else {
             optimize(&state, &mut value, &model, op, cloud, body.len())
@@ -585,6 +588,7 @@ pub(super) async fn forward(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid upstream override"),
     };
+    let strict_batch = route.op == Operation::Batch && BatchRuntime::requires_wire(&req);
     let candidate = BatchRuntime::capture(&req, path_query, route);
     let body = match Bytes::from_request(req, &state).await {
         Ok(raw) => raw,
@@ -593,7 +597,7 @@ pub(super) async fn forward(
     if let Some(response) = quota(&state, route.op, body.len()) {
         return response;
     }
-    let prepared = match prepare(&state, route, &headers, &body, candidate).await {
+    let prepared = match prepare(&state, route, &headers, &body, candidate, strict_batch).await {
         Ok(p) => p,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request"),
     };

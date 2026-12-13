@@ -189,7 +189,7 @@ def request(port, path, method="GET", body=None, headers=CONTROL):
 
 
 @contextmanager
-def listener(exe, server, profile, *extra, disabled=None, channel=None):
+def listener(exe, server, profile, *extra, disabled=None, channel=None, interceptor=False):
     native = profile in {"reference", "stable"}
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
@@ -197,6 +197,9 @@ def listener(exe, server, profile, *extra, disabled=None, channel=None):
     with tempfile.TemporaryDirectory() as home:
         env = environment(home)
         env.update(HEADROOM_PROXY_TOKEN="listener-example")
+        if interceptor:
+            env.update(HEADROOM_PROXY_COMPRESSION="true", HEADROOM_PROXY_COMPRESSION_MODE="off",
+                       HEADROOM_PROXY_BETA_HEADER_STICKY="enabled")
         if channel is not None:
             env["HEADROOM_ROLLOUT_CHANNEL"] = channel
         if disabled is not None:
@@ -293,6 +296,150 @@ def sample(exe, profile, *flags, disabled=None):
                       'proxy_service_tier_count_total{tier="priority"}']:
             facts[label] = series.get(label, 0)
     return facts
+
+
+def off_observations(exe, profile):
+    """Observe real ingress limits, metadata, and response bytes, never caller data."""
+    rows = []
+    route = ["/v1/messages", "/v1/chat/completions", "/v1/responses"]
+    cap = ["--compression-max-body-bytes", "512B"]
+    cli = ["--compression", "--compression-mode", "off", *cap]
+
+    def record(path, body, *, method="POST", extra=None, chunked=False):
+        headers = {**CONTROL, "Content-Type": "Application/JSON; charset=utf-8",
+                   "Authorization": "Bearer sk-fixture", **(extra or {})}
+        before = len(mock.observed)
+        status, response, result = request(port, path, method, iter([body[:31], body[31:]])
+                                           if chunked else body, headers)
+        if status == 413:
+            check(len(mock.observed) == before, "rejected body reached upstream")
+            rows.append((status, response["Content-Type"], result))
+            return
+        check(status == 200 and len(mock.observed) == before + 1, "unexpected ingress outcome")
+        met, url, sent, payload = mock.observed[-1]
+        check(met == method and url == "/fixed" + path and sent["Authorization"] == headers["Authorization"]
+              and not any(k.lower().startswith("x-headroom-") for k in sent), "interceptor leaked headers")
+        check(result == EVENTS.get(path.partition("?")[0], body or b"fixed\x00reply"),
+              "unexpected peer response")
+        rows.append((status, payload, sent.get_all("OpenAI-Beta"), sent.get_all("Anthropic-Beta")))
+
+    before_key = b'{ "model":"m[1m]", "messages":[{"role":"system","content":{"b":1,"a":2}}],"input":"x","stream":true}'
+    # Disabled means transparent, even if the optional capacity is set.
+    with peer() as mock, listener(exe, mock, profile, *cap) as port:
+        for path in route:
+            record(path, before_key.ljust(513))
+            check(rows[-1][1] == before_key.ljust(513), "disabled interception changed bytes")
+    with peer() as mock, listener(exe, mock, profile, *cli) as port:
+        for path in route:
+            for chunked in (False, True):
+                record(path + "?fixed=true", before_key.ljust(513), chunked=chunked)
+                check(rows[-1] == (413, "text/plain; charset=utf-8", b"request body exceeds configured limit"),
+                      "unexpected compression cap response")
+                record(path, before_key.ljust(512), chunked=chunked)
+                payload = json.loads(rows[-1][1])
+                if path == route[0]:
+                    check(payload["model"] == "m" and "prompt_cache_key" not in payload,
+                          "Anthropic suffix was not isolated")
+                else:
+                    check(payload["model"] == "m[1m]" and
+                          payload["prompt_cache_key"] == "179e2f506ab912ca3925acdd4fa6f3e9",
+                          "cache prefix mismatched")
+            record(path, b" " * 513, extra={"Content-Type": "application/problem+json"})
+            record(path, b"{malformed")
+            record(path, b'[{"n":5}]')
+            record(path, b'{ "model":"m[1m]-later", "n":3, "prompt_cache_key": "customer" }')
+            record(path, b'{"model":"m[1m][1m]", "prompt_cache_key":""}')
+            for credential in [{"Authorization": "Bearer a.b.c"}, {"User-Agent": "Test CODEX-CLI/1"},
+                               {"Authorization": "Bearer sk-ant-oat-example"}]:
+                record(path, before_key, extra=credential)
+        record("/v1/chat/completions", b'{"n":3,"messages":[]}')
+        record("/v1/responses", b'{"model":"gpt-4o","instructions":["x"],"tools":[{"z":2,"a":1}]}')
+        record("/v1/responses", b'{"input":[{"role":"system","content":null}],"messages":[{"role":"system","content":"z"}]}')
+        for path in ["/v1/messages/count_tokens", "/v1/responses/extra", "/raw"]:
+            record(path, b" " * 513)
+        record("/v1/messages", b" " * 513, method="PATCH")
+        session = {"X-Headroom-Session-Id": "synthetic"}
+        record(route[1], BODY, extra={**session, "OpenAI-Beta": "A, b"})
+        record(route[2], BODY, extra={**session, "OpenAI-Beta": "B, c"})
+        record(route[2], BODY, extra=session)
+        check(rows[-1][2] == ["A,b,c"], "OpenAI session union lost")
+        record(route[0], BODY, extra=session)
+        check(rows[-1][3] is None, "cross-provider beta transfer")
+        record(route[0], BODY, extra={**session, "Anthropic-Beta": "x,y"})
+        record(route[0], BODY, extra=session)
+        check(rows[-1][3] == ["x,y"], "Anthropic session union lost")
+        record(route[0], BODY, extra={"X-Headroom-Session-Id": "other"})
+        check(rows[-1][3] is None, "cross-session beta transfer")
+    with peer() as mock, listener(exe, mock, profile, "--beta-header-sticky", "disabled",
+                                  *cap, interceptor=True) as port:
+        record(route[1], BODY, extra={**session, "OpenAI-Beta": "A, b"})
+        record(route[1], BODY, extra=session)
+        check(rows[-1][2] is None and "prompt_cache_key" in json.loads(rows[-1][1]),
+              "sticky veto or environment activation mismatch")
+        record(route[0], b" " * 513)
+        check(rows[-1][0] == 413, "environment activation did not enable cap")
+    return rows
+
+
+def interceptor_guards(candidate):
+    """Independent fixed-listener safeguards: do not emulate unsafe fallbacks."""
+    flags = ["--compression", "--compression-mode", "off", "--compression-max-body-bytes", "512B"]
+    headers = {**CONTROL, "Authorization": "Bearer sk-fixture", "Content-Type": "application/json",
+               "X-Headroom-Session-Id": "synthetic"}
+    with peer() as mock, listener(candidate, mock, "fixed", *flags) as port:
+        for path in EVENTS:
+            # No body bytes are sent. A server that buffers before rejecting will time out.
+            client = http.client.HTTPConnection(HOST, port, timeout=3)
+            try:
+                client.putrequest("POST", path)
+                for k, v in headers.items():
+                    client.putheader(k, v)
+                client.putheader("Content-Length", "513")
+                client.endheaders()
+                response = client.getresponse()
+                check(response.status == 413 and response.read() == b"request body exceeds configured limit",
+                      "failed header-only admission")
+            finally:
+                client.close()
+        code, _, _ = request(port, "/v1/messages", "POST", b" " * 513,
+                             {"Content-Type": "application/json"})
+        check(code == 401 and not mock.observed, "admission ran before authorization")
+        for condition in [{"Digest": "synthetic"}, {"Signature-Input": "synthetic"},
+                          {"Content-Encoding": "identity"}, {"X-Headroom-Bypass": "true"},
+                          {"Authorization": "Bearer opaque"}, {"Authorization": "Basic synthetic"},
+                          {"X-Amz-Content-Sha256": "synthetic"}]:
+            for path in EVENTS:
+                payload = b'{ "model": "m[1m]", "messages":[] }'
+                status, _, _ = request(port, path, "POST", payload, headers | condition)
+                check(status == 200 and mock.observed[-1][3] == payload, "protected bytes changed")
+        for path, body in [("/v1/responses?x-amz-%73ignature=synthetic", BODY),
+                           ("/v1/chat/completions", br'{"a":1,"\u0061":2}'),
+                           ("/v1/responses", br'{"\u0024serde_json::private::Number":"12"}')]:
+            status, _, _ = request(port, path, "POST", body, headers)
+            check(status == 200 and mock.observed[-1][3] == body, "ambiguous body changed")
+
+        def send(extra):
+            request(port, "/v1/chat/completions", "POST", BODY, headers | extra)
+            return mock.observed[-1][2].get("OpenAI-Beta")
+
+        check(send({"OpenAI-Beta": "demo"}) == "demo", "beta source missing")
+        for other in [{"OpenAI-Project": "other"}, {"OpenAI-Organization": "other"},
+                      {"Authorization": "Bearer sk-separate"}, {"Connection": "OpenAI-Beta"}]:
+            check(send(other) is None, "beta crossed authorization or tenant scope")
+        check(send({}) == "demo", "beta not retained")
+    with peer() as mock, listener(candidate, mock, "fixed", "--compression",
+                                  "--compression-max-body-bytes", "64KiB") as port:
+        check(request(port, "/v1/messages", "POST", b" " * 16385, headers)[0] == 413
+              and not mock.observed, "interceptor increased hard ceiling")
+
+
+def native_interceptor(candidate, native):
+    expected = off_observations(native, "reference")
+    actual = off_observations(candidate, "fixed")
+    interceptor_guards(candidate)
+    return dict(status="pass" if actual == expected else "different",
+                compared=len(expected), equal=sum(a == b for a, b in zip(actual, expected)),
+                scope="master switch, off metadata and limits on synthetic JSON; not live_zone")
 
 
 def safety(exe):
@@ -501,11 +648,11 @@ def sdk_inventory(python):
                                                     for k in ("partial", "delegated", "unimplemented")}}
 
 
-def sdk_loopback(python, candidate, *, example=None):
+def sdk_loopback(python, candidate, source, *, example=None):
     _, err = command([python, "-E", "-s", "-B", ROOT / "adapters/python-compat/verify.py",
                       candidate, "--reference"], timeout=300)
     result = re.search(r"Ran (\d+) tests?", err)
-    check(result and int(result.group(1)) >= 33 and re.search(r"^OK$", err, re.M),
+    check(result and int(result.group(1)) >= 39 and re.search(r"^OK$", err, re.M),
           "SDK loopback tests absent, skipped or incomplete")
     local_report = {"status": "unverified"}
     if example:
@@ -517,7 +664,14 @@ def sdk_loopback(python, candidate, *, example=None):
               "local SDK example incomplete")
         local_report = {"status": "pass", "counts": counts, "sha256": sha256(example),
                         "scope": "local estimator and waste vectors only"}
-    return {"tests": int(result.group(1)), "local_examples": local_report,
+    output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_relevance.py",
+                              source / "tests/test_relevance.py"])
+    ranking = json.loads(output)
+    check("Ran 6 tests" in detail and re.search(r"^OK$", detail, re.M)
+          and ranking == {"fixture_sha256": "2085ee8fe3e7a1f4eaf38bf3b09755f081ac84cad673ac0c4de81bedb577062d",
+                          "fixtures": 8, "items": 15, "profiles": ["bm25", "hybrid-no-model"]},
+          "local relevance verification incomplete")
+    return {"tests": int(result.group(1)), "local_examples": local_report, "relevance": ranking,
             "scope": "offline adapter including reference worker"}
 
 
@@ -534,12 +688,17 @@ def gemini_restart_and_file(python, candidate, source, extras):
           and all(type(data[k]) is bool for k in ("same_markers", "candidate_exact_text",
                                                    "reference_exact_text")),
           "incomplete file or restart comparison")
+    wire = data["wire_046"]
+    check(all(wire[k] is True for k in ("create_row_equal", "continuation_equal", "same_markers",
+                                         "post_restart_passthrough"))
+          and wire["recovered_records"] == 200, "selected inline comparison incomplete")
     # The lifecycle can match independently of marker identity or formatting.
     return {"file_passthrough": True, "post_restart_passthrough": True,
             "same_process_continuation": True, "post_restart_continuations": 0,
             "ttl_seconds": 86400, "recovered_records": data["recovered_records"],
             "same_markers": data["same_markers"], "reference_exact_text": data["reference_exact_text"],
             "candidate_exact_text": data["candidate_exact_text"],
+            "selected_wire_profile": wire,
             "scope": "selected local Python and CLI paths; not service access, quotas or capacity"}
 
 
@@ -617,6 +776,7 @@ def main():
              "--enable-responses-streaming", "true", disabled=" OPENAI-Responses-Streaming; ", observed=False)
     gate.run("fixed_origin_guards", safety, exe)
     gate.run("native_rollout", native_rollout, exe, native)
+    gate.run("native_interceptor_off", native_interceptor, exe, native)
     gate.run("all_transforms", compare_core, source, paths["native_core"],
              paths["candidate_core"], paths["rustc"])
     gate.run("python_sse_policy_and_regular_cli", python_policy, exe, source)
@@ -629,7 +789,7 @@ def main():
     differs = lifecycle and (not lifecycle["same_markers"] or
                              lifecycle["candidate_exact_text"] != lifecycle["reference_exact_text"])
     gate.add("gemini_inline_orchestration", "different" if differs else "unverified",
-             scope="marker identity and recovery format; capacity and dispatch limits also differ")
+             scope="default marker identity and recovery format; capacity and dispatch limits also differ")
     inventory = gate.run("python_export_contract", sdk_inventory, python)
     if inventory:
         full = inventory["fully_native"] == inventory["total"]
@@ -639,7 +799,7 @@ def main():
             gate.add("python_delegated_types", "reference_only", names=inventory["delegated"])
     else:
         gate.add("python_independent_implementation", "unverified", reason="no complete inventory")
-    gate.run("python_bridge", sdk_loopback, python, exe, example=paths["sdk_example"])
+    gate.run("python_bridge", sdk_loopback, python, exe, source, example=paths["sdk_example"])
     # These are independent obligations. Replace a row with an actual
     # contract check when it becomes available. A passing mock never
     # authorizes real credentials, provider access or a release.

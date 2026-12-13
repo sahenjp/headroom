@@ -723,8 +723,10 @@ if __name__ == "__main__":
                           PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
         from verify_local import LocalTests, PairedTests
+        from verify_relevance import PairedRelevanceTests, RelevanceTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
         if len(sys.argv) == 3:
             for name, pin in [("headroom-ai", "0.46.0"), ("langchain-core", "1.6.1"),
                               ("litellm", "1.101.3"), ("starlette", "1.3.1"), ("httpx", "0.28.1")]:
@@ -735,6 +737,7 @@ if __name__ == "__main__":
             if "--reference" in sys.argv:
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedRelevanceTests))
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

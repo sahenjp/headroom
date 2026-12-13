@@ -96,6 +96,51 @@ and [configuration](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802
 The local classes are independent, not drop-in identities for those
 types. No proxy or SDK default changes.
 
+## Independent relevance scoring (Python only)
+
+`headroom_relevance.py` is a standard-library implementation of the
+v0.46.0 local scoring profile. It does not require the Rust listener,
+the Python SDK, an account, model weights, or an embedding backend.
+
+```python
+from headroom_relevance import create_scorer
+
+rows = ["change 12345: ready", "change 67890: review"]
+scorer = create_scorer("bm25")
+scores = scorer.score_batch(rows, "status of 67890")
+best = max(range(len(rows)), key=lambda i: scores[i].score)
+print(rows[best], scores[best].reason)
+```
+
+Use `score_batch` when ranking a corpus. Calling `score` per item uses
+neutral term weights instead of the batch's document frequencies.
+This matches the SDK's lexical behavior, not a multilingual tokenizer.
+`RelevanceScorerConfig` stores configuration; it never loads its model label.
+
+The default `create_scorer()` selects `HybridScorer` in the explicit
+**no-model** profile: its reasons say “BM25 only, boosted”. With a
+trusted local `embedding_scorer=` argument, it combines supplied scores
+instead. The caller owns that code, including any I/O. This adapter never
+discovers or downloads a model; `create_scorer("embedding")` raises.
+It does not provide `EmbeddingScorer`, replace the SDK's classes, or
+change any Rust or framework defaults.
+
+To replay the actual upstream BM25 example inputs against both local
+profiles in the pinned no-model environment, run:
+
+```sh
+python -I -B adapters/python-compat/verify_relevance.py /path/to/headroom/tests/test_relevance.py
+```
+
+The verifier checks the [v0.46.0 test file](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/tests/test_relevance.py)
+hash and extracts literals without executing the source. It compares
+scores, ordered terms and explanations with the installed SDK. Synthetic
+tests also cover injected scores; these do not check embedding inference.
+The ranking rules, public fields and explanation format are adapted from
+[Headroom relevance](https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/relevance)
+and [config.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py),
+© 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ## Optional v0.46.0 SDK result API
 
 Use `headroom_rust_sdk.py` alongside `headroom_rust_compat.py`. Install
@@ -296,11 +341,12 @@ The first command checks the installed SDK manifest and emits JSON:
 every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
-compression, simulation, shared-context and local counter methods. Changed signatures,
-missing exports or a mismatching SDK fail the check. A successful inventory is **not**
+compression, simulation, shared-context, counter and scoring methods.
+Changed signatures, missing exports or a mismatching SDK fail the check.
+A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-nine have partial bridge support (including five independent local APIs),
-and 73 are not provided by this adapter.
+15 have partial bridge support (including five independent counter/waste
+APIs and six local scoring interfaces), and 67 are not provided here.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

@@ -1,5 +1,10 @@
 //! Dedicated fixed-origin profile. No provider routing, credential
-//! discovery, request rewriting, CCR or fallback to a public API.
+//! discovery, CCR or fallback to a public API. The optional off-mode
+//! interceptor handles request admission and bounded metadata only.
+#[path = "fixed_compression.rs"]
+mod fixed_compression;
+pub use fixed_compression::Interceptor;
+use fixed_compression::Policy;
 #[path = "fixed_observability.rs"]
 mod fixed_observability;
 #[path = "fixed_rollout.rs"]
@@ -40,6 +45,7 @@ struct Target {
     base: Url,
     client: Client,
     max_body: usize,
+    interceptor: Option<Policy>,
     listen: SocketAddr,
     metrics_require_loopback: bool,
     enable_responses_streaming: bool,
@@ -70,6 +76,19 @@ impl FixedOrigin {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        self.run_with_interceptor(shutdown, requested, None).await
+    }
+
+    /// Opt in without changing run() or existing fixed-origin constructors.
+    pub async fn run_with_interceptor<F>(
+        self,
+        shutdown: F,
+        requested: bool,
+        interceptor: Option<Interceptor>,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         if !self.listen.ip().is_loopback() {
             return Err(invalid(
                 "the fixed-origin listener requires a loopback address",
@@ -78,6 +97,9 @@ impl FixedOrigin {
         if self.max_body_bytes == 0 || self.max_body_bytes > 128 * 1024 * 1024 {
             return Err(invalid("max body must be between 1 byte and 128 MiB"));
         }
+        let interceptor = interceptor
+            .map(|config| Policy::new(config, self.max_body_bytes))
+            .transpose()?;
         let ws = websocket::Settings::fixed(self.max_body_bytes, &self.upstream)
             .ok_or_else(|| invalid("invalid fixed upstream or CA bundle"))?;
         let base = Url::parse(&self.upstream)
@@ -134,6 +156,7 @@ impl FixedOrigin {
             base,
             client,
             max_body: self.max_body_bytes,
+            interceptor,
             metrics_require_loopback: self.metrics_require_loopback,
             enable_responses_streaming: self.enable_responses_streaming,
             listen,
@@ -343,9 +366,42 @@ async fn forward(
         return error_response(StatusCode::BAD_REQUEST, "upstream path cannot be preserved");
     }
     let responses = path == "/v1/responses";
+    let selected = t.interceptor.as_ref().and_then(|policy| {
+        Policy::select(req.method(), path, req.headers()).map(|lane| (policy, lane))
+    });
     let (parts, body) = req.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, t.max_body).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body limit exceeded");
+    let max = selected.map_or(t.max_body, |(policy, _)| policy.max);
+    let reject = || {
+        use axum::response::IntoResponse;
+        if selected.is_some() {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds configured limit",
+            )
+                .into_response()
+        } else {
+            error_response(StatusCode::PAYLOAD_TOO_LARGE, "body limit exceeded")
+        }
+    };
+    if selected.is_some()
+        && parts
+            .headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some_and(|n| n > max as u64)
+    {
+        return reject();
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, max).await else {
+        return reject();
+    };
+    let mut outgoing = filtered(&parts.headers);
+    let (bytes, model) = match selected {
+        Some((policy, lane)) if !fixed_compression::protected_query(parts.uri.query()) => {
+            policy.apply(lane, &parts.headers, &mut outgoing, bytes)
+        }
+        _ => (bytes, None),
     };
     if responses && !super::immutable_body(&parts.headers) {
         if let Some(tier) = super::parse_provider_body(&bytes)
@@ -361,11 +417,11 @@ async fn forward(
     let response = t
         .client
         .request(parts.method, url)
-        .headers(filtered(&parts.headers))
+        .headers(outgoing)
         .body(bytes)
         .send()
         .await;
-    match response {
+    let mut response = match response {
         Ok(r) if responses && !t.enable_responses_streaming => {
             let status = r.status();
             let headers = r.headers().clone();
@@ -377,5 +433,9 @@ async fn forward(
         Ok(r) => build_upstream_response(state, r, None, "fixed", "fixed", None, None),
         Err(e) if e.is_timeout() => error_response(StatusCode::GATEWAY_TIMEOUT, "upstream timeout"),
         Err(_) => error_response(StatusCode::BAD_GATEWAY, "upstream unavailable"),
+    };
+    if let Some(model) = model {
+        response.extensions_mut().insert(model);
     }
+    response
 }

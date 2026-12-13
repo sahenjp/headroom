@@ -209,6 +209,9 @@ async fn observe(State(obs): State<Observability>, req: Request, next: Next) -> 
     let started = Instant::now();
     let mut response = next.run(req).await;
     let mut pending = Pending::new(ledger, lane, started);
+    if let Some(model) = response.extensions().get::<RequestModel>() {
+        pending.model = model.0;
+    }
     if !response.status().is_success() {
         pending.failed = true;
         return response;
@@ -282,6 +285,17 @@ const CARDS: &[(&str, [f64; 4])] = &[
     ("gpt-5.2", [1.75, 14., 0.175, 1.75]),
     ("gpt-5-mini", [0.25, 2., 0.025, 0.25]),
 ];
+// The optional metadata interceptor can report an allowlisted request
+// label to the response observer without retaining any caller string.
+#[derive(Clone, Copy)]
+pub(super) struct RequestModel(&'static str);
+
+impl RequestModel {
+    pub(super) fn new(label: &str) -> Self {
+        Self(known_model(label))
+    }
+}
+
 fn known_model(model: &str) -> &'static str {
     CARDS
         .iter()

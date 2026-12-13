@@ -259,6 +259,7 @@ async fn proxy_authorizes_only_the_matching_inline_batch_and_one_ordered_round()
     std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
     std::env::remove_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS");
     std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_WIRE_046");
     let disabled = Proxy::start(false, false, None).await;
     std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
     for app in [

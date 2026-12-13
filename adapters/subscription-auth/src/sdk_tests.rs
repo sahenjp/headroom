@@ -241,3 +241,6 @@ async fn bounded_chat_proxy_uses_separate_real_sdk_sessions_on_one_grant() {
 
 #[path = "sdk_live_tests.rs"]
 mod live;
+
+#[path = "acceptance_sdk_tests.rs"]
+mod acceptance;

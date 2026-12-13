@@ -1,0 +1,23 @@
+Headroom
+Copyright 2025 Headroom Contributors
+
+This product includes software developed by the Headroom Contributors.
+
+The following files are unmodified from headroomlabs-ai/headroom
+v0.46.0, revision af9f752c802aa9f249aa5be89e10f3f6bccb5623:
+https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623
+
+  src/{config,crusher}.rs
+    from crates/headroom-core/src/transforms/text_crusher/
+  src/relevance/{base,bm25}.rs
+    from crates/headroom-core/src/relevance/
+  tests/fixtures/*.json
+    from tests/parity/fixtures/text_crusher/
+
+These sources and captures are licensed under the Apache License,
+Version 2.0 (LICENSE-APACHE). The standalone package, bounded preview
+API, CLI, integration tests and differential runner are new. No other
+Headroom runtime, provider, model weights or dashboard files are bundled.
+
+The compiled ICU4X data and associated crates use the Unicode License
+Version 3 (LICENSE-UNICODE). See THIRD-PARTY for additional notices.

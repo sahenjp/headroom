@@ -1,0 +1,224 @@
+//! Pinned SmartCrusher wire option, real listener, real local upstream.
+use super::*;
+use headroom_core::ccr::ccr_hash12;
+
+const WIRE: &str = "HEADROOM_GEMINI_BATCH_WIRE_046";
+
+fn fixture() -> (Value, String, String) {
+    let records: Vec<_> = (0..200).map(|i| format!(
+        "Example {i}: amount={}, owner=record-{i}, unique warehouse reference and a description of the remaining synthetic inventory.", i*13
+    )).collect();
+    let text = serde_json::to_string_pretty(&records).unwrap();
+    let compact = serde_json::to_string(&records).unwrap();
+    let row = json!({"metadata":{"key":"fixture"},"request":{
+        "contents":[{"role":"user","parts":[{"text":text}]}],"tools":[]
+    }});
+    (row, text, compact)
+}
+
+fn retrieve(hash: &str) -> Value {
+    json!({"functionCall":{"name":"headroom_retrieve","args":{"hash":hash}}})
+}
+
+fn status(alias: &str) -> Value {
+    result(json!([key_response("fixture", json!([retrieve(alias)]))]))
+}
+
+#[tokio::test]
+async fn strict_shape_and_all_three_switches_are_required_and_others_keep_original_bytes() {
+    let _settings = SETTINGS.lock().await;
+    let (row, text, compact) = fixture();
+    let wire = status(&ccr_hash12(&compact)).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::set_var(WIRE, "1");
+    let original = create(json!([row]));
+    // No opt-in to user arrays. A wire label alone cannot grant permission.
+    let missing = Proxy::start(false, false, None).await;
+    assert_eq!(missing.create(&original).await, ACCEPTED);
+    assert_eq!(take(&provider)[0].data, original.as_bytes());
+    verify_passthrough(missing.poll(), &wire, &provider).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+    let no_cont = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
+    for rejected in [
+        no_cont,
+        Proxy::start(true, false, None).await,
+        Proxy::start(false, true, None).await,
+    ] {
+        assert_eq!(rejected.create(&original).await, ACCEPTED);
+        assert_eq!(take(&provider)[0].data, original.as_bytes());
+        verify_passthrough(rejected.poll(), &wire, &provider).await;
+    }
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    let mut other = row.clone();
+    other["metadata"]["key"] = json!("other");
+    let mut tools = row.clone();
+    tools["request"]["tools"] = json!([{"googleSearch":{}}]);
+    let mut system = row.clone();
+    system["request"]["systemInstruction"] = json!({"parts":[{"text":"policy"}]});
+    let mut embedded = row.clone();
+    embedded["request"]["contents"][0]["parts"][0]["text"] =
+        json!(text.replace("Example 2:", "<<ccr:abcdef123456>>"));
+    let mut mixed = row.clone();
+    mixed["request"]["contents"][0]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text":"extra"}));
+    let mut invalid = row.clone();
+    invalid["request"]["contents"][0]["parts"][0]["text"] =
+        json!(text.replace("Example 2:", r"\u003c\u003cccr:0123456789ab>>"));
+    let mut role = row.clone();
+    role["request"]["contents"][0]["role"] = json!("model");
+    let mut model = row.clone();
+    model["request"]["model"] = json!("gemini-other");
+    for body in [
+        create(json!([row, other])),
+        create(json!([row, row])),
+        create(json!([tools])),
+        create(json!([system])),
+        create(json!([embedded])),
+        create(json!([invalid])),
+        create(json!([mixed])),
+        create(json!([role])),
+        create(json!([model])),
+        create(json!([super::super::row("many", &text, &text)])),
+        original.replace("input_config", "inputConfig"),
+        original.replace(r#""key":"fixture""#, r#""key":"other","key":"fixture""#),
+        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_string(),
+    ] {
+        assert_ne!(body, original);
+        assert_eq!(app.create(&body).await, ACCEPTED);
+        let calls = take(&provider);
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0].data.as_ref() == body.as_bytes(),
+            "ineligible submission mutated"
+        );
+        verify_passthrough(app.poll(), &wire, &provider).await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn wire_only_binds_scope_model_row_and_concurrent_duplicate_polls() {
+    let _settings = SETTINGS.lock().await;
+    let (row, text, compact) = fixture();
+    let alias = ccr_hash12(&compact);
+    assert_eq!(alias, "bcd2b5fe73e3");
+    let status = status(&alias);
+    let wire = status.to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::set_var(WIRE, "1");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    let original = create(json!([row]));
+    assert_eq!(app.create(&original).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    let request = &sent["batch"]["input_config"]["requests"]["requests"][0]["request"];
+    let reduced = request["contents"][0]["parts"][0]["text"].as_str().unwrap();
+    assert_eq!(reduced.matches(&alias).count(), 1);
+    assert!(!reduced.contains(&ccr_hash(&text)));
+    assert_eq!(
+        request["tools"][0]["functionDeclarations"][0]["description"]
+            .as_str()
+            .unwrap()
+            .len(),
+        153
+    );
+    let store = app.state.store.as_ref().unwrap();
+    for key in [&alias, &ccr_hash(&text)] {
+        assert!(
+            store.retrieve(key).is_none(),
+            "shared CCR storage not authorized"
+        );
+    }
+    for denied in [
+        app.request(Method::GET, POLL)
+            .header("x-goog-api-key", "unrelated"),
+        app.request(Method::GET, POLL)
+            .header("authorization", format!("Bearer {KEY}")),
+        app.request(Method::GET, &POLL.replace("/team/", "/other/"))
+            .header("x-goog-api-key", KEY),
+        app.request(Method::GET, &POLL.replace("run-1", "run-2"))
+            .header("x-goog-api-key", KEY),
+        app.poll().header("x-goog-user-project", "other"),
+    ] {
+        verify_passthrough(denied, &wire, &provider).await;
+    }
+    let duplicate = result(json!([key_response(
+        "fixture",
+        json!([retrieve(&alias), retrieve(&alias)])
+    )]));
+    for bad in [
+        wire.replace("fixture", "wrong-row"),
+        wire.replace(NAME, "batches/other"),
+        wire.replace(MODEL, "gemini-other"),
+        wire.replace(&alias, &ccr_hash(&text)),
+        wire.replace(&alias, &alias[..11]),
+        wire.replace(&alias, &format!("{alias}0")),
+        duplicate.to_string(),
+    ] {
+        provider.lock().unwrap().result = bad.clone();
+        verify_passthrough(app.poll(), &bad, &provider).await;
+    }
+    provider.lock().unwrap().result = wire.clone();
+    let (started, release) = pause(&provider);
+    let mut polls = vec![start_poll(&app)];
+    timeout(WAIT, started.notified()).await.unwrap();
+    polls.extend((0..7).map(|_| start_poll(&app)));
+    let changed = provider.lock().unwrap().changed.clone();
+    timeout(WAIT, async {
+        while provider
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.method == Method::GET)
+            .count()
+            < 8
+        {
+            changed.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    release.notify_one();
+    let mut expected = status.clone();
+    expected["response"]["responses"][0]["response"] = serde_json::from_str(FINAL).unwrap();
+    polls.push(start_poll(&app));
+    for poll in polls {
+        let data = timeout(WAIT, poll).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&data).unwrap(), expected);
+    }
+    let calls = take(&provider);
+    let posts: Vec<_> = calls.iter().filter(|c| c.method == Method::POST).collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(calls.len(), 10);
+    let replay: Value = serde_json::from_slice(&posts[0].data).unwrap();
+    assert_eq!(replay["tools"], request["tools"]);
+    assert_eq!(replay["contents"][0]["parts"][0]["text"], text);
+    let response = &replay["contents"][2]["parts"][0]["functionResponse"]["response"];
+    assert_eq!(
+        response,
+        &json!({"hash":alias,"original_content":compact,"original_item_count":0})
+    );
+    assert_eq!(posts[0].headers["x-goog-api-key"], KEY);
+    assert!(!posts[0].headers.contains_key("x-headroom-token"));
+    verify_passthrough(
+        app.request(Method::GET, POLL)
+            .header("x-goog-api-key", "wrong-owner"),
+        &wire,
+        &provider,
+    )
+    .await;
+    // Reusing a provider name cannot bind a new request to an old cached result.
+    assert_eq!(app.create(&original).await, ACCEPTED);
+    take(&provider);
+    verify_passthrough(app.poll(), &wire, &provider).await;
+    server.abort();
+}

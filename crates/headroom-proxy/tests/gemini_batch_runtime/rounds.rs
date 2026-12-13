@@ -10,6 +10,7 @@ fn configure(base: &str, rounds: &str) {
     std::env::remove_var("HEADROOM_ALLOW_PRIVATE_UPSTREAM");
     std::env::remove_var("HEADROOM_STATELESS");
     std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_WIRE_046");
     std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
     std::env::set_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS", rounds);
 }
@@ -463,3 +464,6 @@ async fn budget_or_cancellation_between_turns_stops_the_next_post() {
     std::fs::remove_dir(dir).unwrap();
     server.abort();
 }
+
+#[path = "wire_046.rs"]
+mod wire_046;

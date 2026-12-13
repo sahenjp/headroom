@@ -14,9 +14,10 @@ headroom native-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8788
 ```
 
 This explicit profile forwards HTTP and WebSocket traffic to **one trusted
-origin**, not the provider selected from the incoming path. Unlike
-`headroom proxy`, it never compresses request bodies, injects tools, signs,
-discovers accounts or chooses an alternative destination. Use only a
+origin**, not the provider selected from the incoming path. By default
+it does not modify request bodies. Unlike `headroom proxy`, it never
+compresses message history, injects tools, signs, discovers accounts
+or chooses an alternative destination. Use only a
 destination that should receive the callers' provider credentials.
 It accepts HTTPS or loopback HTTP, pins the origin and optional path
 prefix, rejects per-request overrides, rewrites Host to that origin, does
@@ -64,6 +65,41 @@ For the same profile in a standalone executable, explicitly build
 `cargo build --locked --offline -p headroom-cli --example headroom-proxy`.
 The resulting `target/debug/examples/headroom-proxy` is **not** the
 upstream binary used as the oracle below.
+
+### Optional fixed-origin metadata interceptor
+
+The v0.46.0 **master switch** and **mode** have different effects. In
+the fixed listener, `--compression --compression-mode off` enables
+request admission and metadata changes, not live-zone compression.
+The port rejects `live_zone` rather than silently passing it through.
+With the master switch off, selecting a smaller compression buffer alone
+does not enable any rewrites. The environment equivalents are
+`HEADROOM_PROXY_COMPRESSION=true` and `HEADROOM_PROXY_COMPRESSION_MODE=off`.
+
+- Only JSON POSTs to `/v1/messages`, `/v1/chat/completions` and
+  `/v1/responses` qualify. Set `--compression-max-body-bytes 1MiB` to
+  cap them independently. Larger inputs receive HTTP 413, including
+  chunked uploads. The listener's hard body limit always wins if lower.
+- For eligible bodies the listener removes trailing Anthropic `[1m]`
+  model suffixes. On eligible OpenAI requests it can derive
+  `prompt_cache_key` from the model, system/instructions and tools.
+  Nonempty caller keys win. This can reserialize JSON. No key is
+  injected for recognized OAuth/subscription clients. Anonymous
+  requests to the trusted fixed origin use the upstream PAYG rule.
+  Edits are skipped for signed, encoded, ambiguous or bypassed traffic
+  and for bodies above 2 MiB. Use `x-headroom-bypass: true` to preserve
+  the body without bypassing authorization or size checks.
+- To retain beta headers across calls, send a distinct
+  `x-headroom-session-id` with a provider credential. The listener
+  strips that session ID. It unions caller-provided beta tokens only
+  within a hashed provider, credential, tenant and session scope.
+  There is no IP-based fallback. Up to 1,000 entries live in process
+  memory with bounded token lists. Use `--beta-header-sticky disabled`
+  or `HEADROOM_PROXY_BETA_HEADER_STICKY=disabled` to turn this off.
+- `native_interceptor_off` compares synthetic requests and responses,
+  including limits, model normalization, cache metadata and beta
+  unions. It does not prove equivalence for all header shapes, profile
+  discovery, other modes or provider-side cache effects.
 
 ## Reproduce the gate
 
@@ -119,20 +155,41 @@ python3 -I -B scripts/compat_046.py \
   --rustc "$RUSTC_BIN"
 ```
 
+### Gemini batch scope
+
+The ordinary proxy's optional `HEADROOM_GEMINI_BATCH_WIRE_046=1`
+profile needs `HEADROOM_GEMINI_BATCH_CONTINUATION=1` **and**
+`HEADROOM_GEMINI_BATCH_USER_ARRAYS=1` for the selected continuation.
+Additional generation requests may be billable. The strict switch is
+not a fallback to generic compression: unsupported inputs pass through.
+The selected form has a single `batch.input_config.requests.requests`
+row with only `metadata.key` and `request.contents`, optionally empty
+`request.tools`. It has one user turn and one text part containing a JSON
+array of strings. A short visible marker can match only that bound
+original request and row; it is not a shared database key. The retained
+original and forwarded content have separate SHA-256 bindings.
+
 The optional Gemini probe compares selected file and restart paths, plus
 a same-process positive control with 200 recovered records. Matching
 the lifecycle does not imply identical marker keys or JSON whitespace.
-The gate records these wire differences separately in `gemini_inline_orchestration`.
+The gate records default wire differences separately in `gemini_inline_orchestration`.
+It also checks the strict profile's complete create and continuation
+JSON values against the release using a local peer. This is not a
+byte comparison of HTTP headers or all batch shapes.
 The upstream registry is process-local;
 passing a result through after restart is not a failed recovery. This
 test does not establish file processing, equal cache capacities or live
 cloud access. If omitting these add-ons, omit the two variables, pip step
 and `--gemini-extras` flag: this row stays unverified.
 
+### Optional helper checks
+
 The SDK example is an optional local probe for selected estimator and
 waste vectors, not a replacement for the full Python package. Its result
 appears under `python_bridge.local_examples`. A missing example is reported
 as unverified; none of its counts changes the native export inventory.
+The independent Python BM25 and no-model hybrid scorer checks read
+literal inputs from the pinned test AST without running that test module.
 
 The optional native-core probe uses the same Rust compiler to build two
 temporary harnesses. It checks the 53 pinned TextCrusher, log and diff
@@ -140,6 +197,9 @@ cases against the current no-store Rust reference, comparing the actual
 bodies and public result fields. Older captured outputs can differ from
 the native reference; the standalone script reports such drift separately.
 Do not run this with third-party binaries or untrusted libraries.
+The isolated [TextCrusher preview](../adapters/text-crusher-046/README.md)
+has a supplemental 6-capture and 512-generated-input differential.
+It neither replaces nor increases the default-core score.
 
 Log comparison uses `LogCompressor::compress()`, a preview without a
 store or retrieval marker. Storage-backed callers instead request

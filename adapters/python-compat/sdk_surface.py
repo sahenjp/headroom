@@ -23,6 +23,7 @@ def inventory():
     package_files = verify_runtime()
     import headroom
     import headroom_local as standalone
+    import headroom_relevance as ranking
     import headroom_rust_sdk as bridge
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
@@ -38,18 +39,33 @@ def inventory():
                      if dataclasses.is_dataclass(upstream) else [])
         if name in bridge.__all__ and getattr(bridge, name) is upstream:
             entry["status"] = "delegated"
-        elif name in standalone.__all__:
-            binding = getattr(standalone, name)
-            if binding is upstream or str(inspect.signature(binding)) != entry["signature"]:
+        elif name in standalone.__all__ or name in ranking.__all__:
+            module = standalone if name in standalone.__all__ else ranking
+            binding = getattr(module, name)
+            if binding is upstream or call_shape(binding) != call_shape(upstream):
                 raise RuntimeError("independent SDK binding changed: " + name)
+            if name == "create_scorer":
+                # The public factory returns a local ABC, never an upstream
+                # instance. Check resolved parameter types and both return types.
+                from typing import get_type_hints
+                ours, theirs = get_type_hints(binding), get_type_hints(upstream)
+                if (ours.pop("return") is not ranking.RelevanceScorer
+                        or theirs.pop("return") is not headroom.RelevanceScorer or ours != theirs):
+                    raise RuntimeError("scorer factory types changed")
+                entry["adapter_signature"] = str(inspect.signature(binding))
+            elif str(inspect.signature(binding)) != entry["signature"]:
+                raise RuntimeError("independent SDK signature changed: " + name)
             if entry["fields"] and [f.name for f in dataclasses.fields(binding)] != entry["fields"]:
                 raise RuntimeError("independent SDK fields changed: " + name)
-            # The Python contracts and Rust equivalents share behavior, not
-            # runtime type identity or support for arbitrary provider inputs.
-            entry.update(status="partial", adapter="headroom_local." + name, methods={})
+            # Independent public call shapes, not runtime type identity or
+            # a guarantee of Rust or third-party provider equivalence.
+            entry.update(status="partial", adapter=module.__name__ + "." + name, methods={})
             methods = {"TokenCounter": ("count_text", "count_message", "count_messages"),
                        "Tokenizer": ("count_text", "count_message", "count_messages", "available"),
-                       "WasteSignals": ("total", "to_dict")}
+                       "WasteSignals": ("total", "to_dict"),
+                       "RelevanceScorer": ("score", "score_batch", "is_available"),
+                       "BM25Scorer": ("score", "score_batch", "is_available"),
+                       "HybridScorer": ("score", "score_batch", "is_available", "has_embedding_support")}
             for method in methods.get(name, ()):
                 ours, theirs = getattr(binding, method), getattr(upstream, method)
                 if isinstance(theirs, property):

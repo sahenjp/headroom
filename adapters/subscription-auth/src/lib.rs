@@ -10,6 +10,8 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+pub mod acceptance;
 pub mod chatgpt;
 pub mod copilot;
 mod oidc;

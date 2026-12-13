@@ -9,7 +9,7 @@ use super::{
 };
 use crate::gemini_batch::{
     key, model_matches, requests, resolve, text, text_answer, valid_batch, valid_model, Completed,
-    MAX_ROUNDS, RETRIEVE,
+    Wire046, MAX_ROUNDS, RETRIEVE,
 };
 use axum::body::Body;
 use futures_util::{stream, StreamExt};
@@ -34,7 +34,10 @@ type Key = (Scope, String);
 type Headers = Vec<(String, String)>;
 
 #[derive(Clone, Default)]
-pub(in crate::server) struct BatchRuntime(Option<Arc<Pool>>);
+pub(in crate::server) struct BatchRuntime {
+    pool: Option<Arc<Pool>>,
+    wire_only: bool,
+}
 
 struct Pool {
     base: String,
@@ -46,6 +49,7 @@ struct Pool {
     inspections: Semaphore,
     max_rounds: u8,
     user_arrays: bool,
+    wire_only: bool,
 }
 
 // Neither poll headers nor the submitting credential enter this structure.
@@ -65,6 +69,7 @@ enum Phase {
     Pending {
         original: Bytes,
         sent: Bytes,
+        wire: Option<Box<Wire046>>,
         _bytes: OwnedSemaphorePermit,
     },
     // Set before the first possible POST. Cancellation cannot reopen a job.
@@ -92,6 +97,7 @@ impl Pool {
             inspections: Semaphore::new(4),
             max_rounds: 1,
             user_arrays: false,
+            wire_only: false,
         }
     }
 
@@ -156,22 +162,34 @@ pub(super) struct Transaction {
 
 impl BatchRuntime {
     pub(in crate::server) fn from_env(state: &ProxyState) -> Self {
+        let wire_only = std::env::var("HEADROOM_GEMINI_BATCH_WIRE_046").as_deref() == Ok("1");
+        Self {
+            pool: Self::enable(state, wire_only),
+            wire_only,
+        }
+    }
+
+    pub(super) fn requires_wire(req: &Request) -> bool {
+        req.extensions()
+            .get::<Self>()
+            .is_some_and(|runtime| runtime.wire_only)
+    }
+
+    fn enable(state: &ProxyState, wire_only: bool) -> Option<Arc<Pool>> {
         if state.config.lossless
             || state.store.is_none()
             || std::env::var("HEADROOM_GEMINI_BATCH_CONTINUATION").as_deref() != Ok("1")
         {
-            return Self::default();
+            return None;
         }
-        let Some(base) = base_for(Provider::Gemini, false) else {
-            return Self::default();
-        };
+        let base = base_for(Provider::Gemini, false)?;
         let mut salt = [0; 32];
         if rustls::crypto::ring::default_provider()
             .secure_random
             .fill(&mut salt)
             .is_err()
         {
-            return Self::default();
+            return None;
         }
         let mut pool = Pool::new(base, salt);
         // Existing one-round deployments never incur additional calls unless
@@ -180,16 +198,20 @@ impl BatchRuntime {
             Err(std::env::VarError::NotPresent) => 1,
             Ok(raw) => match raw.parse::<u8>() {
                 Ok(n @ 1..=MAX_ROUNDS) if raw.len() == 1 => n,
-                _ => return Self::default(),
+                _ => return None,
             },
-            _ => return Self::default(),
+            _ => return None,
         };
         pool.user_arrays = std::env::var("HEADROOM_GEMINI_BATCH_USER_ARRAYS").as_deref() == Ok("1");
-        Self(Some(Arc::new(pool)))
+        if wire_only && !pool.user_arrays {
+            return None;
+        }
+        pool.wire_only = wire_only;
+        Some(Arc::new(pool))
     }
 
     pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
-        let pool = req.extensions().get::<Self>()?.0.as_ref()?;
+        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
         if route.provider != Provider::Gemini
             || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
         {
@@ -364,7 +386,8 @@ impl Candidate {
         }
         let reserved = self.pool.reserve(original.len())?;
         let source = requests(value)?;
-        if source.keys().any(|k| k.len() > 256 || k.trim().is_empty())
+        if (self.pool.wire_only && source.len() != 1)
+            || source.keys().any(|k| k.len() > 256 || k.trim().is_empty())
             || source
                 .values()
                 .any(|v| !v.is_object() || !model_matches(v, model))
@@ -387,9 +410,7 @@ impl Candidate {
         let mut summary = CompressionSummary::default();
         for row in rows {
             let request = row.get_mut("request")?;
-            if let Some((new, local)) =
-                prepare_row(state, request, model, &store, self.pool.user_arrays)
-            {
+            if let Some((new, local)) = prepare_row(state, request, model, &store, &self.pool) {
                 *request = new;
                 summary.ccr_hashes.extend(local.ccr_hashes);
                 summary.strategies.extend(local.strategies);
@@ -405,6 +426,11 @@ impl Candidate {
         if sent.len() >= original.len() || summary.tokens_saved() == 0 {
             return None;
         }
+        let wire = if self.pool.wire_only {
+            Some(Box::new(Wire046::capture(value, original, &sent)?))
+        } else {
+            None
+        };
         let sent = Bytes::from(sent.into_boxed_slice());
         let submission = Arc::new(Submission {
             created: Instant::now(),
@@ -414,6 +440,7 @@ impl Candidate {
             phase: tokio::sync::Mutex::new(Phase::Pending {
                 original: Bytes::copy_from_slice(original),
                 sent: sent.clone(),
+                wire,
                 _bytes: reserved._bytes,
             }),
         });
@@ -438,7 +465,7 @@ fn prepare_row(
     original: &Value,
     model: &str,
     store: &CompressionStore,
-    user_arrays: bool,
+    pool: &Pool,
 ) -> Option<(Value, CompressionSummary)> {
     if !original.as_object()?.keys().all(|k| {
         matches!(
@@ -473,16 +500,18 @@ fn prepare_row(
     }
     let mut request = original.clone();
     let mut local = CompressionSummary::default();
-    compact_history(
-        state,
-        &mut request,
-        model,
-        Operation::Batch,
-        &mut local,
-        Some(store),
-    )?;
-    if local.ccr_hashes.is_empty() && user_arrays {
-        compact_user_array(state, &mut request, store, &mut local)?;
+    if !pool.wire_only {
+        compact_history(
+            state,
+            &mut request,
+            model,
+            Operation::Batch,
+            &mut local,
+            Some(store),
+        )?;
+    }
+    if local.ccr_hashes.is_empty() && pool.user_arrays {
+        compact_user_array(state, &mut request, store, &mut local, pool.wire_only)?;
     }
     if local.ccr_hashes.is_empty() {
         return None;
@@ -510,9 +539,14 @@ fn prepare_row(
             }
         }
     }
+    let description = if pool.wire_only {
+        Wire046::TOOL_DESCRIPTION
+    } else {
+        "Retrieve the original content using a hash from a compression marker."
+    };
     let definition = json!({
         "name":RETRIEVE,
-        "description":"Retrieve the original content using a hash from a compression marker.",
+        "description":description,
         "parameters":{"type":"object","properties":{"hash":{"type":"string","description":"Hash key from the compression marker"}},"required":["hash"]}
     });
     match position {
@@ -534,6 +568,7 @@ fn compact_user_array(
     request: &mut Value,
     store: &CompressionStore,
     summary: &mut CompressionSummary,
+    wire_only: bool,
 ) -> Option<()> {
     use headroom_core::{
         ccr::{ccr_hash, scalar_sentinel},
@@ -589,10 +624,21 @@ fn compact_user_array(
     if dropped == 0 || *marker != scalar_sentinel(dropped, result.cache_key.as_deref()?, dropped) {
         return None;
     }
-    // Bind the sentinel to the exact submitted text, including whitespace,
-    // rather than SmartCrusher's short key for the normalized JSON.
+    // Never index storage or the summary under a short alias. Only an
+    // explicitly selected single-row profile keeps the canonical marker.
     let hash = ccr_hash(source);
-    *marker = Value::String(scalar_sentinel(dropped, &hash, dropped));
+    if !wire_only {
+        *marker = Value::String(scalar_sentinel(dropped, &hash, dropped));
+    } else {
+        let compact = serde_json::to_string(&items).ok()?;
+        let alias = headroom_core::ccr::ccr_hash12(&compact);
+        if result.cache_key.as_deref()? != alias
+            || source.contains(&alias)
+            || compact.contains(&alias)
+        {
+            return None;
+        }
+    }
     let wire = serde_json::to_string(reduced).ok()?;
     let after = counter.count_text(&wire);
     if wire.len() >= source.len()
@@ -845,6 +891,7 @@ impl Transaction {
         let Phase::Pending {
             original,
             sent,
+            wire,
             _bytes,
         } = std::mem::replace(&mut *phase, Phase::Spent)
         else {
@@ -854,10 +901,10 @@ impl Transaction {
         let done = resolve(
             &sub.model,
             name,
-            &original,
-            &sent,
+            (&original, &sent),
             status,
             pool.max_rounds,
+            wire.as_deref(),
             |path, body| {
                 attempted = true;
                 async move {
@@ -877,6 +924,7 @@ impl Transaction {
             *phase = Phase::Pending {
                 original,
                 sent,
+                wire,
                 _bytes,
             };
             return None;
@@ -1018,6 +1066,7 @@ mod tests {
                 Phase::Pending {
                     original: Bytes::new(),
                     sent: Bytes::new(),
+                    wire: None,
                     _bytes: reserved._bytes,
                 }
             };

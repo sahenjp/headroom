@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use super::{Block, Phase};
 
+mod signed;
+
 fn identifier(v: &Value, is_call_id: bool) -> Option<&str> {
     let s = v.as_str()?;
     ((1..=64).contains(&s.len())
@@ -107,7 +109,7 @@ fn tool_result(block: &Value, lifted: &mut Vec<Value>) -> Option<Value> {
 
 // Consecutive user messages can be one parallel tool-result turn. Do not
 // strand a later result behind a sibling text/image from the previous message.
-fn turn(group: &[Value]) -> Option<Value> {
+fn turn(group: &[Value], signed: bool) -> Option<Value> {
     let role = group.first()?["role"].as_str()?;
     let mut results = Vec::new();
     let mut other = Vec::new();
@@ -127,7 +129,19 @@ fn turn(group: &[Value]) -> Option<Value> {
                     cache_point(b, &mut results)?;
                     continue;
                 }
+                ("assistant", "thinking") if signed && other.is_empty() && siblings.is_empty() => {
+                    signed::history(b)?
+                }
                 ("assistant", "tool_use") => {
+                    if signed
+                        && other
+                            .first()
+                            .or_else(|| siblings.first())?
+                            .get("reasoningContent")
+                            .is_none()
+                    {
+                        return None;
+                    }
                     let id = identifier(&b["id"], true)?;
                     let name = identifier(&b["name"], false)?;
                     let input = b["input"].as_object()?;
@@ -197,14 +211,13 @@ fn tools(v: &Value, out: &mut Value, history: bool) -> Option<()> {
     Some(())
 }
 
-pub(super) fn request(v: &Value) -> Option<Value> {
-    if v.get("thinking").is_some_and(|t| t["type"] != "disabled") {
-        return None;
-    }
+pub(super) fn request(v: &Value, target: &str) -> Option<Value> {
+    let mut out = json!({});
+    let signed = signed::configure(v, target, &mut out)?;
     let messages = v["messages"]
         .as_array()?
         .chunk_by(|a, b| a["role"] == b["role"])
-        .map(turn)
+        .map(|group| turn(group, signed))
         .collect::<Option<Vec<_>>>()?;
     let history = messages.iter().any(|m| {
         m["content"].as_array().is_some_and(|blocks| {
@@ -230,7 +243,7 @@ pub(super) fn request(v: &Value) -> Option<Value> {
             config[name] = value.clone();
         }
     }
-    let mut out = json!({"inferenceConfig":config});
+    out["inferenceConfig"] = config;
     out["messages"] = Value::Array(messages);
     if let Some(k) = v.get("top_k") {
         out["additionalModelRequestFields"] = json!({"top_k":k.as_u64()?});
@@ -305,15 +318,22 @@ fn tool_use(v: &Value, initial: bool) -> Option<Value> {
     Some(json!({"type":"tool_use","id":id,"name":name,"input":input}))
 }
 
-pub(super) fn response(v: &Value) -> Option<Value> {
+pub(super) fn response(v: &Value, signed: bool) -> Option<Value> {
     let msg = &v["output"]["message"];
     if msg["role"] != "assistant" {
         return None;
     }
     let mut content = Vec::new();
-    for block in msg["content"].as_array()? {
+    for (index, block) in msg["content"].as_array()?.iter().enumerate() {
         if block.as_object()?.len() != 1 {
             return None;
+        }
+        if let Some(r) = block.get("reasoningContent") {
+            if !signed || index != 0 {
+                return None;
+            }
+            signed::append(r, &mut content)?;
+            continue;
         }
         content.push(if let Some(text) = block.get("text") {
             json!({"type":"text","text":text.as_str()?})
@@ -327,15 +347,28 @@ pub(super) fn response(v: &Value) -> Option<Value> {
     )
 }
 
-#[derive(Default)]
 pub(super) struct Stream {
     pending_stop: Option<&'static str>,
+    prefix: signed::Prefix,
 }
 
 impl Stream {
-    // One AWS frame can yield zero (pending stop), one, or two SSE events.
-    // The shared Messages state machine then validates indices and tool input.
-    pub(super) fn events(&mut self, kind: &str, v: &Value, phase: &Phase) -> Option<Vec<Value>> {
+    pub(super) fn new(signed: bool) -> Self {
+        Self {
+            pending_stop: None,
+            prefix: signed::Prefix::new(signed),
+        }
+    }
+
+    // A closed signed prefix emits up to four events in one batch. The
+    // shared Messages state machine then validates indices and tool input.
+    pub(super) fn events(
+        &mut self,
+        kind: &str,
+        v: &Value,
+        phase: &Phase,
+        next: u64,
+    ) -> Option<Vec<Value>> {
         if let Some(reason) = self.pending_stop.take() {
             if kind != "metadata" {
                 return None;
@@ -345,7 +378,30 @@ impl Stream {
                 json!({"type":"message_stop"}),
             ]);
         }
-        let index = || v["contentBlockIndex"].as_u64();
+        let part = match kind {
+            "contentBlockStart" => v.get("start"),
+            "contentBlockDelta" => v.get("delta"),
+            _ => None,
+        };
+        if let Some(p) = part.filter(|p| p.get("reasoningContent").is_some()) {
+            if *phase != Phase::Ready
+                || next != 0
+                || v["contentBlockIndex"].as_u64()? != 0
+                || p.as_object()?.len() != 1
+            {
+                return None;
+            }
+            self.prefix
+                .push(kind == "contentBlockStart", &p["reasoningContent"])?;
+            return Some(Vec::new());
+        }
+        if self.prefix.pending() {
+            if kind != "contentBlockStop" || v["contentBlockIndex"].as_u64()? != 0 {
+                return None;
+            }
+            return self.prefix.finish();
+        }
+        let index = || self.prefix.index(v["contentBlockIndex"].as_u64()?);
         let mut events = Vec::new();
         match kind {
             "messageStart" if v["role"] == "assistant" => {
