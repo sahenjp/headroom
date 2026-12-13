@@ -7,6 +7,8 @@
 
 #[path = "fixed_tables.rs"]
 mod fixed_tables;
+#[path = "fixed_tool_text.rs"]
+pub(super) mod fixed_tool_text;
 
 use super::{HeaderMap, Method};
 use axum::body::Bytes;

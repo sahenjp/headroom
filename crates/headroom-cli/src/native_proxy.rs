@@ -1,6 +1,8 @@
 //! Explicit fixed-origin mode; ordinary provider routing remains separate.
 use clap::Parser;
-use headroom_proxy::server::fixed_origin::{FixedOrigin, Interceptor};
+use headroom_proxy::server::fixed_origin::{
+    FixedOrigin, FixedProfile, Interceptor, Rollout, RolloutChannel, RolloutFeatures, VertexCaller,
+};
 use std::{net::SocketAddr, time::Duration};
 
 #[derive(Parser)]
@@ -10,10 +12,28 @@ use std::{net::SocketAddr, time::Duration};
     about = "Loopback reverse proxy for one trusted HTTP(S) origin"
 )]
 pub struct Options {
-    /// Select the stable rollout policy. Other channels fail before the listener binds.
-    #[arg(long, env = "HEADROOM_ROLLOUT_CHANNEL", default_value = "stable",
-        value_parser = StableRollout::parse, hide_env_values = true)]
-    rollout_channel: StableRollout,
+    /// Select the rollout channel: stable, beta, canary or dev.
+    #[arg(
+        long,
+        env = "HEADROOM_ROLLOUT_CHANNEL",
+        default_value = "stable",
+        hide_env_values = true
+    )]
+    rollout_channel: RolloutChannel,
+    /// Request rollout features. Native Bedrock cannot be activated on this listener.
+    #[arg(
+        long,
+        env = "HEADROOM_FEATURES",
+        default_value = "",
+        hide_env_values = true
+    )]
+    features: RolloutFeatures,
+    /// Permit the registry-only canary probe below its channel. Disqualifies this policy.
+    #[arg(long, env = "HEADROOM_UNSAFE_ALLOW_UNSTABLE_FEATURES", default_value_t = false, action = clap::ArgAction::Set)]
+    unsafe_allow_unstable_features: bool,
+    /// False vetoes native Bedrock; an effective enablement fails before binding.
+    #[arg(long, env = "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE", action = clap::ArgAction::Set)]
+    enable_bedrock_native: Option<bool>,
     /// Bind a loopback IPv4 or IPv6 socket.
     #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
@@ -23,9 +43,9 @@ pub struct Options {
     /// Observe Responses SSE metadata; false passes stream bytes through unobserved.
     #[arg(long, env = "HEADROOM_PROXY_ENABLE_RESPONSES_STREAMING", default_value_t = true, action = clap::ArgAction::Set)]
     enable_responses_streaming: bool,
-    /// Force off supported rollout features. Supported here: openai_responses_streaming.
+    /// Veto requested features, including those requested by legacy flags.
     #[arg(long, env = "HEADROOM_DISABLE_FEATURES", default_value = "")]
-    disable_features: String,
+    disable_features: RolloutFeatures,
     /// Collect local aggregate estimates and serve stats endpoints. Off by default.
     #[arg(long, env = "HEADROOM_PROXY_STATS", default_value_t = false, action = clap::ArgAction::Set)]
     stats: bool,
@@ -38,9 +58,27 @@ pub struct Options {
     /// Fixed-profile event verbosity; requests and account data are not logged.
     #[arg(long, default_value = "info")]
     log_level: String,
+    /// Rewrite HTTP Host to the upstream authority (default).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    rewrite_host: bool,
+    /// Preserve a validated local Host for ordinary HTTP to a literal loopback peer only.
+    #[arg(long)]
+    no_rewrite_host: bool,
     /// Single pinned upstream, HTTPS or loopback HTTP. No credentials or query string.
     #[arg(long, env = "HEADROOM_PROXY_UPSTREAM", hide_env_values = true)]
     upstream: String,
+    /// Native ADC is unsupported; true fails closed. Use explicit caller authorization instead.
+    #[arg(long, env = "HEADROOM_PROXY_ENABLE_VERTEX_NATIVE", default_value_t = false, action = clap::ArgAction::Set)]
+    enable_vertex_native: bool,
+    /// Dedicated Vertex Claude listener: one project, exact regional origin, caller Bearer.
+    #[arg(long, requires = "vertex_region")]
+    vertex_caller_project: Option<String>,
+    /// Location for the dedicated Vertex listener, e.g. us-central1.
+    #[arg(long, requires = "vertex_caller_project")]
+    vertex_region: Option<String>,
+    /// Require a literal HTTP loopback endpoint and fixture-only.* synthetic tokens.
+    #[arg(long, requires = "vertex_caller_project")]
+    vertex_loopback_fixture: bool,
     /// Request deadline, e.g. 250ms, 30s or 2m.
     #[arg(long, default_value = "600s", value_parser = duration)]
     upstream_timeout: Duration,
@@ -53,7 +91,7 @@ pub struct Options {
     /// Intercept LLM JSON POSTs. Off mode still handles admission and cache metadata.
     #[arg(long, env = "HEADROOM_PROXY_COMPRESSION", default_value_t = false)]
     compression: bool,
-    /// Off handles metadata. tables-046 adds local, reversible flat tool tables only.
+    /// Off: metadata. tables-046: reversible tables. tool-text-046: local archived logs/diffs.
     #[arg(
         long,
         env = "HEADROOM_PROXY_COMPRESSION_MODE",
@@ -61,6 +99,10 @@ pub struct Options {
         default_value = "off"
     )]
     compression_mode: CompressionMode,
+    /// For tool-text-046 only. New absolute directory under a private (0700)
+    /// directory. Originals persist in plaintext until you remove them.
+    #[arg(long, value_name = "NEW_DIR")]
+    tool_text_archive: Option<std::path::PathBuf>,
     /// Optional tighter interceptor limit. Oversize selected bodies get HTTP 413.
     #[arg(long, value_parser = body_limit)]
     compression_max_body_bytes: Option<usize>,
@@ -82,6 +124,8 @@ enum CompressionMode {
     Off,
     #[value(name = "tables-046")]
     Tables046,
+    #[value(name = "tool-text-046")]
+    ToolText046,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -109,44 +153,39 @@ fn body_limit(text: &str) -> Result<usize, String> {
     Ok(bytes as usize)
 }
 
-/// A validated capability for this fixed-origin listener's sole policy.
-/// Match v0.46.0 (af9f752) RolloutChannel::from_str for stable values.
-/// Never silently downgrade a requested preview or activate a provider.
-#[derive(Clone, Copy, Debug)]
-struct StableRollout;
-
-impl StableRollout {
-    fn parse(raw: &str) -> Result<Self, &'static str> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "stable" | "prod" | "production" => Ok(Self),
-            _ => Err("this listener supports only the stable rollout channel"),
-        }
-    }
-
-    fn responses_enabled(self, flag: bool, disabled: &str) -> anyhow::Result<bool> {
-        let mut enabled = flag;
-        for name in disabled.split([',', ';']) {
-            match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-                "" => {}
-                "openai_responses_streaming" => enabled = false,
-                _ => anyhow::bail!("unrecognized or unsupported rollout feature for this profile"),
-            }
-        }
-        Ok(enabled)
-    }
-}
-
 impl Options {
     fn interceptor(&self) -> Option<Interceptor> {
         self.compression.then_some(match self.compression_mode {
-            CompressionMode::Off | CompressionMode::Tables046 => Interceptor::Off {
-                max_body_bytes: self.compression_max_body_bytes,
-                beta_header_sticky: matches!(self.beta_header_sticky, Sticky::Enabled),
-            },
+            CompressionMode::Off | CompressionMode::Tables046 | CompressionMode::ToolText046 => {
+                Interceptor::Off {
+                    max_body_bytes: self.compression_max_body_bytes,
+                    beta_header_sticky: matches!(self.beta_header_sticky, Sticky::Enabled),
+                }
+            }
         })
     }
 
+    fn rollout(&self) -> std::io::Result<Rollout> {
+        Rollout::resolve(
+            self.rollout_channel,
+            self.features,
+            self.disable_features,
+            self.unsafe_allow_unstable_features,
+            self.enable_responses_streaming,
+            self.enable_bedrock_native,
+        )
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
+        if self.enable_vertex_native {
+            anyhow::bail!("Vertex ADC is unsupported; use --vertex-caller-project and --vertex-region for caller authorization");
+        }
+        let rollout = self.rollout()?;
+        if self.unsafe_allow_unstable_features {
+            eprintln!(
+                "warning: unsafe rollout override active; policy is not qualification eligible"
+            );
+        }
         let interceptor = self.interceptor();
         let settings = FixedOrigin {
             listen: self.listen,
@@ -155,26 +194,48 @@ impl Options {
             enable_conversations_passthrough: self.enable_conversations_passthrough,
             log_level: self.log_level,
             metrics_require_loopback: self.metrics_require_loopback,
-            enable_responses_streaming: self
-                .rollout_channel
-                .responses_enabled(self.enable_responses_streaming, &self.disable_features)?,
+            enable_responses_streaming: rollout.responses_enabled(),
             upstream: self.upstream,
             max_body_bytes: self.max_body_bytes,
             timeout: self.upstream_timeout,
             connect_timeout: self.upstream_connect_timeout,
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
-        if matches!(self.compression_mode, CompressionMode::Tables046) {
-            let interceptor =
-                interceptor.ok_or_else(|| anyhow::anyhow!("tables-046 requires --compression"))?;
-            settings
-                .run_with_local_tables(shutdown(), self.enable_responses_streaming, interceptor)
-                .await?;
-        } else {
-            settings
-                .run_with_interceptor(shutdown(), self.enable_responses_streaming, interceptor)
-                .await?;
+        let mut profile = FixedProfile::new(rollout, interceptor);
+        if self.no_rewrite_host || !self.rewrite_host {
+            profile = profile.preserve_local_host();
         }
+        if let (Some(project), Some(region)) = (self.vertex_caller_project, self.vertex_region) {
+            anyhow::ensure!(
+                !self.compression && matches!(self.compression_mode, CompressionMode::Off),
+                "the Vertex caller profile requires compression off"
+            );
+            profile = profile.with_vertex_caller(VertexCaller {
+                project,
+                region,
+                loopback_fixture: self.vertex_loopback_fixture,
+                max_body_bytes: self.compression_max_body_bytes,
+            });
+        }
+        match (self.compression_mode, self.tool_text_archive) {
+            (CompressionMode::ToolText046, Some(path)) => {
+                anyhow::ensure!(
+                    interceptor.is_some(),
+                    "tool-text-046 requires --compression"
+                );
+                profile = profile.with_archived_tools(path);
+            }
+            (CompressionMode::ToolText046, None) => {
+                anyhow::bail!("tool-text-046 requires --tool-text-archive NEW_DIR");
+            }
+            (_, Some(_)) => anyhow::bail!("--tool-text-archive is only valid with tool-text-046"),
+            (CompressionMode::Tables046, None) => {
+                anyhow::ensure!(interceptor.is_some(), "tables-046 requires --compression");
+                profile = profile.with_local_tables();
+            }
+            (CompressionMode::Off, None) => {}
+        }
+        settings.run_with_profile(shutdown(), profile).await?;
         Ok(())
     }
 }
@@ -195,36 +256,55 @@ async fn shutdown() {
 mod tests {
     use super::*;
     #[test]
-    fn only_stable_policy_can_resolve_the_responses_gate() {
-        for value in [
-            "",
-            " ",
-            "stable",
-            " Stable ",
-            "PROD",
-            "production",
-            "PrOdUcTiOn",
+    fn channel_aliases_and_rollout_vetoes_are_validated_before_binding() {
+        for (values, channel) in [
+            (
+                &["", " ", "stable", " Stable ", "PROD", "PrOdUcTiOn"][..],
+                RolloutChannel::Stable,
+            ),
+            (&["beta", " preview "], RolloutChannel::Beta),
+            (&["canary", "NIGHTLY"], RolloutChannel::Canary),
+            (&["dev", "DeVeLoPmEnT"], RolloutChannel::Dev),
         ] {
-            let policy = StableRollout::parse(value).unwrap();
-            assert!(policy.responses_enabled(true, "").unwrap());
-            assert!(!policy.responses_enabled(false, "").unwrap());
-            assert!(!policy
-                .responses_enabled(true, " ;OPENAI-Responses-Streaming, ")
-                .unwrap());
-            assert!(policy.responses_enabled(true, "unknown").is_err());
+            for value in values {
+                assert_eq!(value.parse::<RolloutChannel>().unwrap(), channel);
+            }
         }
-        for value in [
-            "beta",
-            "preview",
-            "canary",
-            "nightly",
-            "dev",
-            "development",
-            "stabel",
-            "stable,canary",
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                ["headroom-proxy", "--upstream", "http://127.0.0.1:8888"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        for (name, value) in [
+            ("--rollout-channel", "stabel"),
+            ("--rollout-channel", "stable,canary"),
+            ("--features", "unknown"),
+            ("--disable-features", "canary_probe;bad"),
         ] {
-            assert!(StableRollout::parse(value).is_err(), "{value}");
+            assert!(parse(&[name, value]).is_err());
         }
+        assert!(parse(&["--features", "native-bedrock"])
+            .unwrap()
+            .rollout()
+            .is_err());
+        assert!(parse(&["--enable-bedrock-native", "true"])
+            .unwrap()
+            .rollout()
+            .is_err());
+        let policy = parse(&[
+            "--features",
+            " ;OPENAI-Responses-Streaming;native_bedrock,",
+            "--disable-features",
+            "openai_responses_streaming",
+            "--enable-bedrock-native",
+            "false",
+        ])
+        .unwrap()
+        .rollout()
+        .unwrap();
+        assert!(!policy.responses_enabled());
     }
 
     #[test]

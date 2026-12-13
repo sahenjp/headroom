@@ -222,3 +222,243 @@ async fn wire_only_binds_scope_model_row_and_concurrent_duplicate_polls() {
     verify_passthrough(app.poll(), &wire, &provider).await;
     server.abort();
 }
+
+fn native_row(key: &str, source: &str) -> Value {
+    let parts: Vec<_> = source.lines().map(|s| json!({"text": s})).collect();
+    json!({"metadata":{"key":key},"request":{
+        "contents":[{"role":"user","parts":parts}],
+        "systemInstruction":{"parts":[{"text":"Preserve."},{"text":key}]},
+        "tools":[{"googleSearch":{}},{"functionDeclarations":[
+            {"name":"lookup","description":"Look up a record.","parameters":{"type":"OBJECT"}}
+        ]},{"codeExecution":{}}]
+    }})
+}
+
+#[tokio::test]
+async fn extended_rejects_ambiguous_submissions_as_an_entire_batch() {
+    let _settings = SETTINGS.lock().await;
+    let (_, text, compact) = fixture();
+    let alias = ccr_hash12(&compact);
+    let row = native_row("fixture", &text);
+    let wire = status(&alias).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "3");
+    let body = create(json!([row]));
+    std::env::set_var(WIRE, "extended");
+    let no_arrays = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+    let no_cont = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
+    std::env::set_var(WIRE, "extended ");
+    let typo = Proxy::start(false, false, None).await;
+    std::env::set_var(WIRE, "1");
+    for rejected in [
+        no_arrays,
+        no_cont,
+        typo,
+        Proxy::start(false, false, None).await,
+    ] {
+        assert_eq!(rejected.create(&body).await, ACCEPTED);
+        assert_eq!(take(&provider)[0].data.as_ref(), body.as_bytes());
+        verify_passthrough(rejected.poll(), &wire, &provider).await;
+    }
+    std::env::set_var(WIRE, "extended");
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    let mut image = row.clone();
+    image["request"]["contents"][0]["parts"][1] = json!({"inlineData":{"data":"AA=="}});
+    let mut mixed = native_row("other", &text.replace("Example", "Report"));
+    mixed["request"]["systemInstruction"]["parts"][0]["thought"] = json!(true);
+    let mut external = row.clone();
+    external["request"]["tools"][0] = json!({"urlContext":{}});
+    let mut duplicate_tool = row.clone();
+    duplicate_tool["request"]["tools"][0] = json!({"codeExecution":{}});
+    let mut reserved = row.clone();
+    reserved["request"]["tools"][1]["functionDeclarations"][0]["name"] =
+        json!("mcp__headroom__headroom_retrieve");
+    let mut hidden = native_row("hidden", &text.replace("Example", "Report"));
+    let hidden_alias = format!(r"\u{:04x}{}", alias.as_bytes()[0], &alias[1..]);
+    hidden["request"]["contents"][0]["parts"][94]["text"] = json!(format!(
+        r#"  "Record containing an ambiguous reference {hidden_alias}", "#
+    ));
+    for invalid in [
+        create(json!([
+            row,
+            native_row("fixture", &text.replace("Example", "Report"))
+        ])),
+        create(json!([row, native_row("other", &compact)])), // same compact hash
+        create(json!([row, hidden])),
+        create(json!([row, mixed])),
+        create(json!([image])),
+        create(json!([external])),
+        create(json!([duplicate_tool])),
+        create(json!([reserved])),
+        body.replace("fixture", " fixture"),
+        body.replace(
+            r#""input_config":"#,
+            r#""display_name":123,"input_config":"#,
+        ),
+        body.replace(
+            r#""input_config":"#,
+            r#""display_name":"   ","input_config":"#,
+        ),
+        body.replace(r#""role":"user""#, r#""role":"model""#),
+        body.replace(r#""role":"user""#, r#""role":null"#),
+        body.replace("Preserve.", &alias),
+        body.replace("Preserve.", "<<ccr:0123456789ab>>"),
+        body.replace("functionDeclarations", "function_declarations"),
+        body.replace("input_config", "inputConfig"),
+    ] {
+        assert_ne!(invalid, body);
+        assert_eq!(app.create(&invalid).await, ACCEPTED);
+        let sent = take(&provider);
+        assert!(sent.len() == 1 && sent[0].data.as_ref() == invalid.as_bytes());
+        verify_passthrough(app.poll(), &wire, &provider).await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn extended_preflights_all_aliases_before_sending_and_replays_reversed_rows_once() {
+    let _settings = SETTINGS.lock().await;
+    let (_, text, compact) = fixture();
+    let (b_text, b_compact) = (
+        text.replace("Example", "Report"),
+        compact.replace("Example", "Report"),
+    );
+    let (a, b) = (ccr_hash12(&compact), ccr_hash12(&b_compact));
+    let plain = json!({"metadata":{"key":"plain"},"request":{
+        "contents":[{"role":"user","parts":[{"text":"Short."}]}]
+    }});
+    let body = create(json!([
+        native_row("first", &text),
+        plain,
+        native_row("last", &b_text)
+    ]));
+    let mut signed = retrieve(&b);
+    signed["functionCall"]["id"] = json!("call-1");
+    signed["thoughtSignature"] = json!("opaque-signature");
+    let success = result(json!([
+        key_response("last", json!([signed])),
+        key_response("plain", json!([{"text":"Preserve."}])),
+        key_response("first", json!([retrieve(&a)]))
+    ]));
+    let wire = success.to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "3");
+    std::env::set_var(WIRE, "extended");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    assert_eq!(app.create(&body).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    let requests = &sent["batch"]["input_config"]["requests"]["requests"];
+    assert_eq!(requests[1], plain);
+    for (i, label) in [(0, &a), (2, &b)] {
+        let request = &requests[i]["request"];
+        assert!(request["contents"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(label));
+        assert_eq!(
+            request["tools"][1]["functionDeclarations"][0]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            request["tools"][1]["functionDeclarations"][1]["name"],
+            "headroom_retrieve"
+        );
+        assert!(app.state.store.as_ref().unwrap().retrieve(label).is_none());
+    }
+    for denied in [
+        app.poll().header("x-goog-api-key", "different"),
+        app.poll().header("x-goog-user-project", "other"),
+        app.request(Method::GET, &POLL.replace("team", "another"))
+            .header("x-goog-api-key", KEY),
+    ] {
+        verify_passthrough(denied, &wire, &provider).await;
+    }
+    let mut wrong_plain = success.clone();
+    wrong_plain["response"]["responses"][1] = key_response("plain", json!([retrieve(&a)]));
+    let mut mixed = success.clone();
+    mixed["response"]["responses"][2] = key_response(
+        "first",
+        json!([retrieve(&a), {"functionCall":{"name":"lookup"}}]),
+    );
+    let mut ambiguous = success.clone();
+    let final_candidates = &mut ambiguous["response"]["responses"][2]["response"]["candidates"];
+    let duplicate = final_candidates[0].clone();
+    final_candidates.as_array_mut().unwrap().push(duplicate);
+    for forged in [
+        ambiguous.to_string(),
+        wire.replace(&a, &b), // the first result is valid; do not spend before validating the last
+        wire.replace(&b, &a),
+        wire.replace("first", "last"),
+        wire.replace("opaque-signature", ""),
+        wire.replace("call-1", " "),
+        wire.replace(MODEL, "gemini-other"),
+        wire.replace("first", "unknown"),
+        wrong_plain.to_string(),
+        mixed.to_string(),
+    ] {
+        assert_ne!(forged, wire);
+        provider.lock().unwrap().result = forged.clone();
+        verify_passthrough(app.poll(), &forged, &provider).await;
+    }
+    provider.lock().unwrap().result = wire.clone();
+    let again = candidate(json!([retrieve(&b)]));
+    let finished_b = candidate(json!([{"text":"Last answer."}]));
+    let finished_a = candidate(json!([{"text":"First answer."}]));
+    queue(
+        &provider,
+        &[again.clone(), again, finished_b.clone(), finished_a.clone()],
+    );
+    let mut expected = success;
+    expected["response"]["responses"][0]["response"] = finished_b;
+    expected["response"]["responses"][2]["response"] = finished_a;
+    let polls: Vec<_> = (0..8).map(|_| start_poll(&app)).collect();
+    for poll in polls {
+        let raw = timeout(WAIT, poll).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected);
+    }
+    let posts: Vec<_> = take(&provider)
+        .into_iter()
+        .filter(|c| c.method == Method::POST)
+        .collect();
+    assert_eq!(posts.len(), 4);
+    for (i, call) in posts.iter().enumerate() {
+        let (idx, key, original, canonical) = if i < 3 {
+            (2, "last", &b_text, &b_compact)
+        } else {
+            (0, "first", &text, &compact)
+        };
+        let replay: Value = serde_json::from_slice(&call.data).unwrap();
+        assert_eq!(replay["tools"], requests[idx]["request"]["tools"]);
+        assert_eq!(
+            replay["systemInstruction"]["parts"],
+            json!([{"text":format!("Preserve.\n{key}")}])
+        );
+        let history = replay["contents"].as_array().unwrap();
+        assert_eq!(history[0]["parts"], json!([{"text":original}]));
+        if i < 3 {
+            assert_eq!(history[1]["parts"][0], signed);
+            assert_eq!(history[2]["parts"][0]["functionResponse"]["id"], "call-1");
+        }
+        let recovered = &history.last().unwrap()["parts"][0]["functionResponse"]["response"];
+        assert_eq!(
+            recovered["original_content"].as_str(),
+            Some(canonical.as_str())
+        );
+        assert_eq!(recovered["original_item_count"], 0);
+        assert_eq!(call.headers["x-goog-api-key"], KEY);
+        assert!(!call.headers.contains_key("x-headroom-token"));
+    }
+    verify_passthrough(
+        app.poll().header("x-goog-api-key", "other"),
+        &wire,
+        &provider,
+    )
+    .await;
+    server.abort();
+}

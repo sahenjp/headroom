@@ -35,11 +35,21 @@ pub struct SseFramer {
     skip_lf: bool,
     done: bool,
     started: bool,
+    native_frames: bool,
 }
 
 impl SseFramer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The pinned Vertex tee accepts only complete LF/LF or CRLF/CRLF
+    /// frames. Keep the more permissive public and legacy observer defaults.
+    pub(crate) fn native_frames() -> Self {
+        Self {
+            native_frames: true,
+            ..Self::default()
+        }
     }
 
     pub fn done_seen(&self) -> bool {
@@ -79,7 +89,12 @@ impl SseFramer {
             let mut i = self.scanned.max(1);
             while i < self.buf.len() {
                 let pair = (self.buf[i - 1], self.buf[i]);
-                if matches!(pair, (b'\n', b'\n' | b'\r') | (b'\r', b'\r')) {
+                let boundary = if self.native_frames {
+                    pair == (b'\n', b'\n') || (i >= 3 && &self.buf[i - 3..=i] == b"\r\n\r\n")
+                } else {
+                    matches!(pair, (b'\n', b'\n' | b'\r') | (b'\r', b'\r'))
+                };
+                if boundary {
                     break;
                 }
                 i += 1;
@@ -99,7 +114,7 @@ impl SseFramer {
             self.scanned = 0;
             let frame = self.buf.split_to(end);
             let first = !std::mem::replace(&mut self.started, true);
-            match parse_block(&frame, first) {
+            match parse_block(&frame, first, self.native_frames) {
                 Ok(None) => continue,
                 Ok(Some(event)) => {
                     self.done |= event.is_done_sentinel();
@@ -112,18 +127,27 @@ impl SseFramer {
 
     pub(crate) fn take_tail(&mut self) -> Result<Option<SseEvent>, FramingError> {
         let first = !std::mem::replace(&mut self.started, true);
-        parse_block(&self.take_remaining(), first)
+        if self.native_frames {
+            self.take_remaining();
+            return Ok(None);
+        }
+        parse_block(&self.take_remaining(), first, false)
     }
 }
 
-fn parse_block(mut bytes: &[u8], first: bool) -> Result<Option<SseEvent>, FramingError> {
-    if first {
+fn parse_block(
+    mut bytes: &[u8],
+    first: bool,
+    native: bool,
+) -> Result<Option<SseEvent>, FramingError> {
+    if first && !native {
         bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     }
     let mut event_name = None;
     let mut data = BytesMut::new();
     let mut any = false;
-    for line in bytes.split(|c| matches!(c, b'\r' | b'\n')) {
+    for line in bytes.split(|&c| c == b'\n' || (!native && c == b'\r')) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() || line[0] == b':' {
             continue;
         }
@@ -191,6 +215,29 @@ mod tests {
                 assert_eq!(events[0].data_str().unwrap(), "日本語\n space\n");
                 assert!(events[1].is_done_sentinel() && f.done_seen());
                 assert_eq!(f.buffered_len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn native_tee_only_accounts_for_complete_native_frames() {
+        for end in ["\n", "\r\n", "\r"] {
+            let input = format!("event: x{end}data: one{end}{end}data: tail");
+            for split in 0..=input.len() {
+                let mut f = SseFramer::native_frames();
+                let mut values = Vec::new();
+                for chunk in [&input.as_bytes()[..split], &input.as_bytes()[split..]] {
+                    f.push(chunk);
+                    while let Some(frame) = f.next_event() {
+                        values.push(frame.unwrap().data);
+                    }
+                }
+                if end == "\r" {
+                    assert!(values.is_empty());
+                } else {
+                    assert_eq!(values, [Bytes::from_static(b"one")]);
+                }
+                assert!(f.take_tail().unwrap().is_none());
             }
         }
     }

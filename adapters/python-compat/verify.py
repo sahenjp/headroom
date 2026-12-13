@@ -626,6 +626,47 @@ class FrameworkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_dashboard_records_match_sdk_fields_after_rust_densification(self):
+        from dataclasses import asdict, replace
+        from datetime import datetime
+        import headroom
+        from headroom.parser import parse_messages
+        from headroom.tokenizers.estimator import EstimatingTokenCounter
+        from headroom.utils import compute_messages_hash, compute_prefix_hash
+        from headroom_analysis import describe_result
+        from headroom_local import Tokenizer
+        from headroom_rust_sdk import RustSDK
+
+        model = "local-estimation-v046"
+        stamp = datetime(2026, 1, 3)
+        opts = dict(request_id="test", timestamp=stamp, model=model)
+        counter = EstimatingTokenCounter()
+        sdk = RustSDK(port=CLIENT.port)
+        for anthropic in (False, True):
+            history = [{"role": "system", "content": "固定 2026-01-03T14:15:00Z"}] + messages(anthropic)
+            result = sdk.densify(history, model=model)
+            metrics, diff = describe_result(history, result, Tokenizer(counter), **opts)
+            self.assertGreater(result.tokens_saved, 0)
+            _, counts, waste = parse_messages(history, headroom.Tokenizer(counter))
+            expected = headroom.RequestMetrics(
+                **opts, stream=False, mode="optimize", tokens_input_before=counter.count_messages(history),
+                tokens_input_after=counter.count_messages(result.messages), block_breakdown=counts,
+                waste_signals=waste.to_dict(), stable_prefix_hash=compute_prefix_hash(result.messages),
+                cache_alignment_score=headroom.CacheAligner().get_alignment_score(history),
+                messages_hash=compute_messages_hash(history), transforms_applied=result.transforms_applied,
+            )
+            self.assertEqual(asdict(metrics), asdict(expected))
+            self.assertEqual(metrics.cache_alignment_score, 90.0)
+            reference = headroom.DiffArtifact("test", result.tokens_before, result.tokens_after,
+                                              result.tokens_saved, [headroom.TransformDiff(
+                                                  "rust_lossless", result.tokens_before, result.tokens_after,
+                                                  result.tokens_saved, details=", ".join(result.transforms_applied))])
+            self.assertEqual(asdict(diff), asdict(reference))
+            self.assertNotIn(RAW, str((diff, metrics)))
+            for invalid in (replace(result, lossless=None), replace(result, tokens_saved=-1)):
+                with self.assertRaises(ValueError):
+                    describe_result(history, invalid, Tokenizer(counter), **opts)
+
     def test_pinned_public_surface(self):
         import headroom
         from sdk_surface import inventory
@@ -722,9 +763,13 @@ if __name__ == "__main__":
                           LITELLM_TELEMETRY="False", AWS_EC2_METADATA_DISABLED="true",
                           PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
+        from verify_analysis import AnalysisTests, PairedAnalysisTests
+        from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
         if len(sys.argv) == 3:
@@ -735,6 +780,8 @@ if __name__ == "__main__":
             from headroom.transforms.compaction_codec import expand_compacted, same_json
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FrameworkTests))
             if "--reference" in sys.argv:
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedAnalysisTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHookTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedRelevanceTests))
@@ -743,6 +790,7 @@ if __name__ == "__main__":
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         CLIENT = RustCompressor(port=port)
+        PairedHookTests.port = port
         unused = "http://127.0.0.1:1"
         with subprocess.Popen([binary, "proxy", "--stateless", "--host", "127.0.0.1", "--port", str(port),
                                "--anthropic-api-url", unused, "--openai-api-url", unused],

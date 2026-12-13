@@ -86,34 +86,56 @@ class RustSDK:
                  hooks=None, config=None, **kwargs) -> CompressResult:
         if not messages or not optimize:
             return CompressResult(messages=messages)
-        if hooks is not None:
-            raise ValueError("custom hooks are not run by the Rust SDK bridge")
+        if hooks is not None and not all(callable(getattr(hooks, name, None)) for name in
+                                         ("pre_compress", "compute_biases", "post_compress")):
+            raise ValueError("expected compression hook methods")
         if type(model_limit) is not int or model_limit <= 0:
             raise ValueError("expected a positive model_limit")
         cfg = _check_config(config, kwargs)
-        result = self._client._request(messages, model)
-        if result is None:
+        run = None
+        veto = set()
+        if hooks is not None:
+            from headroom_rust_hooks import HookRun, route_trace
+
+            try:
+                run = HookRun(hooks, model)
+                veto = run.prepare(messages)
+                candidates = run.candidates(self._client, messages, veto)
+            except Exception:
+                # A failed veto or a request rewrite must not silently enable edits.
+                return CompressResult(messages=messages)
+        else:
+            result = self._client._request(messages, model)
+            candidates = result["messages"] if result is not None else None
+        if candidates is None:
             return CompressResult(messages=messages)
 
         # Never resolve an online tokenizer by model name. Recount the actual
         # output, since factoring, protected prefixes or reverts can change it.
         counter = EstimatingTokenCounter()
         diagnostics = [] if cfg.diagnostics or os.environ.get("HEADROOM_DIAGNOSTICS") == "1" else None
-        output, transforms = [], []
+        output, transforms, actions = [], [], []
+        # Lifecycle events describe the raw router result; agent factoring
+        # happens only after INPUT_COMPRESSED, as in SDK 0.46.
+        stage_cfg = replace(cfg, mode=None) if run else cfg
         reverted = 0
-        for i, (old, new) in enumerate(zip(messages, result["messages"], strict=True)):
+        for i, (old, new) in enumerate(zip(messages, candidates, strict=True)):
             if i < cfg.frozen_message_count:
                 chosen, action = old, "protected:frozen_prefix"
+            elif i in veto:
+                chosen, action = old, "protected:hook"
             elif i >= len(messages) - max(4, cfg.protect_recent):
                 chosen, action = old, "protected:recent"
             else:
-                chosen, action = _verify_message(old, new, cfg, counter)
+                chosen, action = _verify_message(old, new, stage_cfg, counter)
             output.append(chosen)
             if chosen is not old:
                 transforms.append("smart_crusher:compaction")
             if action == "reverted:unverified":
                 reverted += 1
-            if diagnostics is not None:
+            if run:
+                actions.append(action)
+            elif diagnostics is not None:
                 diagnostics.append(MessageDecision(
                     message_index=i, role=old.get("role", ""),
                     tokens_before=counter.count_message(old),
@@ -121,16 +143,35 @@ class RustSDK:
                 ))
 
         before, after = counter.count_messages(messages), counter.count_messages(output)
+        changed = bool(transforms)
+        if run:
+            transforms = route_trace(messages, output, actions, counter, cfg, diagnostics)
+            try:
+                run.routed(output, before, after, transforms)
+            except Exception:
+                return CompressResult(messages=messages)
+            if changed and cfg.mode == "agent":
+                for i, (old, new) in enumerate(zip(messages, output, strict=True)):
+                    if new is not old:
+                        output[i], action = _verify_message(old, new, cfg, counter)
+                        reverted += int(action == "reverted:unverified")
+                after = counter.count_messages(output)
         lossless = None
         if cfg.mode == "agent" or cfg.verify_lossless:
             lossless = not any(contains_removal_marker(str(m.get("content", ""))) for m in output)
-        return CompressResult(
-            messages=output if transforms else messages,
+        final = CompressResult(
+            messages=output if changed else messages,
             tokens_before=before, tokens_after=after, tokens_saved=before - after,
             compression_ratio=(before - after) / before if before else 0.0,
             transforms_applied=transforms, diagnostics=diagnostics, lossless=lossless,
             reverted_messages=reverted,
         )
+        if run:
+            try:
+                run.post(final)
+            except Exception:
+                return CompressResult(messages=messages)
+        return final
 
 
 class RustSession(RustSDK):
@@ -169,9 +210,9 @@ class RustSession(RustSDK):
         if (headroom_mode != "optimize" or headroom_output_buffer_tokens is not None
                 or headroom_tool_profiles is not None or kwargs):
             raise ValueError("only local optimization simulation is supported")
-        from headroom import CacheAligner, Tokenizer
-        from headroom.parser import parse_messages
-        from headroom.utils import compute_prefix_hash
+        from headroom_analysis import CacheAligner, compute_prefix_hash
+        from headroom_local import Tokenizer
+        from headroom_parser import parse_messages
 
         result = super().compress(messages, model=model, verify_lossless=True)
         if messages and result.lossless is not True:

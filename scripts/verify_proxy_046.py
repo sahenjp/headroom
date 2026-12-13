@@ -272,6 +272,50 @@ def neural(binary, upstream, settings, fixtures):
     print("Kompress: 3 message paths + HTTP/WS Responses x 2 profiles, exact model text and SQLite recovery")
 
 
+def stored_diff(binary, upstream):
+    """Never return a no-store MD5 hint from a storage-backed operation."""
+    raw = ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,61 +1,61 @@\n"
+           + " original contents preserved through retrieval\n" * 60 + "-before\n+after\n")
+    key = hashlib.sha256(raw.encode()).hexdigest()[:24]
+    hint = hashlib.md5(raw.encode(), usedforsecurity=False).hexdigest()[:24]
+    assert hint != key
+    body = {"mode": "default", "messages": [
+        {"role": "assistant", "tool_calls": [{"type": "function", "id": "x",
+         "function": {"name": "branch_view", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "x", "content": raw}, *TAIL,
+    ]}
+    for options in [(), ("--stateless",)]:
+        with proxy(binary, upstream, {}, *options) as (port, db):
+            result = json.loads(post(port, "/v1/compress", body))
+            sent = result["messages"][1]["content"]
+            if options:
+                assert sent == raw and not db.exists()
+            else:
+                assert key in sent and hint not in sent and sent != raw
+                assert json.loads(post(port, "/v1/retrieve", key.encode()))["original_content"] == raw
+                assert json.loads(post(port, "/v1/retrieve", hint.encode(), status=404))["status"] == "miss"
+                with contextlib.closing(http.client.HTTPConnection(HOST, port, timeout=10)) as conn:
+                    conn.request("GET", "/v1/retrieve/" + key, headers={"X-Headroom-Token": LISTENER})
+                    reply = conn.getresponse()
+                    assert reply.status == 200 and json.loads(reply.read())["original_content"] == raw
+    calls = [("headroom_compress", {"content": raw}), ("headroom_retrieve", {"hash": key}),
+             ("headroom_retrieve", {"hash": hint})]
+    stdin = "".join(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "id": seq,
+                                "params": {"name": name, "arguments": args}}) + "\n"
+                    for seq, (name, args) in enumerate(calls, 1))
+    with tempfile.TemporaryDirectory() as home:
+        run = subprocess.run([binary, "mcp", "serve", "--proxy-url", ""], env={"HOME": home},
+                             cwd=home, input=stdin, capture_output=True, text=True, timeout=30, check=True)
+        replies = [json.loads(line) for line in run.stdout.splitlines()]
+        assert [reply["id"] for reply in replies] == [1, 2, 3]
+        saved, hit, miss = [json.loads(r["result"]["content"][0]["text"]) for r in replies]
+        assert saved["transforms"] == ["diff_compressor"] and saved["hash"] == key
+        assert key in saved["compressed"] and hint not in saved["compressed"]
+        assert hit["source"] == "local" and hit["original_content"] == raw
+        assert miss["outcome"] == "miss"
+    print("diff: stateless unchanged; HTTP GET/POST and MCP stdio resolve only the stored SHA-256 key")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("verification requires assertions")
@@ -290,6 +334,7 @@ def main():
         upstream = f"http://{HOST}:{server.server_port}"
         try:
             lossless(binary, upstream)
+            stored_diff(binary, upstream)
             if args.fixtures:
                 env = {"HEADROOM_KOMPRESS_NATIVE": "1"}
                 for key in WORKER_KEYS:

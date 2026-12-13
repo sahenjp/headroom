@@ -39,6 +39,13 @@ pub(in crate::server) struct BatchRuntime {
     wire_only: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireProfile {
+    Off,
+    Single,
+    Extended,
+}
+
 struct Pool {
     base: String,
     salt: Scope,
@@ -49,7 +56,7 @@ struct Pool {
     inspections: Semaphore,
     max_rounds: u8,
     user_arrays: bool,
-    wire_only: bool,
+    wire: WireProfile,
 }
 
 // Neither poll headers nor the submitting credential enter this structure.
@@ -97,7 +104,7 @@ impl Pool {
             inspections: Semaphore::new(4),
             max_rounds: 1,
             user_arrays: false,
-            wire_only: false,
+            wire: WireProfile::Off,
         }
     }
 
@@ -162,10 +169,22 @@ pub(super) struct Transaction {
 
 impl BatchRuntime {
     pub(in crate::server) fn from_env(state: &ProxyState) -> Self {
-        let wire_only = std::env::var("HEADROOM_GEMINI_BATCH_WIRE_046").as_deref() == Ok("1");
+        // Do not turn previously unsupported rows into billable calls on
+        // existing =1 deployments. A misspelled profile also fails closed.
+        let wire = match std::env::var("HEADROOM_GEMINI_BATCH_WIRE_046").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("" | "0") => WireProfile::Off,
+            Ok("1") => WireProfile::Single,
+            Ok("extended") => WireProfile::Extended,
+            _ => {
+                return Self {
+                    pool: None,
+                    wire_only: true,
+                }
+            }
+        };
         Self {
-            pool: Self::enable(state, wire_only),
-            wire_only,
+            pool: Self::enable(state, wire),
+            wire_only: wire != WireProfile::Off,
         }
     }
 
@@ -175,7 +194,7 @@ impl BatchRuntime {
             .is_some_and(|runtime| runtime.wire_only)
     }
 
-    fn enable(state: &ProxyState, wire_only: bool) -> Option<Arc<Pool>> {
+    fn enable(state: &ProxyState, wire: WireProfile) -> Option<Arc<Pool>> {
         if state.config.lossless
             || state.store.is_none()
             || std::env::var("HEADROOM_GEMINI_BATCH_CONTINUATION").as_deref() != Ok("1")
@@ -203,10 +222,10 @@ impl BatchRuntime {
             _ => return None,
         };
         pool.user_arrays = std::env::var("HEADROOM_GEMINI_BATCH_USER_ARRAYS").as_deref() == Ok("1");
-        if wire_only && !pool.user_arrays {
+        if wire != WireProfile::Off && !pool.user_arrays {
             return None;
         }
-        pool.wire_only = wire_only;
+        pool.wire = wire;
         Some(Arc::new(pool))
     }
 
@@ -386,7 +405,7 @@ impl Candidate {
         }
         let reserved = self.pool.reserve(original.len())?;
         let source = requests(value)?;
-        if (self.pool.wire_only && source.len() != 1)
+        if (self.pool.wire == WireProfile::Single && source.len() != 1)
             || source.keys().any(|k| k.len() > 256 || k.trim().is_empty())
             || source
                 .values()
@@ -410,10 +429,16 @@ impl Candidate {
         let mut summary = CompressionSummary::default();
         for row in rows {
             let request = row.get_mut("request")?;
+            if self.pool.wire == WireProfile::Extended && !Wire046::normalize(request)? {
+                continue; // A short text row is not a retrieval target.
+            }
             if let Some((new, local)) = prepare_row(state, request, model, &store, &self.pool) {
                 *request = new;
                 summary.ccr_hashes.extend(local.ccr_hashes);
                 summary.strategies.extend(local.strategies);
+            } else if self.pool.wire == WireProfile::Extended {
+                // Never send a partly normalized or ambiguous submission.
+                return None;
             }
         }
         if summary.ccr_hashes.is_empty() || !summary.markers_available(Some(&store)) {
@@ -426,8 +451,13 @@ impl Candidate {
         if sent.len() >= original.len() || summary.tokens_saved() == 0 {
             return None;
         }
-        let wire = if self.pool.wire_only {
-            Some(Box::new(Wire046::capture(value, original, &sent)?))
+        let wire = if self.pool.wire != WireProfile::Off {
+            Some(Box::new(Wire046::capture(
+                value,
+                original,
+                &sent,
+                self.pool.wire == WireProfile::Extended,
+            )?))
         } else {
             None
         };
@@ -500,7 +530,7 @@ fn prepare_row(
     }
     let mut request = original.clone();
     let mut local = CompressionSummary::default();
-    if !pool.wire_only {
+    if pool.wire == WireProfile::Off {
         compact_history(
             state,
             &mut request,
@@ -511,7 +541,13 @@ fn prepare_row(
         )?;
     }
     if local.ccr_hashes.is_empty() && pool.user_arrays {
-        compact_user_array(state, &mut request, store, &mut local, pool.wire_only)?;
+        compact_user_array(
+            state,
+            &mut request,
+            store,
+            &mut local,
+            pool.wire != WireProfile::Off,
+        )?;
     }
     if local.ccr_hashes.is_empty() {
         return None;
@@ -539,7 +575,7 @@ fn prepare_row(
             }
         }
     }
-    let description = if pool.wire_only {
+    let description = if pool.wire != WireProfile::Off {
         Wire046::TOOL_DESCRIPTION
     } else {
         "Retrieve the original content using a hash from a compression marker."
@@ -625,7 +661,7 @@ fn compact_user_array(
         return None;
     }
     // Never index storage or the summary under a short alias. Only an
-    // explicitly selected single-row profile keeps the canonical marker.
+    // explicitly selected wire profile keeps the canonical marker.
     let hash = ccr_hash(source);
     if !wire_only {
         *marker = Value::String(scalar_sentinel(dropped, &hash, dropped));

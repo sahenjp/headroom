@@ -130,6 +130,9 @@ def main():
         oracle = home / "reference"
         PROBE["compile_probe"](args.reference_rlib, oracle, True)
 
+        frames = bytearray()
+        selections = []
+
         def check(name, req, fixture=None):
             expected, _ = PROBE["invoke"](oracle, "text_crusher", req)
             if fixture is not None:
@@ -141,6 +144,8 @@ def main():
             bad = [key for key in expected
                    if type(actual[key]) is not type(expected[key]) or actual[key] != expected[key]]
             require(not bad, f"mismatch: {name}: {', '.join(bad)}")
+            frames.extend(json.dumps(req).encode() + b"\n")
+            selections.append({"sequence": len(selections) + 1, "compressed": expected["compressed"]})
             return actual["compressed"] != req["content"]
 
         for label, case in cases:
@@ -152,6 +157,12 @@ def main():
             total += 1
         require(total == 512 and changed > 0, "incomplete or inactive comparison")
         print(f"{total}/512 generated reference calls match ({changed} changed bodies)")
+        worker = subprocess.run([exe, "--stdio"], cwd=home, env=env, timeout=120,
+                                capture_output=True, check=True, input=frames)
+        require(not worker.stderr and worker.stdout.endswith(b"\n"), "invalid worker stream")
+        replies = [json.loads(line) for line in worker.stdout.splitlines()]
+        require(len(replies) == 518 and replies == selections, "worker stream differs from reference")
+        print("518/518 ordered selections match in one worker process")
 
 
 if __name__ == "__main__":

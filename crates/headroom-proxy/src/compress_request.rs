@@ -212,12 +212,15 @@ pub(crate) fn compress_request_with_native(
             WireFormat::OpenAi => {
                 let tool_id = message.get("tool_call_id").and_then(Value::as_str);
                 let tool_name = tool_id.and_then(|id| tool_names.get(id));
-                if is_tool_protected(
-                    tool_name.map_or("", String::as_str),
-                    tool_id,
-                    &tool_commands,
-                    config,
-                ) {
+                if native
+                    .is_some_and(|n| n.protects(message, tool_id, tool_name.map(String::as_str)))
+                    || is_tool_protected(
+                        tool_name.map_or("", String::as_str),
+                        tool_id,
+                        &tool_commands,
+                        config,
+                    )
+                {
                     continue;
                 }
                 let listing = config.lossless
@@ -315,12 +318,14 @@ fn compress_anthropic_message(
         }
         let tool_id = block.get("tool_use_id").and_then(Value::as_str);
         let tool_name = tool_id.and_then(|id| tool_names.get(id));
-        if is_tool_protected(
-            tool_name.map_or("", String::as_str),
-            tool_id,
-            tool_commands,
-            config,
-        ) {
+        if native.is_some_and(|n| n.protects(block, tool_id, tool_name.map(String::as_str)))
+            || is_tool_protected(
+                tool_name.map_or("", String::as_str),
+                tool_id,
+                tool_commands,
+                config,
+            )
+        {
             continue;
         }
         let listing = config.lossless
@@ -563,7 +568,7 @@ fn compress_tool_output(
             r.compressed
         }
         ContentType::GitDiff => {
-            let r = DiffCompressor::default().compress(&original, query);
+            let r = DiffCompressor::default().compress_for_ccr(&original, query);
             if r.compressed.len() >= original.len() {
                 return Ok(false);
             }
@@ -593,11 +598,13 @@ fn compress_tool_output(
                 return Ok(false);
             };
             if let Some(native) = native {
-                let Some((marked, hash)) = native.compress(&original, store) else {
+                let Some((marked, hash, strategy)) =
+                    native.compress(&original, query, config.plain_target_ratio, store)
+                else {
                     return Ok(false);
                 };
                 remember_ccr_hash(summary, &hash);
-                summary.strategies.push("kompress_compressor".into());
+                summary.strategies.push(strategy.into());
                 *text = marked;
                 return Ok(true);
             }

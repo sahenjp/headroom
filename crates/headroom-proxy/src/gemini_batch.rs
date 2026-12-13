@@ -124,7 +124,7 @@ struct Replay {
 }
 
 impl Replay {
-    fn new(original: &Value, sent: &Value, binding: Option<&Wire046>) -> Option<Self> {
+    fn new(id: &str, original: &Value, sent: &Value, binding: Option<&Wire046>) -> Option<Self> {
         // Use the effective declarations (including siblings) that reached
         // Google, not tool names or a destination supplied in the result.
         let tools = sent["tools"].as_array()?;
@@ -146,7 +146,7 @@ impl Replay {
         let mut allowed = HashMap::new();
         let mut native = None;
         for (a, b) in before.iter().zip(after) {
-            if a.get("role") != b.get("role") {
+            if a.get("role") != b.get("role") && !binding.is_some_and(|p| p.defaulted_user(a, b)) {
                 return None;
             }
             let role = match a.get("role") {
@@ -157,7 +157,7 @@ impl Replay {
             let source = text(a)?;
             let wire = text(b)?;
             if let Some(binding) = binding {
-                native = Some(binding.recovery(&source, &wire)?);
+                native = Some(binding.recovery(id, &source, &wire)?);
             } else if source != wire {
                 let hash = ccr_hash(&source);
                 if contains_ccr_marker(&source) || !carries_marker(&wire, &hash) {
@@ -456,7 +456,7 @@ where
         return None;
     }
     let rows = status["response"]["responses"].as_array()?;
-    if binding.is_some_and(|b| rows.len() != 1 || !b.bound(original, forwarded)) {
+    if binding.is_some_and(|b| !b.bound(original, forwarded) || !b.permits(rows)) {
         return None;
     }
     if rows.is_empty() || rows.len() > MAX_ROWS {
@@ -488,7 +488,7 @@ where
         {
             continue;
         }
-        let Some(mut replay) = Replay::new(source, effective, binding) else {
+        let Some(mut replay) = Replay::new(id, source, effective, binding) else {
             continue;
         };
         let mut current = &row["response"];

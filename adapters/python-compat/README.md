@@ -96,6 +96,59 @@ and [configuration](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802
 The local classes are independent, not drop-in identities for those
 types. No proxy or SDK default changes.
 
+## Local message and cache diagnostics
+
+`headroom_parser.py` and `headroom_analysis.py` use the standard library
+and `headroom_local.py`. Supply a trusted counter as above. Neither module
+starts a process, selects a model, persists a prompt or sends telemetry.
+
+```python
+from headroom_analysis import CacheAligner, CacheAlignerConfig
+from headroom_parser import parse_messages
+
+blocks, breakdown, waste = parse_messages(messages, tokenizer)
+aligner = CacheAligner(CacheAlignerConfig(enabled=True))
+if aligner.should_apply(messages, tokenizer):
+    checked = aligner.apply(messages, tokenizer, frozen_message_count=0)
+    print(checked.cache_metrics.stable_prefix_hash)
+```
+
+- A block contains the **original text**. Keep blocks private. The parser
+  recognizes OpenAI, Anthropic and Bedrock-style tool calls and results,
+  RAG markers, markup, whitespace, long encoded runs and large JSON.
+  Identical results and reissued calls share one re-read count. Adjacent
+  polling is excluded. Pass a same-length `compressed_messages=` history
+  to attribute distant re-reads to a prior retrieval marker.
+- The detector never rewrites messages. It emits counts, not samples, for
+  volatile system text. Keep an aligner per conversation: it remembers
+  the previous prefix hash. A frozen prefix is included in the detector
+  hash but skipped for warnings. The SDK client's `compute_prefix_hash`
+  has a different scope: leading system messages plus the first live turn.
+  Truncated hashes are diagnostics, not proof of identity.
+- `describe_result(messages, result, tokenizer, request_id=..., timestamp=...,
+  model=...)` returns a `RequestMetrics` record and one aggregate
+  `DiffArtifact` for a trusted lossless result with matching token counts.
+  Use the same counter that produced the result. It does not authenticate
+  the input, decode edits, estimate billing or reconstruct per-stage time.
+
+For a paired replay against the pinned SDK and the offline Rust
+`sdk_046` estimator, supply the v0.46.0 source tree's test directory:
+
+```sh
+python -I -B adapters/python-compat/verify_analysis.py /path/to/headroom/tests "$PWD/target/debug/examples/sdk_046"
+```
+
+The replay verifies two source hashes and extracts seven parser inputs and
+seven system prompts as data, without importing or executing upstream tests.
+It checks blocks, flags, breakdowns, waste, warnings, alignment scores and
+all cache-result fields against the SDK. These are fixture comparisons, not
+a complete parser or provider certification. Contracts adapted from
+[parser.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/parser.py),
+[cache_aligner.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/transforms/cache_aligner.py),
+[config.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py)
+and [utils.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/utils.py),
+© 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ## Independent relevance scoring (Python only)
 
 `headroom_relevance.py` is a standard-library implementation of the
@@ -143,7 +196,7 @@ and [config.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f
 
 ## Optional v0.46.0 SDK result API
 
-Use `headroom_rust_sdk.py` alongside `headroom_rust_compat.py`. Install
+Keep `headroom_rust_sdk.py` beside the other adapter modules. Install
 the [official Python SDK](https://pypi.org/project/headroom-ai/0.46.0/)
 in an isolated environment and set `HEADROOM_OFFLINE=1` before importing.
 Neither the adapter nor its tests download dependencies or model weights.
@@ -173,12 +226,57 @@ print(result.tokens_saved, result.lossless, result.reverted_messages)
   `min_tokens_to_compress` can make the proxy stricter, not relax it.
   Unlike Python, the Rust proxy protects at least four recent messages
   even for JSON. It never rewrites system messages or ordinary user prose.
-  Custom hooks, savings profiles, target ratios, user-prose compression
+  Savings profiles, target ratios, user-prose compression
   and model selection for Kompress are rejected.
 - Counts are recomputed on the final messages with the SDK's local
   estimator. The model name does not trigger a tokenizer download;
   `model_limit` is validated but does not truncate context. Diagnostics
   describe bridge decisions, not Python's internal router trace.
+
+### Per-message vetoes and local callbacks
+
+```python
+from headroom_hooks import CompressionHooks
+from headroom_rust_sdk import RustSDK
+
+class KeepOne(CompressionHooks):
+    def protect_messages(self, messages, ctx):
+        return {1}  # zero-based; this message must stay verbatim
+
+    def post_compress(self, event):
+        # Called only when the final verified result saves tokens.
+        print(event.tokens_saved)
+
+result = RustSDK(port=8787).densify(messages, hooks=KeepOne(), diagnostics=True)
+```
+
+Pass **trusted local code** only. Hooks see copies of the messages,
+including vetoed content. Vetoed slots are masked before sending to the
+local listener. A mixed history may require two loopback requests, one
+per wire format, with only that format's verified edits used. There is
+no provider call. The no-hook path is unchanged.
+
+- `pre_compress`, `compute_biases`, then the optional `protect_messages`
+  run before `input_received`. Biases cannot change this deterministic
+  JSON codec. Vetoes work with both tool messages and tool-result blocks.
+- `on_pipeline_event` sees `input_received`, `input_routed` and
+  `input_compressed`. Hook-mode markers and diagnostics describe the
+  cold JSON route **before** agent value factoring. Final counts and
+  `post_compress` observe the factored output. A warm SDK cache can
+  change marker order. Non-JSON routing, cache hits and SDK type identity
+  are not reproduced.
+- This bridge does not adopt hook rewrites. A detected message edit,
+  invalid veto or failed compression hook leaves the original input
+  with zero savings and `lossless=None`. Pipeline observer exceptions
+  are isolated. A callback is ordinary Python code, not sandboxed.
+- The standalone `PipelineExtensionManager` accepts explicit hooks and
+  extensions, including mutable or replacement events, with no SDK
+  dependency. It never loads installed entry points, even with
+  `discover=True`. It is not connected to provider request/response I/O.
+
+Contracts adapted from [hooks.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/hooks.py)
+and [pipeline.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/pipeline.py),
+© 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
 ### Session and dry run
 
@@ -193,8 +291,8 @@ print(plan.tokens_saved, local.get_stats()["session"]["tokens_saved_total"])
 ```
 
 The two `simulate` paths return the upstream `SimulationResult` type.
-The local listener generates candidates. Python analyzes waste, cache
-alignment and prefix hashes. There is no provider transport, model call
+The local listener generates candidates. The independent local parser and
+detector analyze waste, cache alignment and prefix hashes. There is no provider transport, model call
 or pricing lookup: monetary savings are unavailable. Tool profiles,
 output-buffer overrides, other modes and provider kwargs are rejected.
 Dry runs do not count as realized savings. `get_stats()` exposes only
@@ -341,17 +439,21 @@ The first command checks the installed SDK manifest and emits JSON:
 every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
-compression, simulation, shared-context, counter and scoring methods.
+compression, simulation, shared-context, counter, scoring, hook and cache
+detector methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-15 have partial bridge support (including five independent counter/waste
-APIs and six local scoring interfaces), and 67 are not provided here.
+31 have partial support (including five counter/waste APIs, six local
+scoring interfaces, seven hook/lifecycle exports and nine parser, cache
+and diagnostic records or interfaces), and 51 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.
 
 The second command includes `--frameworks` coverage plus the manifest,
 reference-worker and recent-tool tests. It compares results against
-actual local SDK calls. It never sends prompts to a model or uses a
+actual local SDK calls. For hooks it compares all events and results
+on fresh OpenAI and Anthropic JSON histories with and without a veto,
+through both `compress` and `densify`. It never sends prompts to a model or uses a
 real provider account.

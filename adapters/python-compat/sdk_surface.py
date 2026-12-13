@@ -22,12 +22,17 @@ def inventory():
 
     package_files = verify_runtime()
     import headroom
+    import headroom_analysis as analysis
+    import headroom_hooks as hooks
+    import headroom_parser as parser
     import headroom_local as standalone
     import headroom_relevance as ranking
     import headroom_rust_sdk as bridge
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
 
+    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser)
+                   for name in module.__all__}
     entries = []
     for name in sorted(headroom.__all__):
         upstream = getattr(headroom, name)
@@ -39,11 +44,21 @@ def inventory():
                      if dataclasses.is_dataclass(upstream) else [])
         if name in bridge.__all__ and getattr(bridge, name) is upstream:
             entry["status"] = "delegated"
-        elif name in standalone.__all__ or name in ranking.__all__:
-            module = standalone if name in standalone.__all__ else ranking
+        elif name == "CANONICAL_PIPELINE_STAGES":
+            def stages(values):
+                return [(stage.name, stage.value) for stage in values]
+            if (hooks.CANONICAL_PIPELINE_STAGES is upstream
+                    or stages(hooks.CANONICAL_PIPELINE_STAGES) != stages(upstream)):
+                raise RuntimeError("pipeline stage order changed")
+            entry.update(status="partial", adapter=hooks.__name__ + "." + name, stages=stages(upstream))
+        elif name in independent:
+            module = independent[name]
             binding = getattr(module, name)
             if binding is upstream or call_shape(binding) != call_shape(upstream):
                 raise RuntimeError("independent SDK binding changed: " + name)
+            if name in ("HeadroomMode", "PipelineStage"):
+                if list(binding.__members__) != list(upstream.__members__) or list(binding) != list(upstream):
+                    raise RuntimeError("independent SDK enum changed: " + name)
             if name == "create_scorer":
                 # The public factory returns a local ABC, never an upstream
                 # instance. Check resolved parameter types and both return types.
@@ -63,6 +78,11 @@ def inventory():
             methods = {"TokenCounter": ("count_text", "count_message", "count_messages"),
                        "Tokenizer": ("count_text", "count_message", "count_messages", "available"),
                        "WasteSignals": ("total", "to_dict"),
+                       "CompressionHooks": ("pre_compress", "compute_biases", "protect_messages",
+                                            "post_compress", "on_pipeline_event"),
+                       "PipelineExtensionManager": ("enabled", "add", "emit"),
+                       "TransformResult": ("transforms_summary",),
+                       "CacheAligner": ("should_apply", "apply", "get_alignment_score"),
                        "RelevanceScorer": ("score", "score_batch", "is_available"),
                        "BM25Scorer": ("score", "score_batch", "is_available"),
                        "HybridScorer": ("score", "score_batch", "is_available", "has_embedding_support")}

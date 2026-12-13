@@ -3,12 +3,15 @@
 //! The short marker is a label, never a storage key. A listener-private
 //! pending submission already binds caller, upstream, batch, model and row.
 //! Verify both full wire images and the raw user text again before replying.
-//! One string-array row, one generated marker and one native call per turn:
-//! never search other turns, rows or a shared store for a 48-bit alias.
+//! Even in the extended profile each text-array row has exactly one
+//! generated marker and at most one native call per turn. Never search
+//! across rows, batches or a shared store for a 48-bit alias.
 
-use super::{contains_ccr_marker, Value, RETRIEVE};
+use super::{contains_ccr_marker, key, only_candidate, text, Value, RETRIEVE};
 use headroom_core::ccr::{ccr_hash12, scalar_sentinel};
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 // af9f752c headroom/ccr/tool_injection.py, create_ccr_tool_definition("google").
 pub(super) const DESCRIPTION: &str = concat!(
@@ -19,66 +22,271 @@ pub(super) const DESCRIPTION: &str = concat!(
 pub(crate) struct Binding {
     original: [u8; 32],
     forwarded: [u8; 32],
+    sources: HashMap<[u8; 32], Row>,
+    extended: bool,
+}
+
+struct Row {
     source: [u8; 32],
+    alias: Option<String>,
 }
 
 pub(super) struct Recovery {
     pub(super) alias: String,
     pub(super) compact: String,
+    extended: bool,
 }
 
 fn sha(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+// The pinned injector recognizes these client-owned retrieval names too
+// (ccr/tool_calls.py). Never inject next to one or reinterpret a client call.
+fn native_tools(tools: &Value) -> Option<()> {
+    let mut kinds = HashSet::new();
+    let mut names = HashSet::new();
+    for tool in tools.as_array()? {
+        let object = tool.as_object()?;
+        let (kind, value) = object.iter().next()?;
+        if object.len() != 1 || !kinds.insert(kind) {
+            return None;
+        }
+        match kind.as_str() {
+            "googleSearch" | "codeExecution" if value.as_object()?.is_empty() => (),
+            "functionDeclarations" => {
+                let declarations = value.as_array()?;
+                if !(1..=64).contains(&declarations.len()) {
+                    return None;
+                }
+                for decl in declarations {
+                    let name = decl["name"].as_str()?;
+                    if !(1..=64).contains(&name.len())
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || name.as_bytes()[0].is_ascii_digit()
+                        || name.to_ascii_lowercase().ends_with(RETRIEVE)
+                        || !names.insert(name.to_ascii_lowercase())
+                        || !decl
+                            .as_object()?
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "name" | "description" | "parameters"))
+                        || decl.get("description").is_some_and(|v| !v.is_string())
+                        || decl.get("parameters").is_some_and(|v| {
+                            !matches!(v["type"].as_str(), Some("OBJECT" | "object"))
+                        })
+                    {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 impl Binding {
     pub(crate) const TOOL_DESCRIPTION: &'static str = DESCRIPTION;
 
-    pub(crate) fn capture(input: &Value, original: &[u8], forwarded: &[u8]) -> Option<Self> {
-        let batch = input.get("batch")?;
-        let [row] = batch["input_config"]["requests"]["requests"]
-            .as_array()?
-            .as_slice()
-        else {
-            return None;
-        };
-        let request = row.get("request")?;
-        if input.as_object()?.len() != 1
-            || batch.as_object()?.len() != 1
-            || row.as_object()?.len() != 2
-            || row["metadata"].as_object()?.len() != 1
-            || !request
-                .as_object()?
-                .keys()
-                .all(|k| matches!(k.as_str(), "contents" | "tools"))
-            || request
-                .get("tools")
-                .is_some_and(|t| !t.as_array().is_some_and(Vec::is_empty))
+    // Mirrors the release's _gemini_contents_to_messages and inverse for
+    // plain text only. Non-text parts (including signatures) never get
+    // dropped. A short plain sibling may receive the default role only,
+    // and is never authorized for retrieval.
+    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
+        if !request
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "contents" | "tools" | "systemInstruction"))
         {
             return None;
+        }
+        if let Some(tools) = request.get("tools") {
+            native_tools(tools)?;
         }
         let [turn] = request["contents"].as_array()?.as_slice() else {
             return None;
         };
-        let [part] = turn["parts"].as_array()?.as_slice() else {
+        if turn.get("role").is_some_and(|v| v != "user")
+            || !turn
+                .as_object()?
+                .keys()
+                .all(|k| matches!(k.as_str(), "role" | "parts"))
+            || turn["parts"].as_array()?.len() > 512
+        {
             return None;
-        };
-        if turn["role"] != "user" || turn.as_object()?.len() != 2 || part.as_object()?.len() != 1 {
+        }
+        let source = text(turn)?;
+        if source.trim().is_empty() || source.len() > 128 * 1024 || contains_ccr_marker(&source) {
+            return None;
+        }
+        if !source.trim_start().starts_with('[') {
+            if source.len() > 256
+                || turn["parts"].as_array()?.len() != 1
+                || request.get("systemInstruction").is_some()
+            {
+                return None;
+            }
+            request["contents"][0]["role"] = json!("user");
+            return Some(false);
+        }
+        if let Some(system) = request.get_mut("systemInstruction") {
+            let joined = text(system)?;
+            if system.get("role").is_some_and(|v| v != "system")
+                || !system
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "role" | "parts"))
+                || joined.trim().is_empty()
+                || joined.len() > 16 * 1024
+                || contains_ccr_marker(&joined)
+            {
+                return None;
+            }
+            *system = json!({"parts":[{"text":joined}]});
+        }
+        // The release's batch example omits role, which defaults to user.
+        request["contents"][0]["role"] = json!("user");
+        request["contents"][0]["parts"] = json!([{"text":source}]);
+        Some(true)
+    }
+
+    pub(crate) fn capture(
+        input: &Value,
+        original: &[u8],
+        forwarded: &[u8],
+        extended: bool,
+    ) -> Option<Self> {
+        let batch = input.get("batch")?;
+        let rows = batch["input_config"]["requests"]["requests"].as_array()?;
+        if input.as_object()?.len() != 1
+            || !batch.as_object()?.keys().all(|k| {
+                k == "input_config"
+                    || (extended
+                        && k == "display_name"
+                        && batch[k].as_str().is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && s.len() <= 256
+                                && !s.chars().any(char::is_control)
+                        }))
+            })
+            || (!extended && rows.len() != 1)
+        {
+            return None;
+        }
+        let mut sources = HashMap::new();
+        let mut aliases = HashSet::new();
+        let mut decoded = Vec::new();
+        for row in rows {
+            let request = row.get("request")?;
+            if row.as_object()?.len() != 2 || row["metadata"].as_object()?.len() != 1 {
+                return None;
+            }
+            let [turn] = request["contents"].as_array()?.as_slice() else {
+                return None;
+            };
+            if !extended
+                && (!request
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "contents" | "tools"))
+                    || request
+                        .get("tools")
+                        .is_some_and(|t| !t.as_array().is_some_and(Vec::is_empty))
+                    || turn["parts"].as_array()?.len() != 1
+                    || turn["role"] != "user"
+                    || turn.as_object()?.len() != 2)
+            {
+                return None;
+            }
+            let source = text(turn)?;
+            let alias = if extended && !source.trim_start().starts_with('[') {
+                None
+            } else {
+                let values: Vec<String> = serde_json::from_str(&source).ok()?;
+                let compact = serde_json::to_string(&values).ok()?;
+                let label = ccr_hash12(&compact);
+                if !aliases.insert(label.clone()) {
+                    return None;
+                }
+                decoded.push(compact);
+                Some(label)
+            };
+            let id = key(row)?;
+            if extended && (id.trim() != id || id.chars().any(char::is_control)) {
+                return None;
+            }
+            let row_digest = sha(id.as_bytes());
+            if sources
+                .insert(
+                    row_digest,
+                    Row {
+                        source: sha(source.as_bytes()),
+                        alias,
+                    },
+                )
+                .is_some()
+            {
+                return None;
+            }
+        }
+        // Check both JSON layers: a dropped item can hide a marker or
+        // another row's short alias behind a unicode escape in the array.
+        let submitted = serde_json::to_string(input).ok()?;
+        let sent = std::str::from_utf8(forwarded).ok()?;
+        if aliases.is_empty()
+            || contains_ccr_marker(&submitted)
+            || decoded.iter().any(|s| contains_ccr_marker(s))
+            || aliases.iter().any(|label| {
+                submitted.contains(label)
+                    || decoded.iter().any(|s| s.contains(label))
+                    || sent.matches(label).count() != 1
+            })
+        {
             return None;
         }
         Some(Self {
             original: sha(original),
             forwarded: sha(forwarded),
-            source: sha(part["text"].as_str()?.as_bytes()),
+            sources,
+            extended,
         })
+    }
+
+    pub(super) fn defaulted_user(&self, original: &Value, sent: &Value) -> bool {
+        self.extended && original.get("role").is_none() && sent["role"] == "user"
     }
 
     pub(super) fn bound(&self, original: &[u8], forwarded: &[u8]) -> bool {
         self.original == sha(original) && self.forwarded == sha(forwarded)
     }
 
-    pub(super) fn recovery(&self, source: &str, wire: &str) -> Option<Recovery> {
-        if self.source != sha(source.as_bytes()) || contains_ccr_marker(source) {
+    // A crossed alias cannot authorize even a different valid row in this
+    // poll. Complete structural and identity checks precede any paid turn.
+    pub(super) fn permits(&self, rows: &[Value]) -> bool {
+        rows.len() == self.sources.len()
+            && rows.iter().all(|row| {
+                let Some(source) = key(row).and_then(|k| self.sources.get(&sha(k.as_bytes())))
+                else {
+                    return false;
+                };
+                let Some(parts) = only_candidate(&row["response"]) else {
+                    // A separate provider error is terminal for that row. A
+                    // malformed or multi-candidate result is ambiguous.
+                    return row.get("error").is_some() && row.get("response").is_none();
+                };
+                if !parts.iter().any(|p| p["functionCall"]["name"] == RETRIEVE) {
+                    return true;
+                }
+                source
+                    .alias
+                    .as_ref()
+                    .is_some_and(|label| accepts(parts, label, self.extended))
+            })
+    }
+
+    pub(super) fn recovery(&self, id: &str, source: &str, wire: &str) -> Option<Recovery> {
+        let row = self.sources.get(&sha(id.as_bytes()))?;
+        if row.source != sha(source.as_bytes()) || contains_ccr_marker(source) {
             return None;
         }
         let values: Vec<String> = serde_json::from_str(source).ok()?;
@@ -87,26 +295,49 @@ impl Binding {
         let sent: Vec<String> = serde_json::from_str(wire).ok()?;
         let (marker, prefix) = sent.split_last()?;
         let dropped = values.len().checked_sub(prefix.len())?;
-        if dropped == 0
+        if row.alias.as_ref()? != &alias
+            || dropped == 0
             || *marker != scalar_sentinel(dropped, &alias, dropped)
             || wire.matches(&alias).count() != 1
             || prefix.iter().any(|s| contains_ccr_marker(s))
         {
             return None;
         }
-        Some(Recovery { alias, compact })
+        Some(Recovery {
+            alias,
+            compact,
+            extended: self.extended,
+        })
     }
+}
+
+fn accepts(parts: &[Value], label: &str, extended: bool) -> bool {
+    let [part] = parts else { return false };
+    let call = &part["functionCall"];
+    part.as_object().is_some_and(|m| {
+        m.keys().all(|k| {
+            k == "functionCall"
+                || (extended
+                    && k == "thoughtSignature"
+                    && part[k].as_str().is_some_and(|s| !s.is_empty()))
+        })
+    }) && call.as_object().is_some_and(|m| {
+        m.keys().all(|k| {
+            matches!(k.as_str(), "name" | "args")
+                || (extended
+                    && k == "id"
+                    && call[k].as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+                    }))
+        })
+    }) && call["name"] == RETRIEVE
+        && call["args"].as_object().is_some_and(|m| m.len() == 1)
+        && call["args"]["hash"].as_str() == Some(label)
 }
 
 impl Recovery {
     pub(super) fn accepts(&self, parts: &[Value]) -> bool {
-        let [part] = parts else { return false };
-        let call = &part["functionCall"];
-        part.as_object().is_some_and(|m| m.len() == 1)
-            && call.as_object().is_some_and(|m| m.len() == 2)
-            && call["name"] == RETRIEVE
-            && call["args"].as_object().is_some_and(|m| m.len() == 1)
-            && call["args"]["hash"].as_str() == Some(self.alias.as_str())
+        accepts(parts, &self.alias, self.extended)
     }
 }
 
@@ -127,17 +358,21 @@ mod tests {
         }]}}}});
         let input = serde_json::to_vec(&raw).unwrap();
         let wire = json!(["alpha", sentinel]).to_string();
-        let proof = Binding::capture(&raw, &input, wire.as_bytes()).unwrap();
-        assert_eq!(proof.source, sha(source.as_bytes()));
+        let proof = Binding::capture(&raw, &input, wire.as_bytes(), false).unwrap();
+        assert_eq!(
+            proof.sources[&sha(b"target")].source,
+            sha(source.as_bytes())
+        );
+        assert!(proof.recovery("other", source, &wire).is_none());
         assert!(proof.bound(&input, wire.as_bytes()));
         assert!(!proof.bound(&input, compact.as_bytes()));
         assert!(!proof.bound(compact.as_bytes(), wire.as_bytes()));
-        let valid = proof.recovery(source, &wire).unwrap();
+        let valid = proof.recovery("target", source, &wire).unwrap();
         assert_eq!(valid.alias, alias);
         assert_eq!(valid.compact, compact);
         // Exact alias collision by design: removing whitespace preserves the
         // compact string and short key, but must not authorize another source.
-        assert!(proof.recovery(compact, &wire).is_none());
+        assert!(proof.recovery("target", compact, &wire).is_none());
         for bad in [
             json!([sentinel, sentinel]),
             json!([alias, sentinel]),
@@ -145,7 +380,7 @@ mod tests {
             json!(["alpha", scalar_sentinel(2, &alias, 1)]),
             json!(["alpha", scalar_sentinel(2, &format!("{alias}0"), 2)]),
         ] {
-            assert!(proof.recovery(source, &bad.to_string()).is_none());
+            assert!(proof.recovery("target", source, &bad.to_string()).is_none());
         }
         let call = json!({"functionCall":{"name":RETRIEVE,"args":{"hash":alias}}});
         assert!(valid.accepts(std::slice::from_ref(&call)));

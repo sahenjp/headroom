@@ -1,7 +1,9 @@
-//! Optional, local Kompress worker for explicitly authorized message routes.
+//! Optional local Kompress or v0.46.0 TextCrusher worker, never both.
 //! The operator's configuration is captured once at router construction.
 //! A missing/failed opt-in is not permission to switch to a different lossy
 //! transform. Worker I/O runs from spawn_blocking, not on a Tokio reactor.
+mod text_046;
+
 use crate::compress_request::{
     compress_request_body, compress_request_with_native, CompressError, CompressOutcome,
     RequestCompressConfig, WireFormat,
@@ -26,37 +28,70 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(20);
 const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
 const STRATEGY: &str = "kompress_compressor";
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Engine {
+    #[default]
+    Kompress,
+    Text046,
+}
+
+impl Engine {
+    fn budget(self) -> Duration {
+        match self {
+            Self::Kompress => REQUEST_BUDGET,
+            Self::Text046 => Duration::from_secs(3),
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Launch {
-    binary: PathBuf,
     digest: String,
-    runtime: PathBuf,
-    tokenizer: PathBuf,
-    model: PathBuf,
+    executable: Executable,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Executable {
+    Kompress {
+        binary: PathBuf,
+        runtime: PathBuf,
+        tokenizer: PathBuf,
+        model: PathBuf,
+    },
+    // Hold the trusted local inode from router creation. A file replacement
+    // (including a blocking special file) cannot be opened by a request.
+    Text046(std::fs::File),
 }
 
 impl Launch {
-    fn read(get: &impl Fn(&str) -> Option<OsString>) -> Option<Self> {
+    fn read(get: &impl Fn(&str) -> Option<OsString>, engine: Engine) -> Option<Self> {
         let path = |name: &str| {
             let path = PathBuf::from(get(name)?);
             (path.is_absolute() && path.is_file()).then_some(path)
         };
-        let binary = path("HEADROOM_KOMPRESS_NATIVE_BIN")?;
-        if binary.file_name()? != "headroom-kompress-native" {
+        let (prefix, name) = match engine {
+            Engine::Kompress => ("HEADROOM_KOMPRESS_NATIVE", "headroom-kompress-native"),
+            Engine::Text046 => ("HEADROOM_TEXT_CRUSHER_046", "headroom-text-046"),
+        };
+        let binary = path(&format!("{prefix}_BIN"))?;
+        if binary.file_name()? != name || (engine == Engine::Text046 && binary.is_symlink()) {
             return None;
         }
-        let digest = get("HEADROOM_KOMPRESS_NATIVE_BIN_SHA256")?
-            .into_string()
-            .ok()?;
+        let digest = get(&format!("{prefix}_BIN_SHA256"))?.into_string().ok()?;
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         Some(Self {
-            binary,
             digest: digest.to_ascii_lowercase(),
-            runtime: path("HEADROOM_KOMPRESS_NATIVE_RUNTIME")?,
-            tokenizer: path("HEADROOM_KOMPRESS_NATIVE_TOKENIZER")?,
-            model: path("HEADROOM_KOMPRESS_NATIVE_MODEL")?,
+            executable: match engine {
+                Engine::Kompress => Executable::Kompress {
+                    binary,
+                    runtime: path("HEADROOM_KOMPRESS_NATIVE_RUNTIME")?,
+                    tokenizer: path("HEADROOM_KOMPRESS_NATIVE_TOKENIZER")?,
+                    model: path("HEADROOM_KOMPRESS_NATIVE_MODEL")?,
+                },
+                Engine::Text046 => Executable::Text046(std::fs::File::open(binary).ok()?),
+            },
         })
     }
 
@@ -67,9 +102,23 @@ impl Launch {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Stdio;
-        let mut file = std::fs::File::open(&self.binary).ok()?;
+        let (mut file, assets) = match self.executable {
+            Executable::Kompress {
+                binary,
+                runtime,
+                tokenizer,
+                model,
+            } => (
+                std::fs::File::open(binary).ok()?,
+                Some([runtime, tokenizer, model]),
+            ),
+            Executable::Text046(file) => (file, None),
+        };
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > MAX_EXECUTABLE || meta.permissions().mode() & 0o022 != 0
+        let rejected = if assets.is_some() { 0o022 } else { 0o6022 };
+        if !meta.is_file()
+            || meta.len() > MAX_EXECUTABLE
+            || meta.permissions().mode() & rejected != 0
         {
             return None;
         }
@@ -82,20 +131,26 @@ impl Launch {
             return None;
         }
         // Execute the very same opened inode, not a subsequent path lookup.
-        // The separately pinned worker checks all three asset hashes itself.
-        let mut child = tokio::process::Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        // The separately pinned Kompress worker also checks its assets.
+        // TextCrusher takes no model, file, network or user-supplied arguments.
+        let mut command =
+            tokio::process::Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        if let Some([runtime, tokenizer, model]) = assets {
+            command
+                .arg("--runtime")
+                .arg(runtime)
+                .arg("--tokenizer")
+                .arg(tokenizer)
+                .arg("--model")
+                .arg(model);
+        }
+        let mut child = command
             .current_dir("/")
             .env_clear()
             .env("ORT_DISABLE_TELEMETRY", "1")
             .env("HEADROOM_OFFLINE", "1")
             .env("TOKENIZERS_PARALLELISM", "false")
             .env("RAYON_NUM_THREADS", "1")
-            .arg("--runtime")
-            .arg(self.runtime)
-            .arg("--tokenizer")
-            .arg(self.tokenizer)
-            .arg("--model")
-            .arg(self.model)
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -107,6 +162,7 @@ impl Launch {
         let output = child.stdout.take()?;
         Some(Process {
             _child: child,
+            sequence: 0,
             input,
             output: BufReader::new(output),
         })
@@ -120,6 +176,7 @@ impl Launch {
 
 struct Process {
     _child: Child,
+    sequence: u64,
     input: tokio::process::ChildStdin,
     output: BufReader<tokio::process::ChildStdout>,
 }
@@ -183,6 +240,7 @@ pub(crate) struct Native {
     worker: Option<Arc<Mutex<Option<State>>>>,
     responses: bool,
     readiness: Option<watch::Receiver<&'static str>>,
+    engine: Engine,
 }
 
 impl Native {
@@ -191,10 +249,29 @@ impl Native {
     }
 
     fn from_config(has_store: bool, get: impl Fn(&str) -> Option<OsString>) -> Self {
-        if !has_store || get("HEADROOM_KOMPRESS_NATIVE").is_none_or(|v| v != "1") {
+        let enabled = |key| get(key).is_some_and(|v| v == "1");
+        let kompress = enabled("HEADROOM_KOMPRESS_NATIVE");
+        let text = enabled("HEADROOM_TEXT_CRUSHER_046");
+        if !has_store || !(kompress || text) {
             return Self::default();
         }
-        let spec = Launch::read(&get);
+        if text {
+            // Conflicting opt-ins disable both workers, not the guard against
+            // falling back to another lossy prose transform.
+            let spec = if kompress {
+                None
+            } else {
+                Launch::read(&get, Engine::Text046)
+            };
+            return Self {
+                engine: Engine::Text046,
+                worker: Some(Arc::new(Mutex::new(spec.map(State::Launch)))),
+                responses: enabled("HEADROOM_TEXT_CRUSHER_046_RESPONSES")
+                    || (kompress && enabled("HEADROOM_KOMPRESS_RESPONSES")),
+                readiness: None,
+            };
+        }
+        let spec = Launch::read(&get, Engine::Kompress);
         let (worker, readiness) =
             if get("HEADROOM_KOMPRESS_NATIVE_PREFLIGHT").is_some_and(|v| v == "1") {
                 let worker = Arc::new(Mutex::new(None));
@@ -205,6 +282,7 @@ impl Native {
                 (Arc::new(Mutex::new(spec.map(State::Launch))), None)
             };
         Self {
+            engine: Engine::Kompress,
             worker: Some(worker),
             readiness,
             // Existing installations opted in to Messages and Chat only.
@@ -259,8 +337,10 @@ impl Native {
             return None;
         }
         Some(Attempt {
+            engine: self.engine,
+            sources: None, // Responses already validates the producer on HTTP and WS.
             worker: self.worker.clone()?,
-            deadline: Instant::now() + REQUEST_BUDGET,
+            deadline: Instant::now() + self.engine.budget(),
         })
     }
 
@@ -284,12 +364,16 @@ impl Native {
             });
         }
         let state = state.clone();
-        let attempt = Attempt {
-            worker,
-            deadline: Instant::now() + REQUEST_BUDGET,
-        };
+        let deadline = Instant::now() + self.engine.budget();
         let parsed = parsed.clone();
         tokio::task::spawn_blocking(move || {
+            let attempt = Attempt {
+                engine: self.engine,
+                sources: (self.engine == Engine::Text046)
+                    .then(|| text_046::Sources::new(&parsed, format, &config)),
+                worker,
+                deadline,
+            };
             compress_request_with_native(
                 &parsed,
                 format,
@@ -300,18 +384,26 @@ impl Native {
         })
         .await
         .unwrap_or(Ok(CompressOutcome::Unchanged {
-            reason: "Kompress unavailable",
+            reason: "native worker unavailable",
         }))
     }
 }
 
 pub(crate) struct Attempt {
+    engine: Engine,
+    sources: Option<text_046::Sources>,
     worker: Arc<Mutex<Option<State>>>,
     deadline: Instant,
 }
 
 impl Attempt {
-    fn post(&self, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    pub(crate) fn protects(&self, result: &Value, id: Option<&str>, name: Option<&str>) -> bool {
+        self.sources
+            .as_ref()
+            .is_some_and(|s| !s.allows(result, id, name))
+    }
+
+    fn post<T>(&self, body: &[u8], accept: impl FnOnce(Vec<u8>, u64) -> Option<T>) -> Option<T> {
         if body.len() >= MAX_REPLY_BYTES || Instant::now() >= self.deadline {
             return None;
         }
@@ -323,7 +415,7 @@ impl Attempt {
             #[cfg(test)]
             State::Mock(reply) => {
                 *slot = Some(State::Mock(reply));
-                return Some((200, reply(body)));
+                return accept(reply(body), 1);
             }
         };
         let line = tokio::runtime::Handle::current()
@@ -335,18 +427,25 @@ impl Attempt {
                 .await
             })
             .ok()??;
+        process.sequence = process.sequence.checked_add(1)?;
+        let result = accept(line, process.sequence)?;
         *slot = Some(State::Ready(process));
-        Some((200, line))
+        Some(result)
     }
 
     pub(crate) fn compress(
         &self,
         original: &str,
+        query: &str,
+        target_ratio: f64,
         store: &CompressionStore,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, &'static str)> {
         // Do not split hidden tag blocks or feed oversized records to a worker.
         if original.len() >= MAX_REPLY_BYTES || original.contains('<') {
             return None;
+        }
+        if self.engine == Engine::Text046 {
+            return text_046::compress(self, original, query, target_ratio, store);
         }
         let counter = EstimatingTokenCounter::default();
         let req = KompressRequest {
@@ -355,7 +454,7 @@ impl Attempt {
         };
         let result = req.compress_with(
             None,
-            |_, body| self.post(body),
+            |_, body| self.post(body, |line, _| Some((200, line))),
             |text| counter.count_text(text),
             |key, source, compressed| {
                 let saved = store
@@ -375,7 +474,7 @@ impl Attempt {
             },
         );
         match result {
-            Cow::Owned(text) => Some((text, headroom_core::ccr::ccr_hash(original))),
+            Cow::Owned(text) => Some((text, headroom_core::ccr::ccr_hash(original), STRATEGY)),
             Cow::Borrowed(_) => None,
         }
     }
@@ -515,6 +614,7 @@ mod tests {
             br#"{"compressed":"quick fox"}"#.to_vec()
         }))));
         let native = Native {
+            engine: Engine::Kompress,
             worker: Some(worker.clone()),
             responses: false,
             readiness: None,

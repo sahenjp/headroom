@@ -1,13 +1,14 @@
-//! Compressor for unified git diffs.
+//! Unified diffs have two deliberately distinct output contracts.
 //!
-//! [`DiffCompressor::compress`] parses file sections (`diff --git` or bare
-//! `--- a/` starts) and their `@@` hunks, then keeps up to
-//! [`DiffCompressorConfig::max_hunks_per_file`] hunks per file — when
-//! truncating, the hunks with the largest +/- churn survive (ties broken by
-//! hunk index) — trims each hunk's context lines to
-//! [`DiffCompressorConfig::max_context_lines`] around the +/- runs (eliding
-//! middle context with `"..."`), and caps the file count. Additions and
-//! deletions are always preserved.
+//! [`DiffCompressor::compress`] is a v0.46.0 **preview**. It may normalize
+//! metadata and include a legacy retrieval hint. It never writes a store.
+//! [`DiffCompressor::compress_for_ccr`] is a candidate for local storage:
+//! preserves original headers and file modes, trims context with elisions,
+//! and uses the port's SHA-256 key. Publish it only after storing the input.
+//! Neither result is a replacement for the original patch.
+
+mod preview;
+pub use preview::DiffCompressorStats;
 
 use crate::ccr;
 
@@ -26,10 +27,13 @@ pub struct DiffCompressorConfig {
     pub always_keep_additions: bool,
     /// Always keep `-` deletion lines.
     pub always_keep_deletions: bool,
-    /// Append a CCR retrieval marker when something was dropped.
+    /// Allow a hint in a preview, or a local key in a storage candidate.
     pub enable_ccr: bool,
     /// Minimum original lines to attempt compression, even with CCR disabled.
     pub min_lines_for_ccr: usize,
+    /// No-store v0.46 preview: emit the legacy hint only below this ratio.
+    /// The local storage path instead requires a verified, resolvable key.
+    pub min_compression_ratio_for_ccr: f64,
 }
 
 impl Default for DiffCompressorConfig {
@@ -42,6 +46,7 @@ impl Default for DiffCompressorConfig {
             always_keep_deletions: true,
             enable_ccr: true,
             min_lines_for_ccr: 50,
+            min_compression_ratio_for_ccr: 0.8,
         }
     }
 }
@@ -56,23 +61,23 @@ pub struct DiffCompressor {
 /// Result of a [`DiffCompressor::compress`] run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffCompressionResult {
-    /// Compressed diff; the original text when nothing was dropped.
+    /// Output text. A preview can include a file summary even without truncation.
     pub compressed: String,
     /// Line count of the input.
     pub original_line_count: usize,
     /// Line count of the compressed body (excluding the CCR marker line).
     pub compressed_line_count: usize,
-    /// Number of file sections in the input.
+    /// Files in the preview after capping; storage candidates count all input files.
     pub files_affected: usize,
-    /// `+` lines in the input (all files, before compression).
+    /// Additions before hunk selection, within the reported files.
     pub additions: usize,
-    /// `-` lines in the input (all files, before compression).
+    /// Deletions before hunk selection, within the reported files.
     pub deletions: usize,
     /// Hunks kept (in the files that survived the file cap).
     pub hunks_kept: usize,
-    /// Hunks removed by the per-file caps and the file cap.
+    /// Omitted hunks; the no-store preview excludes files beyond its cap.
     pub hunks_removed: usize,
-    /// CCR cache key of the original content (`None` without a marker).
+    /// Legacy preview hint or SHA-256 storage candidate, never proof of a write.
     pub cache_key: Option<String>,
 }
 
@@ -113,12 +118,12 @@ impl DiffCompressor {
         Self { config }
     }
 
-    /// Compresses a unified git diff.
+    /// Build a local SHA-256 storage candidate. Does not persist it.
     ///
     /// `context` is accepted for signature parity with the other transforms
     /// and reserved for future hunk-relevance scoring; hunk selection is
     /// churn-based. Returns the input unchanged when nothing is dropped.
-    pub fn compress(&self, content: &str, context: &str) -> DiffCompressionResult {
+    pub fn compress_for_ccr(&self, content: &str, context: &str) -> DiffCompressionResult {
         let _ = context;
         // v0.46.0: min_lines_for_ccr gates *selection*, not just the
         // retrieval marker. split('\n') counts the empty final field.
@@ -303,7 +308,8 @@ fn parse_diff(lines: &[&str]) -> (Vec<String>, Vec<FileSection>) {
         } else if in_hunk {
             let section = current.as_mut().expect("section exists while in hunk");
             let hunk = section.hunks.last_mut().expect("open hunk");
-            hunk.body.push((classify_body_line(line, hunk.combined), line.to_string()));
+            hunk.body
+                .push((classify_body_line(line, hunk.combined), line.to_string()));
         } else if let Some(section) = current.as_mut() {
             section.header.push(line.to_string());
         } else {
@@ -383,7 +389,7 @@ fn trim_hunk_context(body: &[(BodyKind, String)], max_context: usize) -> (Vec<Hu
         let keep = if leading || trailing {
             run_len.min(max_context)
         } else {
-            2 * max_context
+            max_context.saturating_mul(2)
         };
         if run_len <= keep {
             for item in &body[i..j] {
@@ -417,7 +423,7 @@ fn trim_hunk_context(body: &[(BodyKind, String)], max_context: usize) -> (Vec<Hu
 }
 
 #[cfg(test)]
-mod tests {
+mod storage_candidate_tests {
     use super::*;
 
     // The small fixtures below exercise the selector itself. Opt in
@@ -454,7 +460,7 @@ mod tests {
         ]
         .join("\n");
         let compressor = DiffCompressor::new(selector_config());
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert_eq!(result.compressed, content, "nothing dropped -> passthrough");
         assert_eq!(result.files_affected, 2);
         assert_eq!(result.additions, 3);
@@ -480,7 +486,7 @@ mod tests {
                     "{prefix}{start}{}{changes}",
                     format!(" context{eol}").repeat(60)
                 );
-                let r = DiffCompressor::default().compress(&content, "");
+                let r = DiffCompressor::default().compress_for_ccr(&content, "");
                 assert!(r.compressed.starts_with(&format!("{prefix}{start}")));
                 assert!(r.compressed.contains(&changes));
                 assert!(r.compressed.len() < content.len());
@@ -512,7 +518,7 @@ mod tests {
         let content = lines.join("\n");
         assert_eq!(content.lines().count(), 36);
         let compressor = DiffCompressor::new(selector_config());
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert_ne!(result.compressed, content);
         assert!(result.compressed.contains("+added line"));
         assert!(result.compressed.contains("-deleted line"));
@@ -566,7 +572,7 @@ mod tests {
         let content = lines.join("\n");
         assert_eq!(content.lines().count(), 58);
         let compressor = DiffCompressor::default();
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert!(result.compressed.contains("(5 hunks elided)"));
         assert!(
             result.compressed.contains("+add-12-b"),
@@ -600,7 +606,7 @@ mod tests {
         let content = lines.join("\n");
         assert_eq!(content.lines().count(), 150);
         let compressor = DiffCompressor::default();
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert!(result.compressed.contains("… 5 more files"));
         assert!(result.compressed.contains("+change 19"));
         assert!(!result.compressed.contains("+change 20"), "file 20 dropped");
@@ -622,7 +628,7 @@ mod tests {
         ]
         .join("\n");
         let compressor = DiffCompressor::new(selector_config());
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert_eq!(result.compressed, content, "nothing dropped -> passthrough");
         assert_eq!(result.files_affected, 1);
         assert_eq!(result.hunks_kept, 1);
@@ -633,7 +639,7 @@ mod tests {
     #[test]
     fn orphaned_plus_plus_line_does_not_panic_or_create_a_section() {
         let content = "+++ b/lonely.rs\njust text\n";
-        let result = DiffCompressor::new(selector_config()).compress(content, "");
+        let result = DiffCompressor::new(selector_config()).compress_for_ccr(content, "");
         assert_eq!(result.compressed, content);
         assert_eq!(result.files_affected, 0);
     }
@@ -655,7 +661,7 @@ mod tests {
             max_context_lines: 1,
             ..selector_config()
         });
-        let result = compressor.compress(&content, "");
+        let result = compressor.compress_for_ccr(&content, "");
         assert!(result.compressed.contains(" +added-in-second-parent"));
     }
 
@@ -663,7 +669,7 @@ mod tests {
     fn non_diff_content_passes_through() {
         let content = "just some text\nnot a diff at all";
         let compressor = DiffCompressor::default();
-        let result = compressor.compress(content, "");
+        let result = compressor.compress_for_ccr(content, "");
         assert_eq!(result.compressed, content);
         assert_eq!(result.files_affected, 0);
         assert_eq!(result.additions, 0);
@@ -685,8 +691,8 @@ mod tests {
         }
         let content = lines.join("\n");
         let compressor = DiffCompressor::new(selector_config());
-        let first = compressor.compress(&content, "some context");
-        let second = compressor.compress(&content, "some context");
+        let first = compressor.compress_for_ccr(&content, "some context");
+        let second = compressor.compress_for_ccr(&content, "some context");
         assert_eq!(first, second);
     }
 }

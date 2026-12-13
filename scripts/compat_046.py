@@ -189,7 +189,8 @@ def request(port, path, method="GET", body=None, headers=CONTROL):
 
 
 @contextmanager
-def listener(exe, server, profile, *extra, disabled=None, channel=None, interceptor=False):
+def listener(exe, server, profile, *extra, disabled=None, channel=None, interceptor=False,
+             features=None, override=None):
     native = profile in {"reference", "stable"}
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
@@ -204,6 +205,10 @@ def listener(exe, server, profile, *extra, disabled=None, channel=None, intercep
             env["HEADROOM_ROLLOUT_CHANNEL"] = channel
         if disabled is not None:
             env["HEADROOM_DISABLE_FEATURES"] = disabled
+        if features is not None:
+            env["HEADROOM_FEATURES"] = features
+        if override is not None:
+            env["HEADROOM_UNSAFE_ALLOW_UNSTABLE_FEATURES"] = override
         url = f"http://{HOST}:{server.server_port}"
         if profile == "regular":
             args = [exe, "proxy", "--host", HOST, "--port", str(port), "--stateless",
@@ -507,6 +512,55 @@ def compare(candidate, native, *flags, observed=True, disabled=None):
                 compared=len(wanted), differences=mismatch)
 
 
+def native_host(candidate, native):
+    # Host rewriting changes a virtual-host routing input, never the URL
+    # chosen by the operator. Only exercise explicit local fixture peers.
+    matrix = [([], True), (["--rewrite-host", "true"], True),
+              (["--rewrite-host", "false"], False), (["--no-rewrite-host"], False),
+              (["--no-rewrite-host", "--rewrite-host", "true"], False),
+              (["--rewrite-host", "false", "--no-rewrite-host"], False)]
+    samples = guards = 0
+    for flags, rewrite in matrix:
+        for exe, profile in [(native, "reference"), (candidate, "fixed")]:
+            with peer() as mock, listener(exe, mock, profile, *flags) as port:
+                for host, method, path, payload in [
+                        (HOST, "GET", "/opaque?q=%2F", None),
+                        ("localhost", "POST", "/opaque", b"fixture"),
+                        ("LocalHost", "POST", "/v1/responses", BODY)]:
+                    original = f"{host}:{port}"
+                    headers = dict(AUTH, Host=original)
+                    code, _, wire = request(port, path, method, payload, headers)
+                    check(code == 200 and wire == (RESPONSES if payload == BODY else payload or b"fixed\x00reply"),
+                          "Host policy changed the response")
+                    actual_method, actual_path, upstream, body = mock.observed[-1]
+                    expected = f"{HOST}:{mock.server_port}" if rewrite else original
+                    check((actual_method, actual_path, body) == (method, "/fixed" + path, payload or b"")
+                          and upstream.get_all("Host") == [expected]
+                          and "x-headroom-proxy-token" not in upstream, "Host policy changed the request")
+                    samples += 1
+                check(len(mock.observed) == 3, "duplicate upstream request")
+                if not rewrite and profile == "fixed":
+                    for headers in [dict(AUTH, Host="outside.invalid"),
+                                    dict(AUTH, Host=f"localhost:{mock.server_port}"),
+                                    dict(AUTH, Connection="keep-alive, hOsT"),
+                                    dict(AUTH, Connection="Upgrade", Upgrade="websocket")]:
+                        check(request(port, "/opaque", headers=headers)[0] in {400, 403}
+                              and len(mock.observed) == 3, "unsafe Host accepted")
+                        guards += 1
+    for origin in ["https://example.invalid", "http://localhost:99", "https://127.0.0.1:99",
+                   "http://127.1:99", "http://0x7f000001:99"]:
+        with tempfile.TemporaryDirectory() as home:
+            r = subprocess.run([candidate, "native-proxy", "--listen", f"{HOST}:0",
+                                "--upstream", origin, "--no-rewrite-host"], timeout=4,
+                               cwd=home, env=environment(home), capture_output=True)
+            check(r.returncode == 1 and b"preserving Host requires" in r.stderr,
+                  "nonliteral or non-HTTP upstream accepted")
+            guards += 1
+    check(samples == 36 and guards == 21, "missing Host policy cases")
+    return {"pairs": samples // 2, "guards": guards,
+            "scope": "ordinary HTTP to a literal loopback fixture, not TLS or WebSocket"}
+
+
 def native_options(candidate, native):
     def names(argv):
         stdout, _ = command([*argv, "--help"])
@@ -587,7 +641,107 @@ def native_rollout(candidate, native):
             "stable_selector_matches": len(variants),
             "fixed_stats_fields_matched": sorted(expected),
             "snapshot_digests": digests,
-            "scope": "stable public responses only; other channels, compression and TLS policy unverified"}
+            "scope": "selected stable policies and stats; compression, provider activation and TLS policy unverified"}
+
+
+def rollout_matrix(candidate, native, source):
+    """Canary is registry-only. Never enable or request a provider without a veto."""
+    vectors = json.loads((source / "tests/fixtures/rollout_policy_vectors.json").read_bytes())
+    check(len(vectors) == 6, "unexpected pinned rollout fixture")
+    probes = {(v["channel"], v["requested"], v["disabled"], v["unsafe"]): v for v in vectors}
+    matched = set()
+    snapshots = set()
+    observed_streams = 0
+    aliases = {"stable": "production", "beta": "preview", "canary": "nightly", "dev": "development"}
+    for channel, alias in aliases.items():
+        for mask in range(8):
+            requested, disabled, override = (bool(mask & bit) for bit in (1, 2, 4))
+            # Vary the orthogonal Bedrock and Responses vetoes as well.
+            wanted = [" CANARY-Probe ", "canary_probe"] if requested else []
+            if disabled:
+                wanted += ["OPENAI-Responses-Streaming"]
+            if override:
+                wanted += ["native-bedrock"]
+            vetoes = ["canary-probe"] if disabled else []
+            if requested:
+                vetoes += ["openai_responses_streaming"]
+            settings = dict(disabled=";".join(vetoes), channel=" " + alias.upper() + " ",
+                            features=";".join(wanted), override=str(override).lower())
+            args = ["--enable-bedrock-native", "false", "--enable-responses-streaming",
+                    str(not disabled).lower()]
+            # Exercise conflicting CLI/environment selectors together.
+            if requested and disabled:
+                args += ["--rollout-channel", settings["channel"],
+                         "--features", settings["features"], "--disable-features", settings["disabled"],
+                         "--unsafe-allow-unstable-features", settings["override"]]
+                settings = dict(channel="beta" if channel == "stable" else "stable",
+                                features="", disabled="", override=str(not override).lower())
+            key = (channel, requested, disabled, override)
+            observations = []
+            for binary, profile in [(native, "stable"), (candidate, "fixed")]:
+                with peer() as mock, listener(binary, mock, profile, *args, **settings) as port:
+                    status, headers, body = request(port, "/rollout/status")
+                    check(status == 200 and headers["Content-Type"] == "application/json"
+                          and not mock.observed, "rollout status is not local JSON")
+                    state = json.loads(body)
+                    probe, bedrock, stream = state["features"]
+                    check(state["channel"] == channel and state["unsafe_override"] == override
+                          and state["qualification_eligible"] == (not override), "wrong channel provenance")
+                    check(bedrock["name"] == "native_bedrock" and not bedrock["enabled"]
+                          and bedrock["decision"] == "disabled" and bedrock["requested"] == override,
+                          "legacy Bedrock veto incorrect")
+                    if key in probes:
+                        expected = probes[key]
+                        check(probe["name"] == "canary_probe"
+                              and all(probe[k] == expected[k] for k in ("enabled", "decision")),
+                              "disagreement with shared rollout vector")
+                        matched.add(key)
+                    enabled = not requested and not disabled
+                    check(stream["enabled"] == enabled and stream["requested"], "wrong Responses policy")
+                    auth = dict(AUTH, Accept="text/event-stream", **{"Content-Type": "application/json"})
+                    code, _, wire = request(port, "/v1/responses", "POST", BODY, auth)
+                    check(code == 200 and wire == RESPONSES and len(mock.observed) == 1
+                          and mock.observed[0][3] == BODY, "Responses wire or dispatch changed")
+                    # The observation tee may finish after the final wire byte.
+                    series = 'proxy_response_status_count_total{status="completed"}'
+                    for attempt in range(50):
+                        count = metrics(port).get(series, 0)
+                        if count or (not enabled and attempt >= 2):
+                            break
+                        time.sleep(0.01)
+                    check(count == int(enabled), f"stream observation mismatch: {key}, {profile}")
+                    check(request(port, "/rollout/status")[2] == body and len(mock.observed) == 1,
+                          "rollout changed or left the listener")
+                    observations.append(body)
+            if observations[0] != observations[1]:
+                return {"status": "different", "case": list(key)}
+            snapshots.add(observations[0])
+            observed_streams += int(enabled)
+    check(len(snapshots) == 32 and len(matched) == 6 and observed_streams == 8, "incomplete rollout matrix")
+
+    # Reject unknown selectors on both binaries. Never attempt unvetoed
+    # Bedrock activation on the reference; the port must reject it.
+    guards = 0
+    for binary, prefix in [(native, []), (candidate, ["native-proxy"])]:
+        invalid = [["--rollout-channel", "next"], ["--features", "bad"],
+                   ["--disable-features", "canary_probe,typo"]]
+        if prefix:
+            invalid += [["--features", "native_bedrock"], ["--enable-bedrock-native", "true"],
+                        ["--rollout-channel", "dev", "--features", "native-bedrock",
+                         "--unsafe-allow-unstable-features", "true"]]
+        for i, flags in enumerate(invalid):
+            with tempfile.TemporaryDirectory() as home:
+                result = subprocess.run([binary, *prefix, "--listen", f"{HOST}:0",
+                                         "--upstream", f"http://{HOST}:9", *flags], env=environment(home),
+                                        cwd=home, timeout=4, capture_output=True)
+                check(result.returncode == (2 if i < 3 else 1)
+                      and (i < 3 or b"native_bedrock cannot run" in result.stderr),
+                      "invalid selector or unsupported activation accepted")
+                guards += 1
+    return {"exact_snapshots": len(snapshots), "shared_fixture_vectors": len(matched),
+            "stream_observed": observed_streams, "stream_unobserved": len(snapshots) - observed_streams,
+            "startup_rejections": guards,
+            "scope": "four rollout channels, canary registry, legacy vetoes and Responses observation only"}
 
 
 def compare_core(source, native, port, compiler):
@@ -652,7 +806,7 @@ def sdk_loopback(python, candidate, source, *, example=None):
     _, err = command([python, "-E", "-s", "-B", ROOT / "adapters/python-compat/verify.py",
                       candidate, "--reference"], timeout=300)
     result = re.search(r"Ran (\d+) tests?", err)
-    check(result and int(result.group(1)) >= 39 and re.search(r"^OK$", err, re.M),
+    check(result and int(result.group(1)) >= 54 and re.search(r"^OK$", err, re.M),
           "SDK loopback tests absent, skipped or incomplete")
     local_report = {"status": "unverified"}
     if example:
@@ -662,8 +816,21 @@ def sdk_loopback(python, candidate, source, *, example=None):
         check(counts == {"batches": 66, "concurrent": 275, "messages": 65, "texts": 275, "waste": 131}
               and "Ran 4 tests" in detail and re.search(r"^OK$", detail, re.M),
               "local SDK example incomplete")
+        output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_analysis.py",
+                                  source / "tests", example], timeout=240)
+        analysis = json.loads(output)
+        check("Ran 6 tests" in detail and re.search(r"^OK$", detail, re.M)
+              and analysis == {
+                  "detector_inputs": 7, "parser_inputs": 7,
+                  "fixture_sha256": {
+                      "test_cache_aligner_detector_only.py":
+                          "1d8fb1c4f7562046a934c139a4879c5771fd0b177104f2bbb5d6b6e84b97d234",
+                      "test_parser.py":
+                          "e02f4a1c757200b4c2e2abeeb5193a14c88e85a6d2772c4dce5c465f9f865fb7",
+                  },
+              }, "local parser or detector checks incomplete")
         local_report = {"status": "pass", "counts": counts, "sha256": sha256(example),
-                        "scope": "local estimator and waste vectors only"}
+                        "analysis": analysis, "scope": "selected estimator, waste, parser and detector fixtures"}
     output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_relevance.py",
                               source / "tests/test_relevance.py"])
     ranking = json.loads(output)
@@ -678,7 +845,7 @@ def sdk_loopback(python, candidate, source, *, example=None):
 def gemini_restart_and_file(python, candidate, source, extras):
     out, _ = command([python, "-IB", ROOT / "scripts/verify_gemini_batch_046.py",
                       "--candidate", candidate, "--upstream", source, "--extras", extras],
-                     timeout=240)
+                     timeout=420)
     data = json.loads(out)
     check(all(data[key] is True for key in ("file_passthrough", "post_restart_passthrough",
                                            "same_process_continuation"))
@@ -692,6 +859,8 @@ def gemini_restart_and_file(python, candidate, source, extras):
     check(all(wire[k] is True for k in ("create_row_equal", "continuation_equal", "same_markers",
                                          "post_restart_passthrough"))
           and wire["recovered_records"] == 200, "selected inline comparison incomplete")
+    check(wire["extended"] == {"creates": 12, "polls": 12, "continuations": 17},
+          "extended inline differential missing or incomplete")
     # The lifecycle can match independently of marker identity or formatting.
     return {"file_passthrough": True, "post_restart_passthrough": True,
             "same_process_continuation": True, "post_restart_continuations": 0,
@@ -776,6 +945,8 @@ def main():
              "--enable-responses-streaming", "true", disabled=" OPENAI-Responses-Streaming; ", observed=False)
     gate.run("fixed_origin_guards", safety, exe)
     gate.run("native_rollout", native_rollout, exe, native)
+    gate.run("native_rollout_matrix", rollout_matrix, exe, native, source)
+    gate.run("native_local_host", native_host, exe, native)
     gate.run("native_interceptor_off", native_interceptor, exe, native)
     gate.run("all_transforms", compare_core, source, paths["native_core"],
              paths["candidate_core"], paths["rustc"])

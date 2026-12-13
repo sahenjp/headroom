@@ -330,7 +330,7 @@ fn compress_tool(ctx: &McpContext, content: &str) -> String {
             ("log_compressor".to_string(), r.compressed)
         }
         ContentType::GitDiff => {
-            let r = DiffCompressor::default().compress(content, "");
+            let r = DiffCompressor::default().compress_for_ccr(content, "");
             ("diff_compressor".to_string(), r.compressed)
         }
         ContentType::PlainText => {
@@ -1530,6 +1530,31 @@ mod tests {
         assert_eq!(out["compressed"], raw);
         assert!(out["hash"].is_null());
         assert_eq!(out["tokens_saved"], 0);
+    }
+
+    #[test]
+    fn release_046_mcp_uses_stored_sha256_not_the_legacy_diff_preview_hint() {
+        let _env = env_guard();
+        let ctx = test_context();
+        let patch = format!(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,61 +1,61 @@\n{}-before\n+after\n",
+            " adjacent changes in the current file\n".repeat(60)
+        );
+        let preview = headroom_core::transforms::DiffCompressor::default().compress(&patch, "");
+        let hint = preview.cache_key.unwrap();
+        let out = parse(&compress_tool(&ctx, &patch));
+        let text = out["compressed"].as_str().unwrap();
+        let key = headroom_core::ccr::extract_ccr_hash(text).unwrap();
+        assert_eq!(out["transforms"], json!(["diff_compressor"]));
+        assert_eq!(headroom_core::ccr::ccr_hash(&patch), key);
+        assert_eq!(out["hash"], key);
+        assert!(!text.contains(&hint));
+        let storage = ctx.store.as_ref().unwrap();
+        assert_eq!(storage.retrieve(&key).unwrap().original_content, patch);
+        assert!(storage.retrieve(&hint).is_none());
+        let disabled = parse(&compress_tool(&test_context_with_store(None), &patch));
+        assert_eq!(disabled["compressed"], patch);
+        assert!(disabled["hash"].is_null());
     }
 
     #[test]

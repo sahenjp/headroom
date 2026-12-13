@@ -725,6 +725,58 @@ async fn release_046_default_gateway_preserves_short_logs_and_diffs_without_a_st
 }
 
 #[tokio::test]
+async fn release_046_gateway_diff_requires_backed_sha256_not_preview_hints() {
+    let _env = isolated_proxy_env().await;
+    let patch = format!(
+        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,61 +1,61 @@\n{}-before\n+after\n",
+        " original contents preserved through retrieval\n".repeat(60)
+    );
+    let legacy = headroom_core::transforms::DiffCompressor::default()
+        .compress(&patch, "")
+        .cache_key
+        .unwrap();
+    let key = headroom_core::ccr::ccr_hash(&patch);
+    let body = serde_json::json!({"mode":"default","messages":[
+        {"role":"assistant","tool_calls":[{"type":"function","id":"x","function":{"name":"branch_view","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"x","content":patch},
+        {"role":"assistant","content":"ok"}, {"role":"user","content":"next"},
+        {"role":"assistant","content":"ok"}, {"role":"user","content":"again"}
+    ]});
+    for enabled in [false, true] {
+        let mut state = test_state("http://127.0.0.1:9");
+        let settings = Arc::get_mut(&mut state).unwrap();
+        settings.cache_mode = false;
+        if !enabled {
+            settings.store = None;
+        }
+        let resp = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/compress")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data = axum::body::to_bytes(resp.into_body(), 16_384)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let sent = result["messages"][1]["content"].as_str().unwrap();
+        if let Some(storage) = &state.store {
+            assert!(sent.contains(&key));
+            assert!(!sent.contains(&legacy));
+            assert_eq!(storage.retrieve(&key).unwrap().original_content, patch);
+            assert!(storage.retrieve(&legacy).is_none());
+        } else {
+            assert_eq!(sent, patch);
+        }
+    }
+}
+
+#[tokio::test]
 async fn release_046_lossless_gateway_never_strips_fallback_data() {
     let _env = isolated_proxy_env().await;
     let app = build_router(test_state("http://127.0.0.1:9"));

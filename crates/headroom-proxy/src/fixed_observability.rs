@@ -184,9 +184,19 @@ async fn observe(State(obs): State<Observability>, req: Request, next: Next) -> 
     let Some(ledger) = obs.stats else {
         return next.run(req).await;
     };
-    // Pinned proxy.rs: is_llm_json_post. Native AWS/Vertex handlers,
-    // when present, own their own stats; catch-all traffic is not billed.
-    let Some(lane) = lane(req.method(), path) else {
+    // The dedicated Vertex listener never bills catch-all traffic.
+    // Keep the project, region and arbitrary model labels out of stats.
+    let selected = match req
+        .extensions()
+        .get::<super::Target>()
+        .and_then(|t| t.vertex.as_ref())
+    {
+        Some(scope) => {
+            (req.method() == Method::POST && scope.matches(path)).then_some(("vertex", "unknown"))
+        }
+        None => lane(req.method(), path),
+    };
+    let Some(lane) = selected else {
         return next.run(req).await;
     };
     if req.headers().get_all("content-type").iter().count() != 1
@@ -201,11 +211,14 @@ async fn observe(State(obs): State<Observability>, req: Request, next: Next) -> 
     // Respect the fixed listener's rollout switch as well as --stats.
     // With Responses streaming disabled, count the request once but never
     // inspect its SSE content. Other providers and JSON stay independent.
-    let inspect_sse = lane.0 != "openai_responses"
-        || req
+    let inspect_sse = match lane.0 {
+        "vertex" => path.ends_with(":streamRawPredict"),
+        "openai_responses" => req
             .extensions()
             .get::<super::Target>()
-            .is_none_or(|t| t.enable_responses_streaming);
+            .is_none_or(|t| t.enable_responses_streaming),
+        _ => true,
+    };
     let started = Instant::now();
     let mut response = next.run(req).await;
     let mut pending = Pending::new(ledger, lane, started);
@@ -234,6 +247,9 @@ async fn observe(State(obs): State<Observability>, req: Request, next: Next) -> 
         .to_ascii_lowercase();
     pending.decoder = match mime.as_str() {
         "application/json" => Decoder::Json(Vec::new()),
+        "text/event-stream" if inspect_sse && lane.0 == "vertex" => {
+            Decoder::Sse(SseFramer::native_frames())
+        }
         "text/event-stream" if inspect_sse => Decoder::Sse(SseFramer::new()),
         _ if mime.ends_with("+json") => Decoder::Json(Vec::new()),
         _ => return response,
@@ -393,11 +409,11 @@ impl Pending {
         match (self.provider, event) {
             ("openai_responses", Some("response.created")) => self.model(&v["response"]),
             ("openai_responses", Some("response.completed")) => self.tokens(&v["response"]),
-            ("anthropic", Some("message_start")) => {
+            ("anthropic" | "vertex", Some("message_start")) => {
                 self.model(&v["message"]);
                 self.tokens(&v["message"]);
             }
-            ("anthropic", Some("message_delta")) => self.tokens(&v),
+            ("anthropic" | "vertex", Some("message_delta")) => self.tokens(&v),
             ("openai_chat", _) => {
                 self.model(&v);
                 self.tokens(&v);
@@ -418,7 +434,7 @@ impl Pending {
         let Some(values) = usage(self.provider, &v["usage"]) else {
             return;
         };
-        if self.provider == "anthropic" {
+        if matches!(self.provider, "anthropic" | "vertex") {
             // Anthropic usage is cumulative; the delta can omit input.
             let acc = self.usage.get_or_insert([0; 4]);
             for (slot, n) in acc.iter_mut().zip(values) {

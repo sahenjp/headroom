@@ -8,7 +8,7 @@ and the two wheels in gemini_batch_046_requirements.txt installed separately:
 Real v0.46 handlers and real Rust CLI; only the provider is simulated. Compare
 file-input forwarding, a successful continuation and the two post-restart
 polls. Also compare the complete inline create and continuation JSON for
-the single 200-string profile. Not raw HTTP, other compression inputs, file
+the single 200-string and extended native profiles. Not raw HTTP, all inputs, file
 contents, Python middleware or credentials (Python moves keys into queries).
 """
 
@@ -51,6 +51,8 @@ INLINE = {"batch": {"input_config": {"requests": {"requests": [{
 FINAL = {"candidates": [{"content": {"role": "model", "parts": [{"text": "recovered"}]}}]}
 SOURCES = {
     "proxy/server.py": "5eeac576688cf4c97f8f6b2ef90f5ecaf31bcaf055137c06d7fbfe9ad76a186b",
+    "ccr/tool_calls.py": "0eedb5ac1b036c3c268a82acbe0c7d110f79f2dcfa61b4fd67eb64fe904c8cd0",
+    "ccr/tool_injection.py": "9caae6dfb33b0502f58f492ac4ee5914d04f6c32e060d22bc2d5f482b0f65d84",
     "ccr/response_handler.py": "e57d0db825d3847cbb028ddb23d27465d1b488f87361bf0199a5648783aa9118",
     "transforms/content_router.py": "ca9c9ee1cae3de0f153cc6c87a917a7cc1f1e87b93822a4654bd432b6a4384bf",
     "proxy/handlers/batch.py": "49bb5f1f448a585dbac3757ac43068076af3eb9c041e63a925d3d7518afdea7c",
@@ -147,7 +149,88 @@ async def reference(args):
     print("verified-" + args.stage)
 
 
+def extended_cases():
+    # Native fixtures from the release's test_ccr_batch_processor.py, plus
+    # combinations probing joins, keyed row order, signatures and repeated calls.
+    records = json.dumps([
+        f"Record {i}: amount={i*13}, owner=account-{i}, unique source information "
+        "with a detailed transaction description." for i in range(200)
+    ], indent=2)
+    siblings = [{"googleSearch": {}}, {"codeExecution": {}}]
+    functions = [{"functionDeclarations": [
+        {"name": "lookup", "description": "Look up one record.", "parameters": {"type": "OBJECT"}}
+    ]}] + siblings
+    policy = ["Warehouse policy.", "Keep identifiers."]
+
+    def row(key="request", text=records, tools=functions, system=None, split=False):
+        parts = [{"text": v} for v in (text.splitlines() if split else [text])]
+        req = {"contents": [{"role": "user", "parts": parts}]}
+        if tools is not None:
+            req["tools"] = tools
+        if system:
+            req["systemInstruction"] = {"parts": [{"text": v} for v in system]}
+        return {"metadata": {"key": key}, "request": req}
+
+    packages, shipments, ledger = (records.replace("Record ", kind + " ")
+                                   for kind in ("Package", "Shipment", "Ledger"))
+    cases = {
+        "none": [row(tools=[])], "siblings": [row(tools=siblings)], "functions": [row()],
+        "system": [row(system=policy[:1])], "system-parts": [row(system=policy)],
+        "user-parts": [row(split=True)],
+        "multi": [row(text=packages), row("two", shipments, siblings),
+                  row("three", ledger, [], ["Use metric units", "No rounding"])],
+        "mixed": [row(), row("two", "Hello.", siblings), row("three", ledger, None)],
+        "id": [row()], "signature": [row()], "rounds": [row()],
+        "unicode": [row(text=records.replace("Record", "棚卸表"))],
+    }
+    # _gemini_contents_to_messages defaults an omitted role to user.
+    for name, index in (("unicode", 0), ("multi", 0), ("mixed", 1)):
+        del cases[name][index]["request"]["contents"][0]["role"]
+    cases["system-parts"][0]["request"]["systemInstruction"]["role"] = "system"
+    return cases
+
+
+EXTENDED = extended_cases()
+
+
+def final_text(name, key):
+    return {"candidates": [{"content": {"role": "model", "parts": [{"text": name + ":" + key}]}}]}
+
+
+def native_status(name, *, completed=False):
+    # Generate the poll from the submitted input, never from a marker the
+    # proxy happened to emit. An incorrect hash must cause the test to fail.
+    responses = []
+    for row in reversed(EXTENDED[name]):
+        key = row["metadata"]["key"]
+        source = "\n".join(p["text"] for p in row["request"]["contents"][0]["parts"])
+        reply = final_text(name, key)
+        if not completed and source.startswith("["):
+            compact = json.dumps(json.loads(source), separators=(",", ":"), ensure_ascii=False)
+            label = hashlib.sha256(compact.encode()).hexdigest()[:12]
+            tool = {"name": "headroom_retrieve", "args": {"hash": label}}
+            if name in ("id", "signature"):
+                tool["id"] = "fixture-1"
+            part = {"functionCall": tool}
+            if name == "signature":
+                part["thoughtSignature"] = "opaque-fixture"
+            reply = {"candidates": [{"content": {"role": "model", "parts": [part]}}]}
+        responses.append({"metadata": {"key": key}, "response": reply})
+    return {"name": "batches/" + name, "metadata": {"state": "SUCCEEDED", "model": MODEL},
+            "response": {"responses": responses}}
+
+
 async def exercise(call, stage, keys, store=None):
+    if stage == "extended":
+        for name, rows in EXTENDED.items():
+            request = {"batch": {"input_config": {"requests": {"requests": rows}}}}
+            if name in ("unicode", "multi"):
+                request["batch"]["display_name"] = "倉庫 12" if name == "unicode" else "inventory"
+            raw = await call(CREATE, json.dumps(request, ensure_ascii=False).encode())
+            check(exercise_result(name, raw) == {"name": "batches/" + name}, "bad native create")
+            check(exercise_result(name, await call(POLL + name)) == native_status(name, completed=True),
+                  "incorrect native result: " + name)
+        return
     if stage == "create":
         for name, request in [("file", FILES), ("pending", INLINE), ("completed", INLINE)]:
             raw = await call(CREATE, json.dumps(request, indent=1).encode())
@@ -189,6 +272,8 @@ class Provider(BaseHTTPRequestHandler):
         as_query = server.python and path != GENERATE
         check(query == ("key=" + AUTH if as_query else ""), "wrong query")
         check(self.headers.get("x-goog-api-key") == (None if as_query else AUTH), "wrong key")
+        if server.extended:
+            return self.extended(path, length)
         if self.command == "GET":
             name = path.removeprefix(POLL)
             check(path.startswith(POLL) and name in server.created, "wrong poll")
@@ -221,6 +306,46 @@ class Provider(BaseHTTPRequestHandler):
         server.calls.append("continue")
         return json.dumps(FINAL).encode()
 
+    def extended(self, path, length):
+        server = self.server
+        if self.command == "GET":
+            name = server.created[-1]
+            check(path == POLL + name and not server.pending, "out of order poll")
+            status = native_status(name)
+            for row in status["response"]["responses"]:
+                parts = row["response"]["candidates"][0]["content"]["parts"]
+                if "functionCall" in parts[0]:
+                    server.pending.extend([row] * (3 if name == "rounds" else 1))
+            server.calls.append("poll:" + name)
+            return json.dumps(status).encode()
+        body = json.loads(self.rfile.read(length))
+        if path == CREATE:
+            name = list(EXTENDED)[len(server.created)]
+            check(not server.pending, "missing native continuations")
+            server.created.append(name)
+            server.calls.append("create:" + name)
+            server.creates.append(body)
+            return json.dumps({"name": "batches/" + name}).encode()
+        check(path == GENERATE and server.pending, "unexpected native continuation")
+        row = server.pending.pop(0)
+        name = server.created[-1]
+        key = row["metadata"]["key"]
+        submitted = next(r["request"] for r in EXTENDED[name] if r["metadata"]["key"] == key)
+        source = "\n".join(v["text"] for v in submitted["contents"][0]["parts"])
+        check(body["contents"][0]["parts"] == [{"text": source}], "wrong native input")
+        sent = server.creates[-1]["batch"]["input_config"]["requests"]["requests"]
+        effective = next(r["request"] for r in sent if r["metadata"]["key"] == key)
+        check(body["tools"] == effective["tools"], "effective tools did not survive")
+        response = body["contents"][-1]["parts"][0]["functionResponse"]["response"]
+        compact = json.dumps(json.loads(source), separators=(",", ":"), ensure_ascii=False)
+        check(response == {"hash": hashlib.sha256(compact.encode()).hexdigest()[:12],
+                           "original_content": compact, "original_item_count": 0},
+              "native recovery was not bound to the requested row")
+        server.replay.append(body)
+        server.calls.append("continue:" + name + ":" + key)
+        again = name == "rounds" and server.pending
+        return json.dumps(row["response"] if again else final_text(name, key)).encode()
+
     def handle_one(self):
         self.connection.settimeout(12)
         try:
@@ -241,6 +366,8 @@ class Provider(BaseHTTPRequestHandler):
 def environment(home, port):
     return dict(PATH=os.defpath, HOME=home, HEADROOM_WORKSPACE_DIR=home, HF_HUB_OFFLINE="1",
                 HEADROOM_OFFLINE="1", AWS_EC2_METADATA_DISABLED="true", NO_PROXY=HOST,
+                OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                TOKENIZERS_PARALLELISM="false", RAYON_NUM_THREADS="1",
                 HEADROOM_PROXY_TOKEN=LISTENER, GEMINI_TARGET_API_URL=origin(port),
                 HEADROOM_GEMINI_BATCH_CONTINUATION="1", HEADROOM_GEMINI_BATCH_USER_ARRAYS="1",
                 OPENAI_TARGET_API_URL=origin(port), ANTHROPIC_TARGET_API_URL=origin(port))
@@ -293,13 +420,16 @@ def rust(args, stage, env, home, keys):
                 yield p.read_bytes()
 
     for data in contents():
-        check(all(s.encode() not in data for s in (RECORDS, LISTENER, AUTH, "owner=record-94")),
+        check(all(s.encode() not in data for s in (RECORDS, LISTENER, AUTH, "owner=record-94",
+                                                    "owner=account-94", "opaque-fixture")),
               "synthetic context or credentials persisted")
 
 
-def pair(args, python, *, wire=False):
+def pair(args, python, *, wire=False, extended=False):
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer((HOST, 0), Provider) as server:
         server.python = python
+        server.extended = extended
+        server.pending, server.replay, server.exact = [], [], None
         server.keys, server.creates = {}, []
         server.calls, server.created, server.errors = [], [], []
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -309,21 +439,30 @@ def pair(args, python, *, wire=False):
             env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "1"
         expected = ["create:file", "create:pending", "create:completed",
                     "poll:file", "poll:completed", "continue"]
+        if extended:
+            env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "extended"
+            env["HEADROOM_GEMINI_BATCH_MAX_ROUNDS"] = "3"
         try:
-            for stage in ("create", "recover"):
+            for stage in (("extended",) if extended else ("create", "recover")):
                 if stage == "recover":
                     expected += ["poll:pending", "poll:completed"]
                 if python:
                     argv = [sys.executable, "-IB", Path(__file__).resolve(), "--stage", stage,
                             "--upstream", args.upstream, "--extras", args.extras,
                             "--port", str(server.server_port), "--keys", json.dumps(server.keys)]
-                    proc = subprocess.run(argv, capture_output=True, cwd=home, env=env, timeout=75)
+                    # The native matrix executes 12 handler pairs, including
+                    # three rounds. Keep its timeout bounded independently of
+                    # the much smaller restart probes on shared CI runners.
+                    proc = subprocess.run(argv, capture_output=True, cwd=home, env=env,
+                                          timeout=180 if extended else 75)
                     check(not server.errors, repr(server.errors))
                     check(proc.returncode == 0 and b"verified-" + stage.encode() in proc.stdout,
                           "pinned Python callback failed: " + stage)
                 else:
                     rust(args, stage, env, home, server.keys)
-                check(not server.errors and server.calls == expected, "provider transcript mismatch")
+                check(not server.errors and not server.pending, "provider transcript incomplete")
+                if not extended:
+                    check(server.calls == expected, "provider transcript mismatch")
             return server.calls, server.keys, server.exact, server.creates, server.replay
         finally:
             server.shutdown()
@@ -337,7 +476,7 @@ def main():
     parser.add_argument("--extras", required=True, type=Path)
     parser.add_argument("--port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--keys", help=argparse.SUPPRESS)
-    parser.add_argument("--stage", choices=["create", "recover"], help=argparse.SUPPRESS)
+    parser.add_argument("--stage", choices=["create", "recover", "extended"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.upstream = args.upstream.resolve(strict=True)
     args.extras = args.extras.resolve(strict=True)
@@ -371,10 +510,19 @@ def main():
     recovered = contents[-1]["parts"][0]["functionResponse"]["response"]
     check(recovered["original_content"] == compact and recovered["original_item_count"] == 0,
           "pinned SmartCrusher recovery differs")
+    upstream = pair(args, True, extended=True)
+    candidate = pair(args, False, extended=True)
+    check(upstream[0] == candidate[0] and len(upstream[0]) == 41, "extended transcript differs")
+    check(len(upstream[3]) == 12 and stable(upstream[3]) == stable(candidate[3]),
+          "extended create JSON differs")
+    check(len(upstream[4]) == 17 and stable(upstream[4]) == stable(candidate[4]),
+          "extended continuation JSON differs")
     print(json.dumps({"file_passthrough": True, "post_restart_passthrough": True,
                       "same_process_continuation": True, "post_restart_continuations": 0,
                       "ttl_seconds": 86400, "recovered_records": 200,
                       "wire_046": {"create_row_equal": True, "continuation_equal": True,
+                                   "extended": {"creates": len(candidate[3]), "polls": len(EXTENDED),
+                                                "continuations": len(candidate[4])},
                                    "same_markers": True, "post_restart_passthrough": True,
                                    "recovered_records": len(json.loads(recovered["original_content"]))},
                       "same_markers": ref_keys == rust_keys,

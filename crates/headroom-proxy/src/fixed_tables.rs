@@ -23,7 +23,7 @@ fn id(v: &Value) -> bool {
 
 // Restrict to a single trailing tool slot in a plain, known envelope.
 // Unknown state, frozen cache controls or parallel calls are not guessed.
-fn slot(lane: Lane, v: &mut Value) -> Option<&mut Value> {
+pub(super) fn slot(lane: Lane, v: &mut Value) -> Option<&mut Value> {
     if v["model"] != "gpt-4o"
         && !(lane == Lane::Anthropic && v["model"] == "claude-3-5-sonnet-20241022")
     {

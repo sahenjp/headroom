@@ -89,3 +89,45 @@ fn absent_options_use_upstream_defaults_and_finite_ratios_are_clamped() {
     assert_eq!(explicit(-10.0), explicit(0.05));
     assert_eq!(explicit(4.0), explicit(1.0));
 }
+
+#[test]
+fn stdio_reuses_a_single_process_without_carrying_state_between_frames() {
+    let mut requests = Vec::new();
+    let mut expected = Vec::new();
+    for data in [
+        include_str!("fixtures/plain_prose_197195471bb9.json"),
+        include_str!("fixtures/unicode_d46b3fb761b1.json"),
+        include_str!("fixtures/plain_prose_no_query_197195471bb9.json"),
+    ] {
+        let fixture: Value = serde_json::from_str(data).unwrap();
+        serde_json::to_writer(&mut requests, &fixture["input"]).unwrap();
+        requests.push(b'\n');
+        expected.push(json!({"sequence":expected.len()+1,
+                              "compressed":fixture["output"]["compressed"]}));
+    }
+    let result = call(&["--stdio"], &requests);
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let replies: Vec<Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies, expected);
+}
+
+#[test]
+fn stdio_closes_on_ambiguous_or_incomplete_input() {
+    for data in [
+        b"{\"content\":\"private-text\"}".to_vec(),
+        b"{\"content\":\"a\",\"content\":\"private-text\"}\n".to_vec(),
+        b"{\"content\":\"private-text\",\"sequence\":2}\n".to_vec(),
+        b"invalid\n{\"content\":\"private-text\"}\n".to_vec(),
+        vec![b' '; 1024 * 1024 + 1],
+    ] {
+        let result = call(&["--stdio"], &data);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-text"));
+    }
+}

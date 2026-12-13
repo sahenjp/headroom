@@ -4,12 +4,16 @@
 #[path = "fixed_compression.rs"]
 mod fixed_compression;
 pub use fixed_compression::Interceptor;
-use fixed_compression::Policy;
+use fixed_compression::{fixed_tool_text::Archive, Policy};
 #[path = "fixed_observability.rs"]
 mod fixed_observability;
 #[path = "fixed_rollout.rs"]
 mod fixed_rollout;
+#[path = "fixed_vertex.rs"]
+mod fixed_vertex;
 use fixed_observability::Observability;
+pub use fixed_rollout::{Rollout, RolloutChannel, RolloutFeatures};
+pub use fixed_vertex::VertexCaller;
 
 use super::{
     build_upstream_response, error_response, json_response, metrics_endpoint, security_middleware,
@@ -40,12 +44,61 @@ pub struct FixedOrigin {
     pub shutdown_timeout: Duration,
 }
 
+/// Opt-in controls for one listener. Old constructors remain stable.
+pub struct FixedProfile {
+    rollout: Rollout,
+    interceptor: Option<Interceptor>,
+    tables: bool,
+    tools: Option<std::path::PathBuf>,
+    vertex: Option<VertexCaller>,
+    preserve_host: bool,
+}
+
+impl FixedProfile {
+    pub fn new(rollout: Rollout, interceptor: Option<Interceptor>) -> Self {
+        Self {
+            rollout,
+            interceptor,
+            tables: false,
+            tools: None,
+            vertex: None,
+            preserve_host: false,
+        }
+    }
+
+    pub fn with_local_tables(mut self) -> Self {
+        self.tables = true;
+        self
+    }
+
+    /// Local only. Persist selected originals to a fresh, private archive.
+    pub fn with_archived_tools(mut self, directory: std::path::PathBuf) -> Self {
+        self.tools = Some(directory);
+        self
+    }
+
+    /// Pass only a validated listener Host to a pinned literal loopback HTTP receiver.
+    pub fn preserve_local_host(mut self) -> Self {
+        self.preserve_host = true;
+        self
+    }
+
+    /// Dedicated caller-bearer scope; no generic relay, rewriting or ADC.
+    pub fn with_vertex_caller(mut self, config: VertexCaller) -> Self {
+        self.vertex = Some(config);
+        self
+    }
+}
+
 #[derive(Clone)]
 struct Target {
     base: Url,
     client: Client,
     max_body: usize,
     interceptor: Option<Policy>,
+    tool_archive: Option<Archive>,
+    vertex: Option<fixed_vertex::Scope>,
+    preserve_host: bool,
     listen: SocketAddr,
     metrics_require_loopback: bool,
     enable_responses_streaming: bool,
@@ -89,7 +142,8 @@ impl FixedOrigin {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.run_profile(shutdown, requested, interceptor, false)
+        let rollout = Rollout::for_streaming(requested, self.enable_responses_streaming);
+        self.run_with_profile(shutdown, FixedProfile::new(rollout, interceptor))
             .await
     }
 
@@ -104,20 +158,35 @@ impl FixedOrigin {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.run_profile(shutdown, requested, Some(interceptor), true)
-            .await
+        let rollout = Rollout::for_streaming(requested, self.enable_responses_streaming);
+        self.run_with_profile(
+            shutdown,
+            FixedProfile::new(rollout, Some(interceptor)).with_local_tables(),
+        )
+        .await
     }
 
-    async fn run_profile<F>(
+    /// Serve the prevalidated policy; never advertise a switch inconsistent
+    /// with stream observation, even for library callers.
+    pub async fn run_with_profile<F>(
         self,
         shutdown: F,
-        requested: bool,
-        interceptor: Option<Interceptor>,
-        tables: bool,
+        profile: FixedProfile,
     ) -> std::io::Result<()>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let FixedProfile {
+            rollout,
+            interceptor,
+            tables,
+            tools,
+            vertex,
+            preserve_host,
+        } = profile;
+        if rollout.responses_enabled() != self.enable_responses_streaming {
+            return Err(invalid("listener and rollout streaming decisions differ"));
+        }
         if !self.listen.ip().is_loopback() {
             return Err(invalid(
                 "the fixed-origin listener requires a loopback address",
@@ -126,9 +195,27 @@ impl FixedOrigin {
         if self.max_body_bytes == 0 || self.max_body_bytes > 128 * 1024 * 1024 {
             return Err(invalid("max body must be between 1 byte and 128 MiB"));
         }
+        let vertex = vertex
+            .map(|config| fixed_vertex::Scope::new(config, &self.upstream, self.max_body_bytes))
+            .transpose()?;
+        if vertex.is_some()
+            && (interceptor.is_some()
+                || tables
+                || tools.is_some()
+                || std::env::var_os("HEADROOM_CA_BUNDLE").is_some_and(|s| !s.is_empty()))
+        {
+            return Err(invalid(
+                "the Vertex caller profile does not allow interceptors or custom trust roots",
+            ));
+        }
         let mut interceptor = interceptor
             .map(|config| Policy::new(config, self.max_body_bytes))
             .transpose()?;
+        if preserve_host && (vertex.is_some() || !literal_http_loopback(&self.upstream)) {
+            return Err(invalid(
+                "preserving Host requires a literal loopback HTTP origin without Vertex",
+            ));
+        }
         let ws = websocket::Settings::fixed(self.max_body_bytes, &self.upstream)
             .ok_or_else(|| invalid("invalid fixed upstream or CA bundle"))?;
         let base = Url::parse(&self.upstream)
@@ -136,19 +223,29 @@ impl FixedOrigin {
         if !matches!(base.scheme(), "http" | "https") {
             return Err(invalid("upstream must be HTTPS or loopback HTTP"));
         }
-        if tables {
+        if tables || tools.is_some() {
             let local = match base.host() {
                 Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
                 Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                 _ => false,
             };
             if !local {
-                return Err(invalid("tables-046 requires a literal loopback upstream"));
+                return Err(invalid(
+                    "local compression requires a literal loopback upstream",
+                ));
             }
             interceptor
                 .as_mut()
-                .ok_or_else(|| invalid("tables-046 requires an interceptor"))?
-                .local_tables = true;
+                .ok_or_else(|| invalid("local compression requires an interceptor"))?
+                .local_tables = tables;
+        }
+        if tools.is_some()
+            && (tables
+                || std::env::var_os("HEADROOM_STATELESS").is_some()
+                || !super::configured_proxy_token()
+                    .is_some_and(|t| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_graphic())))
+        {
+            return Err(invalid("tool-text-046 requires a private HEADROOM_PROXY_TOKEN (16+ visible ASCII bytes) and HEADROOM_STATELESS unset"));
         }
         let mut builder = Client::builder()
             .no_proxy()
@@ -200,6 +297,9 @@ impl FixedOrigin {
             client,
             max_body: self.max_body_bytes,
             interceptor,
+            tool_archive: tools.map(Archive::create).transpose()?,
+            vertex,
+            preserve_host,
             metrics_require_loopback: self.metrics_require_loopback,
             enable_responses_streaming: self.enable_responses_streaming,
             listen,
@@ -216,13 +316,7 @@ impl FixedOrigin {
             .route("/readyz", get(healthz))
             .route("/healthz/upstream", get(healthz_upstream))
             .route("/metrics", get(metrics_endpoint))
-            .route(
-                "/rollout/status",
-                fixed_rollout::route(
-                    requested || self.enable_responses_streaming,
-                    self.enable_responses_streaming,
-                ),
-            )
+            .route("/rollout/status", rollout.route())
             .route("/v1/chat/completions", axum::routing::post(forward))
             .route("/v1/responses", axum::routing::post(forward))
             .fallback(any(forward));
@@ -271,6 +365,54 @@ impl FixedOrigin {
         obs.flush();
         result
     }
+}
+
+// Check the original authority as well as the URL parser's interpretation.
+// Short, decimal, hex or otherwise normalized IPv4 spellings are not literals
+// here. The usual fixed endpoint validation still runs afterwards.
+fn literal_http_loopback(raw: &str) -> bool {
+    let Some(authority) = raw
+        .strip_prefix("http://")
+        .and_then(|s| s.split('/').next())
+    else {
+        return false;
+    };
+    !authority.contains('@')
+        && authority
+            .parse::<axum::http::uri::Authority>()
+            .is_ok_and(|a| {
+                a.host()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            })
+}
+
+fn can_preserve_host(req: &Request, listen: SocketAddr) -> bool {
+    // local_only has already enforced a single Host. Do not forward
+    // ambiguous ports or a Connection-nominated header, even locally.
+    let local_peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback());
+    let headers = req.headers();
+    local_peer
+        && !headers.contains_key("upgrade")
+        && headers.get_all("connection").iter().all(|v| {
+            v.to_str()
+                .is_ok_and(|s| !s.split(',').any(|t| t.trim().eq_ignore_ascii_case("host")))
+        })
+        && headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| {
+                h == listen.to_string()
+                    || h.eq_ignore_ascii_case(&format!("localhost:{}", listen.port()))
+                    || (listen.port() == 80
+                        && (h.eq_ignore_ascii_case("localhost")
+                            || h == listen.to_string().trim_end_matches(":80")))
+            })
 }
 
 async fn local_only(
@@ -345,6 +487,9 @@ async fn healthz() -> Response {
 }
 
 async fn healthz_upstream(Extension(t): Extension<Target>) -> Response {
+    if t.vertex.is_some() {
+        return error_response(StatusCode::NOT_FOUND, "outside Vertex scope");
+    }
     let mut url = t.base;
     url.set_path("/healthz");
     match t.client.get(url).send().await {
@@ -390,6 +535,12 @@ async fn forward(
     Extension(t): Extension<Target>,
     req: Request,
 ) -> Response {
+    if let Some(vertex) = &t.vertex {
+        return vertex.forward(&t, req).await;
+    }
+    if t.preserve_host && !can_preserve_host(&req, t.listen) {
+        return error_response(StatusCode::BAD_REQUEST, "cannot preserve this Host");
+    }
     let path = req.uri().path();
     if req
         .headers()
@@ -440,9 +591,36 @@ async fn forward(
         return reject();
     };
     let mut outgoing = filtered(&parts.headers);
+    if t.preserve_host {
+        outgoing.insert(
+            axum::http::header::HOST,
+            parts.headers[axum::http::header::HOST].clone(),
+        );
+    }
     let (bytes, model) = match selected {
         Some((policy, lane)) if !fixed_compression::protected_query(parts.uri.query()) => {
-            policy.apply(lane, &parts.headers, &mut outgoing, bytes)
+            let (wire, model) = policy.apply(lane, &parts.headers, &mut outgoing, bytes);
+            // No model on rejected, signed, bypassed or ambiguous bodies.
+            // Never give the archive headers, query strings or browser traffic.
+            let wire = if let Some(archive) = t.tool_archive.as_ref().filter(|_| {
+                model.is_some()
+                    && parts.uri.query().is_none()
+                    && !parts.headers.keys().any(|h| {
+                        matches!(
+                            h.as_str(),
+                            "x-headroom-bypass"
+                                | "x-headroom-no-store"
+                                | "cache-control"
+                                | "pragma"
+                                | "origin"
+                        )
+                    })
+            }) {
+                archive.apply(lane, wire).await
+            } else {
+                wire
+            };
+            (wire, model)
         }
         _ => (bytes, None),
     };

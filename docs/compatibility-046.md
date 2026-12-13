@@ -15,8 +15,10 @@ headroom native-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8788
 
 This explicit profile forwards HTTP and WebSocket traffic to **one trusted
 origin**, not the provider selected from the incoming path. By default
-it does not modify request bodies. Only the optional local table profile
-can compact a tool result. This listener never injects tools, signs,
+it does not modify request bodies. Only the optional local table and
+[archived text](tool-text-046.md) profiles can compact tool results.
+The latter persists plaintext and requires an explicit new private
+directory. This listener never injects tools, signs,
 discovers accounts or chooses an alternative destination. Use only a
 destination that should receive the callers' provider credentials.
 It accepts HTTPS or loopback HTTP, pins the origin and optional path
@@ -24,6 +26,16 @@ prefix, rejects per-request overrides, rewrites Host to that origin, does
 not follow redirects and ignores system HTTP proxies. For internal TLS,
 `HEADROOM_CA_BUNDLE` may name an absolute PEM file up to 4 MiB. This
 adds roots for the fixed destination without disabling name checks.
+
+For ordinary HTTP to a **literal loopback HTTP upstream only**, use
+`--rewrite-host false` or `--no-rewrite-host` to send the incoming
+listener authority rather than the upstream authority. The latter veto
+wins regardless of argument order. Only one canonical listener address
+or `localhost` with the listener's port is eligible. The peer must be
+local. Connection-nominated Host and WebSocket upgrades are rejected in
+this mode. The upstream URL, including any base prefix, is unchanged.
+Do not enable preservation if the receiver routes this virtual host to
+an unintended service. It cannot be used with the Vertex caller profile.
 
 The listener itself is loopback-only. Set `HEADROOM_PROXY_TOKEN` in the
 process environment and send it as `x-headroom-proxy-token` separately
@@ -34,18 +46,32 @@ path. The two listener addresses must have different local ports. Set
 Use `--enable-responses-streaming false` to forward Responses SSE without
 the telemetry parser. An explicit disable via `--disable-features` or
 `HEADROOM_DISABLE_FEATURES` for `openai_responses_streaming` wins even
-over `--enable-responses-streaming true`. Other rollout controls are
-not emulated. The fixed listener accepts `--rollout-channel stable`
-(`HEADROOM_ROLLOUT_CHANNEL`; aliases `prod` and `production`).
-Explicit CLI values take precedence. Unsupported preview channels are
-rejected before binding, not silently downgraded. Durations are positive up to 24 h, request bodies and WS
-frames up to 128 MiB. The shutdown timeout bounds draining rather than
-waiting indefinitely on hung peers.
+over `--enable-responses-streaming true`. Durations are positive up to
+24 h, request bodies and WS frames up to 128 MiB. The shutdown timeout
+bounds draining rather than waiting indefinitely on hung peers.
 
-`GET /rollout/status` returns the local, immutable stable policy; its
-`qualification_eligible` field describes that policy, **not** whole-release
-parity. The gate compares exact upstream snapshots with the default
-switch, the explicit off switch and the requested-but-vetoed switch.
+`GET /rollout/status` returns the local, immutable policy. CLI values take
+precedence over the environment. Its `qualification_eligible` field is
+about the policy, **not** whole-release parity.
+
+- `--rollout-channel` / `HEADROOM_ROLLOUT_CHANNEL`: `stable` by default
+  (also `prod` and `production`), `beta` (`preview`), `canary` (`nightly`)
+  and `dev` (`development`).
+- `--features` / `HEADROOM_FEATURES` requests features; `--disable-features`
+  / `HEADROOM_DISABLE_FEATURES` vetoes them. Names in comma- or
+  semicolon-delimited lists are case-insensitive and accept hyphens or
+  underscores. A misspelled channel or feature is an error, not a fallback.
+- `openai_responses_streaming` controls the observer, not the response
+  bytes. `--enable-responses-streaming false` vetoes a request. For
+  `native_bedrock` the omitted legacy switch is neutral; explicit
+  `--enable-bedrock-native false` vetoes activation. An effective
+  Bedrock enablement fails **before binding**. No account is discovered.
+- `canary_probe` is an inert registry entry. Below its channel,
+  `--unsafe-allow-unstable-features true`
+  (`HEADROOM_UNSAFE_ALLOW_UNSTABLE_FEATURES`) permits that probe and
+  marks the policy ineligible. It never enables a provider or relaxes
+  access checks. The local gate compares 32 exact snapshots with stream
+  observations, including the six shared rollout fixture vectors.
 
 The optional `--stats true` profile serves `/stats`, `/stats/events`,
 `/stats/timeseries` and `/dashboard` locally. These paths reach the
@@ -65,6 +91,46 @@ For the same profile in a standalone executable, explicitly build
 `cargo build --locked --offline -p headroom-cli --example headroom-proxy`.
 The resulting `target/debug/examples/headroom-proxy` is **not** the
 upstream binary used as the oracle below.
+
+### Dedicated Vertex caller profile
+
+For Anthropic on Vertex, `--vertex-caller-project PROJECT` and
+`--vertex-region REGION` together restrict **one** listener to the
+corresponding `https://REGION-aiplatform.googleapis.com` origin. Do not
+reuse this listener for generic forwarding. It accepts only JSON POSTs to
+`/v1beta1/projects/PROJECT/locations/REGION/publishers/anthropic/models/MODEL:rawPredict`
+and `:streamRawPredict`, optionally `alt=json` or `alt=sse` respectively.
+Use a plain Claude identifier, optionally suffixed with `@YYYYMMDD`.
+The envelope must include `anthropic_version` and omit `model`. The body
+is not reserialized; the hard limit is the smallest of 2 MiB, the global
+limit and an explicit `--compression-max-body-bytes` if set.
+
+Send your **own** provider bearer separately from the listener token.
+This is not ADC: `--enable-vertex-native true` is rejected. No custom
+trust roots, Host preservation, compression, upgrade, redirect following,
+fallback, remote health probe or account discovery. Only a valid bounded
+caller-supplied request ID is echoed. Real provider calls may be billed.
+The fixture-only option `--vertex-loopback-fixture` instead requires
+`http://127.0.0.1:PORT` or `http://[::1]:PORT` and permits only synthetic
+`fixture-only.*` bearer values. This prefix is rejected at real origins.
+
+To reproduce the **offline** comparison, build the two binaries below.
+In a second, disposable copy of the pinned source, put
+[the test runner](../scripts/vertex_oracle_046.rs) in
+`crates/headroom-proxy/src/bin/vertex_oracle_046.rs` and build with
+`cargo build --locked --offline -p headroom-proxy --bin vertex_oracle_046`.
+Leave the original reference checkout pristine. From the port, run:
+
+```sh
+python3 -IB scripts/verify_vertex_046.py "$PINNED_SOURCE" \
+  "$ORACLE_TARGET/debug/headroom-proxy" "$VERTEX_ORACLE" \
+  "$port_target/debug/headroom"
+```
+
+`VERTEX_ORACLE` is the path to that runner. The stock CLI supplies
+native rejection responses and a transparent reference. The runner
+uses the official library's `StaticTokenSource` with a local fixture
+for successful native calls. No live accounts or ADC are tested.
 
 ### Optional fixed-origin metadata interceptor
 
@@ -221,6 +287,21 @@ array of strings. A short visible marker can match only that bound
 original request and row; it is not a shared database key. The retained
 original and forwarded content have separate SHA-256 bindings.
 
+With the same two prerequisites, `HEADROOM_GEMINI_BATCH_WIRE_046=extended`
+also accepts up to 32 keyed rows, including a bounded `display_name` on
+the batch. Each compacted row has one user turn (role may be omitted),
+up to 512 text parts joined with LF, and a JSON string array up to
+128 KiB. Optional textual `systemInstruction` (up to 16 KiB) can carry
+the system role. The selected shapes support empty `googleSearch` and
+`codeExecution` configurations and a single unambiguous declaration
+group. Short plain siblings (up to 256 bytes, no system text) are not
+retrieval targets. At least one array must qualify. Ambiguous aliases,
+unknown profiles and unsafe shapes pass through. One recognized
+retrieval per row per round is allowed, up to the existing opt-in limit
+of three rounds. Each additional generation can be billable. The
+extended probe compares 12 creates, 12 reverse-order final polls and 17
+continuation requests with the release on a synthetic peer.
+
 The optional Gemini probe compares selected file and restart paths, plus
 a same-process positive control with 200 recovered records. Matching
 the lifecycle does not imply identical marker keys or JSON whitespace.
@@ -237,7 +318,8 @@ and `--gemini-extras` flag: this row stays unverified.
 ### Optional helper checks
 
 The SDK example is an optional local probe for selected estimator and
-waste vectors, not a replacement for the full Python package. Its result
+waste vectors plus seven parser and seven cache-detector inputs. It is
+not a replacement for the full Python package. Its result
 appears under `python_bridge.local_examples`. A missing example is reported
 as unverified; none of its counts changes the native export inventory.
 The independent Python BM25 and no-model hybrid scorer checks read
@@ -254,7 +336,13 @@ has a supplemental 6-capture and 512-generated-input differential.
 It neither replaces nor increases the default-core score.
 
 Log comparison uses `LogCompressor::compress()`, a preview without a
-store or retrieval marker. Storage-backed callers instead request
+store or retrieval marker. `DiffCompressor::compress()` and
+`compress_with_stats()` now render no-store v0.46.0 previews as well,
+including file and hunk selection, context elisions, normalized headers
+and legacy MD5-derived hints on eligible results. This is **not** a
+valid patch or proof of recovery. `min_compression_ratio_for_ccr`
+defaults to 0.8 in `DiffCompressorConfig`; when building a literal config
+supply it or use `..Default::default()`. Storage-backed callers instead request
 `compress_for_ccr()` and must persist the exact original before publishing
 its marker. The proxy and MCP preserve their local SHA-256 identities;
 a reference capture's legacy MD5 hint does not become a trusted lookup.

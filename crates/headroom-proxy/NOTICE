@@ -17,8 +17,17 @@ license. The upstream randomized proptest harness is not bundled.
 
 src/fixed_rollout.rs adapts the v0.46.0 rollout registry and provenance
 from crates/headroom-core/src/rollout.rs and crates/headroom-proxy/src/
-{config,health}.rs at the same revision (Apache-2.0). It reports only
-the stable fixed-origin profile, without feature activation or overrides.
+{config,health}.rs at the same revision (Apache-2.0). Changes bind
+policy to the immutable listener, limit overrides to the inert registry
+probe and refuse effective native Bedrock activation.
+
+src/fixed_origin.rs and src/fixed_vertex.rs implement restricted profiles
+of the same revision's Host and Vertex handling in crates/headroom-proxy/
+src/{proxy.rs,vertex/{mod,envelope,raw_predict}.rs} (Apache-2.0). Host
+preservation is limited to local HTTP. The Vertex profile requires an
+explicit caller bearer and exact configured scope; it does not use ADC.
+scripts/vertex_oracle_046.rs is a separate test runner for the official
+library with a static fixture token, not part of the proxy.
 
 src/fixed_compression.rs adapts the v0.46.0 metadata-only interceptor,
 Anthropic model-id normalization, OpenAI key derivation, scoped beta
@@ -34,3 +43,10 @@ crates/headroom-core/src/transforms/live_zone.rs. The offline comparator
 in scripts/verify_tables_046.py adapts the synthetic row shape from
 crates/headroom-proxy/tests/integration_chat_completions.rs at the
 same revision (Apache-2.0), with local test data and additional controls.
+
+src/fixed_tool_text.rs and src/fixed_tool_text/rules.rs adapt a bounded
+subset of v0.46.0's tool output dispatch, log selection and hunk trimming
+from crates/headroom-core/src/transforms/{live_zone,log_compressor,
+diff_compressor}.rs at the same revision (Apache-2.0). Unknown shapes
+and native MD5 hints pass through. The local archive and restoration are
+separate from upstream's CCR protocol.
