@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == '34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f' &&
-            github.event.head_commit.message == 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c') }}
+      ${{ !(github.event.before == '2f9bc701272c03842fcff0bf52deee2b09cdd82d' &&
+            github.event.head_commit.message == 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1356,8 +1356,8 @@ jobs:
   phase-b:
     name: Rust 1.100.1 / frozen 30-row measurement (strict exit; not release)
     if: >-
-      github.event.before == '34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f' &&
-      github.event.head_commit.message == 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c'
+      github.event.before == '2f9bc701272c03842fcff0bf52deee2b09cdd82d' &&
+      github.event.head_commit.message == 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B six sealed scripts 7c4cc479 34ac583b cce3c69c'
-          parent=34ac583b02c1ff0ed7ed7a42f2e16576ddafb30f
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f'
+          parent=2f9bc701272c03842fcff0bf52deee2b09cdd82d
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 8474cb1ff5c676d25b33cbf4b2240a1c7fd33915
+          test "$(git rev-parse "$parent^{tree}")" = dffceffde0a017af514f28934481843b71990dad
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = cc53f47e3944c4f6662b279d83870ec8f6db8c10e6f54f78fbf0a1f47da3c0ae
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a4d7058b9f2fac54ee708b92b84d9cd3cb593186d890aa77fb8833d1e0b774b5
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -1918,6 +1918,48 @@ jobs:
               stage = "output"
               import base64
               log = result.stdout
+              if log.startswith(b"stop:meta:denied:"):
+                  need(code==2 and not result.stderr and len(log)<=3072 and log.endswith(b"\n"))
+                  number,body = log[len(b"stop:meta:denied:"):-1].split(b":",1)
+                  need(re.fullmatch(rb"[1-9][0-9]?",number) and int(number)<=81)
+                  known = {r[-1]:P(r[0]).name for r in records.values() if r[1] in ("wheel:base","wheel:extras")}
+                  need(len(known)==81)
+                  reports = []
+                  kinds = {
+                      "RECORD": {"record-path","record-duplicate","record-extra","record-hash","record-size",
+                                 "record-format","record-missing"},
+                      "METADATA": {"name","name-count","version","version-count","header-format"},
+                      "WHEEL": {"format","format-count","root","root-count","header-format",
+                                "tag-missing","tag-format","tag-compressed","tag-mismatch","tag-extras"},
+                  }
+                  sha = lambda s:hashlib.sha256(s.encode("ascii")).hexdigest()
+                  for line in body.split(b";"):
+                      match = re.fullmatch(rb"([a-f0-9]{64}):([a-f0-9]{64}):([a-z-]{1,20})"
+                                           rb":([a-f0-9]{64}|-):([a-f0-9]{64}|-):([a-f0-9]{64}|-)",line)
+                      need(match)
+                      h,k,why,r,b,t = (x.decode("ascii") for x in match.groups())
+                      need(h in known)
+                      fn = known[h][:-4].split("-")
+                      need(len(fn) in (5,6))
+                      leaf, = [n for n in kinds if sha(fn[0]+"-"+fn[1]+".dist-info/"+n)==k]
+                      need(why in kinds[leaf] or why in ("path","size"))
+                      need(leaf!="RECORD" or r==b)
+                      if why not in ("path","size","record-path"):
+                          need(r!="-" and b!="-")
+                      if why=="tag-compressed":
+                          flat = "-".join(fn[-3:])
+                          need("." in flat and t==sha(flat))
+                      elif why in ("tag-mismatch","tag-extras"):
+                          need(t!="-")
+                      elif why!="tag-format":
+                          need(t=="-")
+                      reports.append((h,k,why,r,b,t))
+                  need(len({row[0] for row in reports})==len(reports)==min(8,int(number)))
+                  print("Refused wheel metadata",int(number),"shown",len(reports),flush=True)
+                  for h,k,why,r,b,t in reports:
+                      print("Refused wheel-sha256",h,"member-name-sha256",k,"cause",why,
+                            "record-sha256",r,"payload-sha256",b,"tags-sha256",t,flush=True)
+                  raise ValueError()
               if log.startswith(b"stop:script:denied:"):
                   need(code==2 and not result.stderr and len(log)<=1600 and log.endswith(b"\n"))
                   allowed = {
@@ -2128,11 +2170,11 @@ jobs:
               ".github/ci/verify_dense_cargo_046.py": "aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43"
           }
           modules = {
-              "image.py": "eed89f00e2c16e4727c7be5f0251f32c3f783a082a093ed5d3aeff7889d9c2cb",
+              "image.py": "07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df",
               "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
               "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
               "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
-              "launch.py": "024b017ff84caf4962f86421df3799b93877f972b75a115ee1917d42fe113021",
+              "launch.py": "094489dc388e3e4fb8a8b7036ea35d6cb619508d2983df201b3703e6016d59e4",
               "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
           }
           stage = "inputs"
@@ -3148,6 +3190,96 @@ jobs:
               need(restored==source)
               return patched
 
+          class RefusedMeta(Exception):
+              pass
+
+          def meta_profile(filename,kver,label,wheel,files,read):
+              # One fixed first refusal per archive. No extraction, tag rewriting or approval.
+              import csv, io, re
+              from email.parser import BytesParser
+              from email.errors import MessageParseError
+              from itertools import product
+              fn = filename[:-4].split("-")
+              need(len(fn) in (5,6))
+              base = fn[0]+"-"+fn[1]+".dist-info/"
+              r,m,w = (base+n for n in ("RECORD","METADATA","WHEEL"))
+              digest = lambda b:hashlib.sha256(b).hexdigest()
+              raw = {}
+              def deny(k,cause,tag="-"):
+                  sha = lambda key:digest(raw[key]) if key in raw else "-"
+                  return ":".join((wheel,digest(k.encode("ascii")),cause,sha(r),sha(k),tag))
+              if [k for k in files if re.fullmatch(r"[^/]+\.dist-info/RECORD",k)]!=[r]:
+                  return deny(r,"record-path")
+              for key in (r,m,w):
+                  if key not in files:
+                      return deny(key,"path")
+                  if files[key]>(96 if key==r else 2)*1024**2:
+                      return deny(key,"size")
+                  raw[key] = read(key)
+                  if len(raw[key])!=files[key]:
+                      return deny(key,"size")
+              # Verify RECORD's own row and the two header files first. The original full
+              # hash check of every file remains mandatory and independent below.
+              wanted = {r:["",""],m:fields(raw[m]),w:fields(raw[w])}
+              seen = set()
+              try:
+                  with io.TextIOWrapper(io.BytesIO(raw[r]),encoding="utf-8",newline="") as src:
+                      for key,h,size in csv.reader(src,strict=True):
+                          if key in seen:
+                              return deny(r,"record-duplicate")
+                          if key not in files:
+                              return deny(r,"record-extra")
+                          seen.add(key)
+                          if key in wanted:
+                              old = wanted[key]
+                              if h!=old[0]:
+                                  return deny(r,"record-hash")
+                              if size!=old[1]:
+                                  return deny(r,"record-size")
+              except (ValueError,csv.Error):
+                  return deny(r,"record-format")
+              if seen!=set(files):
+                  return deny(r,"record-missing")
+              for key in (m,w):
+                  try:
+                      msg = BytesParser().parsebytes(raw[key],headersonly=True)
+                  except (ValueError,MessageParseError):
+                      return deny(key,"header-format")
+                  for hdr,field in ((("Name","name"),("Version","version")) if key==m else
+                                    (("Wheel-Version","format"),("Root-Is-Purelib","root"))):
+                      values = msg.get_all(hdr,[])
+                      if len(values)!=1:
+                          return deny(key,field+"-count")
+                      v = values[0]
+                      if not isinstance(v,str):
+                          return deny(key,"header-format")
+                      if hdr=="Name" and re.sub("[-_.]+","-",v.lower())!=kver[0]:
+                          return deny(key,"name")
+                      if hdr=="Version" and v!=kver[1]:
+                          return deny(key,"version")
+                      if hdr=="Wheel-Version" and v!="1.0":
+                          return deny(key,"format")
+                      if hdr=="Root-Is-Purelib" and v.lower() not in (("true",) if label=="extras" else ("true","false")):
+                          return deny(key,"root")
+              tags = {"-".join(t) for t in product(*(v.split(".") for v in fn[-3:]))}
+              got = msg.get_all("Tag",[])
+              if not got:
+                  return deny(w,"tag-missing")
+              if not all(isinstance(t,str) for t in got):
+                  return deny(w,"tag-format")
+              th = digest("\n".join(got).encode("utf-8","surrogatepass"))
+              if not set(got)<=tags:
+                  # Distinct diagnostic only: exact single compressed filename spelling.
+                  if got==["-".join(fn[-3:])]:
+                      return deny(w,"tag-compressed",th)
+                  part = r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*"
+                  if not all(re.fullmatch(part+"-"+part+"-"+part,t) for t in got):
+                      return deny(w,"tag-format",th)
+                  return deny(w,"tag-mismatch",th)
+              if label=="extras" and tags!={"py3-none-any"}:
+                  return deny(w,"tag-extras",th)
+              return None
+
           PY
       - name: Append isolated offline installer and gate launcher
         run: |
@@ -3184,6 +3316,18 @@ jobs:
               need(len(plan)==81)
               scan_schemes(plan)
               check_scripts(plan)
+              # Descriptor and script gates passed. Only the three exact .dist-info
+              # members are read here; any denial aborts before the original installer.
+              issues = []
+              for file,(kver,wheel,_) in plan.items():
+                  mark("wheel-meta",wheel)
+                  with zipfile.ZipFile(file) as z:
+                      files = {i.filename:i.file_size for i in z.infolist() if not i.is_dir()}
+                      issue = meta_profile(file.name,kver,file.parent.name,wheel,files,z.read)
+                      if issue is not None:
+                          issues.append(issue)
+              if issues:
+                  raise RefusedMeta(len(issues),issues[:8])
               site = groups[0][1]
               bindir = sdk/"bin"
               scripts,revised = {},{}
@@ -3474,6 +3618,10 @@ jobs:
 
           try:
               launch()
+          except RefusedMeta as denied:
+              count,issues = denied.args
+              print("stop:meta:denied:"+str(count)+":"+";".join(issues),flush=True)
+              sys.exit(2)
           except RefusedScript as denied:
               print("stop:script:denied:"+";".join(denied.args[0]),flush=True)
               sys.exit(2)
@@ -3711,12 +3859,12 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          eed89f00e2c16e4727c7be5f0251f32c3f783a082a093ed5d3aeff7889d9c2cb  image.py
+          07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
-          07b5f0794d9379d76085c427e878babfd5b805fa4bc8f67776a83e7e3a434da4  main.py
+          cfac09013d124c57324241570d9de8c287e477338c1387c8521bf4a9db065773  main.py
           da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468  wheels.py
           d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b  proxy.py
-          024b017ff84caf4962f86421df3799b93877f972b75a115ee1917d42fe113021  launch.py
+          094489dc388e3e4fb8a8b7036ea35d6cb619508d2983df201b3703e6016d59e4  launch.py
           736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6  sanitizer.py
           SHA
           )
