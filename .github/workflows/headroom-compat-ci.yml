@@ -21,7 +21,9 @@ jobs:
          !(github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
            github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574') &&
          !(github.event.before == '2225913e4993e1c33438358e56de5ddbecd0c473' &&
-           github.event.head_commit.message == 'ci: trial SDK regression ab80f4d3 2225913e 587df574') }}
+           github.event.head_commit.message == 'ci: trial SDK regression ab80f4d3 2225913e 587df574') &&
+         !(github.event.before == 'e48c1e98752e654e0fac1f7b8d974a77c2c9c0bf' &&
+           github.event.head_commit.message == 'ci: trial XT046 log bias 64 pairs 7c4cc479 e48c1e98') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -7565,3 +7567,1278 @@ jobs:
           done
           [[ "$report" =~ ^sdkreg046:[0-9a-f:.]+$ ]] || exit 2
           printf '%s\n' "$report"
+
+  xt-log:
+    name: Supplemental XT046L1 / no-store log comparison
+    if: >-
+      github.event.before == 'e48c1e98752e654e0fac1f7b8d974a77c2c9c0bf' &&
+      github.event.head_commit.message == 'ci: trial XT046 log bias 64 pairs 7c4cc479 e48c1e98'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the reviewed isolated log job shape
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Verify the exact workflow parent and product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
+          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
+          parent=e48c1e98752e654e0fac1f7b8d974a77c2c9c0bf
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial XT046 log bias 64 pairs 7c4cc479 e48c1e98'
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = ef6b5db6eac71e07fcb3773e6a81a1b91da68921
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = f6be6e5bb2124b7d5a6c7df416a090df090b265091141719d4e3224d22bad4ca
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum "$workflow"
+          test ! -e "$RUNNER_TEMP/strict-core" && test ! -L "$RUNNER_TEMP/strict-core" || exit 2
+      - name: Read-only XT_RS source
+        run: |
+          set -euo pipefail
+          : <<'XT_RS'
+          //! XT046L1, test only. Exactly one default-config, no-store log call.
+          use headroom_core::transforms::log_compressor::{LogCompressor, LogCompressorConfig};
+          use std::io::{self, Read, Write};
+
+          fn main() {
+              let mut args = std::env::args().skip(1);
+              let id: u16 = args.next().unwrap().parse().unwrap();
+              assert!(id < 64 && args.next().is_none());
+              let flag = u8::from(id < 32);
+              let bias = if flag == 1 { 1.0 } else { 0.0 };
+              let mut raw = String::new();
+              io::stdin().take(32_769).read_to_string(&mut raw).unwrap();
+              assert!(raw.len() <= 32_768);
+              let engine = LogCompressor::new(LogCompressorConfig::default());
+              #[cfg(reference)]
+              let (r, _) = engine.compress(&raw, bias);
+              #[cfg(not(reference))]
+              let r = engine.compress(&raw, "", bias);
+              assert!(r.original == raw);
+              let ratio: f64 = r.compression_ratio;
+              assert!(ratio.is_finite());
+              let fmt = format!("{:?}", r.format_detected);
+              let key = r.cache_key.as_deref().unwrap_or("");
+              assert!(!fmt.is_empty() && fmt.is_ascii() && fmt.len() <= 128);
+              assert!(key.len() <= 512 && r.compressed.len() <= 65_536);
+              let mut frame = Vec::from(&b"XT046L1"[..]);
+              frame.extend_from_slice(&id.to_be_bytes());
+              frame.push(flag);
+              for n in [r.original_line_count as u64, r.compressed_line_count as u64, ratio.to_bits()] {
+                  frame.extend_from_slice(&n.to_be_bytes());
+              }
+              frame.push(u8::from(r.cache_key.is_some()));
+              for data in [fmt.as_bytes(), key.as_bytes(), r.compressed.as_bytes()] {
+                  frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                  frame.extend_from_slice(data);
+              }
+              io::stdout().lock().write_all(&frame).unwrap();
+          }
+          XT_RS
+      - name: Read-only XT_PROBE source
+        run: |
+          set -euo pipefail
+          : <<'XT_PROBE'
+          """XT046L1. Isolated no-store cores only. No proxy, SDK, worker or original gate."""
+          import math, selectors, struct, resource, time
+          import contextlib, hashlib, io, json, os, runpy, socket, ssl, sqlite3
+          import stat, subprocess, sys, tempfile
+          from pathlib import Path
+
+          stage = "inventory"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(file):
+              with file.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          import itertools
+          def synthetic():
+              for n,crlf,mixed in itertools.product((49,50,75),(False,True),(False,True)):
+                  lines = []
+                  for i in range(n):
+                      level = {9:"WARN",31:"ERROR"}.get(i,"INFO") if mixed else "INFO"
+                      label = "\u914d\u9001 e\u0301" if mixed else "parcel checked"
+                      lines.append(f"2024-01-01 12:00:01 {level} {label} {i}")
+                  s = "\r\n".join(lines)+"\r\n" if crlf else "\n".join(lines)
+                  yield s.encode("utf-8")
+
+          def framed(seq):
+              return hashlib.sha256(b"".join(str(len(v)).encode()+b":"+v for v in seq)).hexdigest()
+
+          def inventory():
+              file = Path("/inventory.json")
+              need(sha(file)==sys.argv[1])
+              rows = json.loads(file.read_bytes())
+              names = [r[0] for r in rows]
+              need(len(names)==1085 and names==sorted(set(names)))
+              seed = [r for r in rows if r[0] not in ("/xt046.py","/xt046.rs")]
+              need(len(seed)==1083 and hashlib.sha256(json.dumps(seed,separators=(",",":")).encode()).hexdigest()==
+                   "d621e47685d4413e15f88710581f51b31edd47615076543d9085a0a20ec020c7")
+              need(sha(Path("/xt046.rs"))=="c27b23f77a0ebddaab64ea44a14c46296a7ed37ab975bc60c9f126cef830ae59")
+              for name,origin,mode,size,digest in rows:
+                  p = Path(name)
+                  st = p.lstat()
+                  need(p.is_absolute() and p.resolve(strict=True)==p and stat.S_ISREG(st.st_mode))
+                  need(st.st_mode & 0o7777==mode and st.st_uid==st.st_gid==0)
+                  need(st.st_size==size and sha(p)==digest)
+
+          def link(cc,lib,exe,ref):
+              home = lib.parent
+              dirs = [p for p in [home/"deps",*sorted((home/"build").glob("*/*/out"))] if p.is_dir()]
+              need(dirs and home.name=="debug")
+              cmd = [cc,"--edition=2021","/xt046.rs","--extern",f"headroom_core={lib}","-o",exe]
+              if ref:
+                  cmd += ["--cfg","reference"]
+              for folder in dirs:
+                  cmd += ["-L","dependency="+str(folder)]
+              def cap():
+                  resource.setrlimit(resource.RLIMIT_FSIZE,(512<<20,512<<20))
+                  resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+              with tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err:
+                  subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=out,stderr=err,
+                                 check=True,timeout=120,preexec_fn=cap)
+                  need(out.tell()==err.tell()==0)
+              need(exe.resolve(strict=True)==exe and exe.is_file() and 0<exe.stat().st_size<512<<20)
+              exe.chmod(0o555)
+
+          def run(exe,n,raw,until):
+              def cap():
+                  resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+                  resource.setrlimit(resource.RLIMIT_FSIZE,(0,0))
+              end = min(time.monotonic()+3,until)
+              need(end>time.monotonic() and len(raw)<=32768)
+              env = {"PATH":os.defpath,"HOME":"/","TMPDIR":"/","LANG":"C.UTF-8","HEADROOM_OFFLINE":"1",
+                     "HF_HUB_OFFLINE":"1","AWS_EC2_METADATA_DISABLED":"true"}
+              with subprocess.Popen([exe,str(n)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                    env=env,cwd="/",preexec_fn=cap,bufsize=0) as proc:
+                  try:
+                      pos,buf = 0,bytearray()
+                      with selectors.DefaultSelector() as sel:
+                          for f in (proc.stdin,proc.stdout,proc.stderr):
+                              os.set_blocking(f.fileno(),False)
+                              sel.register(f,selectors.EVENT_WRITE if f is proc.stdin else selectors.EVENT_READ)
+                          while sel.get_map():
+                              need(time.monotonic()<end)
+                              for key,_ in sel.select(max(0,end-time.monotonic())):
+                                  f = key.fileobj
+                                  if f is proc.stdin:
+                                      if pos<len(raw):
+                                          pos += os.write(f.fileno(),raw[pos:pos+4096])
+                                      if pos==len(raw):
+                                          sel.unregister(f)
+                                          f.close()
+                                      continue
+                                  block = os.read(f.fileno(),4096)
+                                  if not block:
+                                      sel.unregister(f)
+                                      continue
+                                  need(f is proc.stdout and len(buf)+len(block)<=68*1024)
+                                  buf.extend(block)
+                      need(pos==len(raw) and proc.wait(timeout=max(0,end-time.monotonic()))==0)
+                      need(time.monotonic()<end)
+                      return bytes(buf)
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+
+          def decode(buf,n):
+              head = struct.Struct(">7sHBQQQB")
+              tag,index,flag,before,after,bits,present = head.unpack_from(buf)
+              need((tag,index,flag)==(b"XT046L1",n,int(n<32)) and present in (0,1))
+              need(before<=32769 and after<=65537 and math.isfinite(number(bits)))
+              pos = head.size
+              out = []
+              for limit in (128,512,65536):
+                  size, = struct.unpack_from(">I",buf,pos)
+                  pos += 4
+                  need(size<=limit and pos+size<=len(buf))
+                  out.append(buf[pos:pos+size].decode("utf-8"))
+                  pos += size
+              fmt,key,body = out
+              need(pos==len(buf) and fmt.isascii() and fmt and not any(c.isspace() for c in fmt))
+              need(present or not key)
+              return body,before,after,fmt,bits,key if present else None
+
+          def number(bits):
+              return struct.unpack(">d",struct.pack(">Q",bits))[0]
+
+          def old(row):
+              body,before,after,fmt,bits,key = row
+              return dict(compressed=body,original_line_count=before,compressed_line_count=after,
+                          format_detected=fmt.lower(),compression_ratio=number(bits),cache_key=None if key=="-" else key)
+
+          def marker(data):
+              return any(t in data for t in ("<<ccr:","Retrieve more: hash=","Retrieve full diff: hash=",
+                                            "__dropped:","_ccr_dropped","hash="))
+
+          def compare(exes,inputs,captures,legacy):
+              global stage
+              until = time.monotonic()+120
+              rows = []
+              for n in range(64):
+                  raw = inputs[n%32]
+                  cell = []
+                  for side,exe in zip(("reference","candidate"),exes,strict=True):
+                      stage = side+"-run"
+                      frame = run(exe,n,raw,until)
+                      stage = side+"-frame"
+                      cell.append(decode(frame,n))
+                  rows.append(cell)
+              need(time.monotonic()<until)
+              stage = "contrast"
+              masks,unsafe,insufficient,unequal = [],False,False,False
+              for offset in (0,32):
+                  batch = rows[offset:offset+32]
+                  group = [0]*14
+                  for j,(a,b) in enumerate(batch):
+                      raw = inputs[j].decode()
+                      protected = marker(raw)
+                      need(j<20 or not protected)
+                      checks = [x!=y for x,y in zip(a,b,strict=True)]
+                      checks += [bool(legacy(old(b),old(a))),a[0]!=raw,b[0]!=raw,
+                                 bool(legacy(old(a),captures[j])) if offset==0 and j<20 else False,
+                                 (a[0]!=raw if protected else marker(a[0])),
+                                 (b[0]!=raw if protected else marker(b[0])),
+                                 a[5] is not None,b[5] is not None]
+                      for k,yes in enumerate(checks):
+                          group[k] |= int(yes)<<j
+                  unequal |= any(group[:7])
+                  unsafe |= bool(group[10] or group[11])
+                  insufficient |= any(x in (0,0xffffffff) for x in group[7:9])
+                  masks.extend(group)
+              for side in (0,1):
+                  masks.append(sum((rows[j][side]!=rows[32+j][side])<<j for j in range(32)))
+              need(len(masks)==30)
+              code = 1 if unsafe or unequal else 2 if insufficient else 0
+              return code,"XT046L1:"+framed(inputs)+":"+str(len(set(inputs)))+":"+"".join("%08x"%v for v in masks)
+
+          def probe():
+              global stage
+              inventory()
+              stage = "sandbox"
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+              need(sys.version_info[:3] == (3, 12, 3) and sys.executable == "/usr/bin/python3.12")
+              need(os.getuid() == os.getgid() == 65534 and os.statvfs("/").f_flag & os.ST_RDONLY)
+              need([name for _, name in socket.if_nameindex()] == ["lo"])
+              need(os.defpath == "/bin:/usr/bin" and os.environ["PATH"] == "/toolchain/bin:/bin:/usr/bin")
+              need(Path.cwd() == Path("/tmp") and tempfile.gettempdir() == "/tmp")
+              need(ssl.OPENSSL_VERSION.startswith("OpenSSL 3.0.13 ") and sqlite3.sqlite_version)
+              def lines(*cmd):
+                  p = subprocess.run(cmd, capture_output=True, timeout=15, check=True, text=True)
+                  need(not p.stderr)
+                  return p.stdout.splitlines()
+              need(lines("/usr/bin/openssl", "version")[0].startswith("OpenSSL 3.0.13 "))
+              stage = "compiler"
+              compiler = Path("/toolchain/bin/rustc")
+              need(lines(compiler, "--print", "sysroot") == ["/toolchain"])
+              need({"host: x86_64-unknown-linux-gnu", "release: 1.100.1",
+                    "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"} <= set(lines(compiler, "-Vv")))
+              need(lines("cc", "-dumpversion") == ["13"])
+              need(lines("cc", "-dumpmachine") == ["x86_64-linux-gnu"])
+              for option in ("-print-prog-name=collect2", "-print-file-name=liblto_plugin.so",
+                             "-print-file-name=crtbeginS.o", "-print-file-name=Scrt1.o"):
+                  file, = lines("cc", option)
+                  need(Path(file).is_absolute() and Path(file).is_file())
+              def load(name):
+                  return runpy.run_path("/port/scripts/" + name + "_046.py")
+              a, b = [Path("/") / prefix / "debug/libheadroom_core.rlib" for prefix in ("oracle", "candidate")]
+              need(sha(a) == sys.argv[2] and sha(b) == "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203")
+              need(sys.argv[2]=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
+              stage = "corpus"
+              native = load("compare_native")
+              cases = native["fixtures"](Path("/official"))
+              logs = [x[2] for x in cases if x[0]=="log_compressor"]
+              extra = list(synthetic())
+              need(len(cases)==53 and len(logs)==20 and len(set(extra))==len(extra)==12)
+              need(framed(extra)=="21c035cbb1b1cf0b088ed985a9c1ec4be3e4cddb83436e422047be183a5e0d02" and max(map(len,extra))<=8192)
+              inputs = [c["input"].encode() for c in logs]+extra
+              need(max(map(len,inputs))<=32768)
+              need(sum(len(t.split(b"\n"))<50 for t in inputs[:20])==19)
+              root = Path("/tmp")
+              need(not list(root.iterdir()))
+              with tempfile.TemporaryDirectory(dir=root) as d:
+                  folder = Path(d)
+                  exes = (folder/"official",folder/"candidate")
+                  for exe,lib in zip(exes,(a,b),strict=True):
+                      stage = "reference-link" if lib==a else "candidate-link"
+                      link(compiler,lib,exe,lib==a)
+                  stage = "layout"
+                  digests = [sha(exe) for exe in exes]
+                  def verify():
+                      need(list(root.iterdir())==[folder] and set(folder.iterdir())==set(exes))
+                      need(all(exe.resolve(strict=True)==exe and exe.stat().st_mode & 0o7777==0o555 for exe in exes))
+                      need([sha(exe) for exe in exes]==digests)
+                  folder.chmod(0o555)
+                  try:
+                      verify()
+                      answer = compare(exes,inputs,[x["output"] for x in logs],native["mismatch"])
+                      stage = "post"
+                      verify()
+                  finally:
+                      folder.chmod(0o700)
+              need(not list(root.iterdir()))
+              inventory()
+              return answer
+
+          try:
+              code,report = probe()
+          except BaseException as exc:
+              kind = "timeout" if isinstance(exc,subprocess.TimeoutExpired) else "invalid"
+              print("stop:"+stage+":"+kind)
+              sys.exit(2)
+          print(report)
+          sys.exit(code)
+          XT_PROBE
+      - name: Read-only XT_BUILD source
+        run: |
+          set -euo pipefail
+          : <<'XT_BUILD'
+          """Prepare just the two pinned core ABIs; no workspace, CLI or SDK execution."""
+          import hashlib, json, os, re, runpy, shutil, sys
+          from pathlib import Path as P
+
+          root = P.cwd()
+          tmp = P("/home/runner/work/_temp")
+          scratch,work = tmp/"phase-a",tmp/"dense-work"
+          tool = scratch/"rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+          ci = root/".github/ci"
+          tools = tool/"bin"
+          cargo = tools/"cargo"
+          official = scratch/"official"
+          py = P("/usr/bin/python3.12")
+          tree = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+          rust = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+          release = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+          upstream = "64d70561e911eae65e87b7532b8942c4ae2cc030"
+          lock = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
+          core = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
+          CI = {
+              "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
+              "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+              "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+              "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
+              "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
+              "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
+          }
+          pins = {
+              "scripts/compat_046.py": "03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d",
+              "scripts/verify_auth_mode_046.py": "5d76449c5ea6893cf74ce1a31a8a14999d16ac793ad1fcdcea25c04471a24659",
+              "scripts/verify_cache_control_046.py": "22f29ecffde90acffcf82a4c903340fab5bd267d750e56db486a32fed5e510d9",
+              "scripts/compare_native_046.py": "66e37430046687bd5f53e67121acb7568da02d27010451962fdc78175bfc6d26",
+              "scripts/policy_vector_046.rs": "c260c2b63a6da490b8d06da3533f85c25eefd0396313ef708b619b4b4cb40acc",
+              "scripts/cache_control_vectors_046.rs": "942d6ac5cca96cf3d6e66bbb2c4063851f556f78b9e8605a5e6ece65d7506282",
+              "scripts/native_046.rs": "4ad51d268a2ee8d2d2319d016624408fcdefe5e8b40f0592070ae5a2765d24be",
+              ".github/ci/strict_native_046.py": "cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329",
+              "Cargo.lock": "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251",
+              ".github/ci/verify_dense_raw_046.py": "58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c",
+              ".github/ci/verify_icu046.py": "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+              ".github/ci/verify_icu046_git.py": "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+              ".github/ci/verify_dense_cargo_046.py": "aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43"
+          }
+          stage = "inputs"
+          G = 1024**3
+          plain = {"HOME":str(scratch/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                   "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(p):
+              need(p.is_file() and p.resolve(strict=True)==p)
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+
+          def execute(*args,cwd=root,env=plain,timeout=60,stream=None):
+              data = owner.execute(args,cwd,env,timeout,True,stream)
+              if stream is None:
+                  return data.strip()
+
+          def product(graph=None,copy=False):
+              data = execute("git","ls-tree","-r","-z","HEAD")
+              proof, count = [], 0
+              for record in data.removesuffix(b"\x00").split(b"\x00"):
+                  mode,kind,item = record.split(b"\t",1)[0].split()
+                  key = record.split(b"\t",1)[1].decode("ascii")
+                  p = root/key
+                  need(mode in (b"100644",b"100755") and kind == b"blob" and p.resolve(strict=True) == p)
+                  raw = p.read_bytes()
+                  actual = hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\x00"+raw).hexdigest()
+                  need(actual.encode() == item and bool(p.stat().st_mode & 0o111) == (mode == b"100755"))
+                  if graph and (not key.startswith(".github/") or key.removeprefix(".github/ci/") in CI):
+                      dest = graph/key
+                      if copy:
+                          dest.parent.mkdir(parents=True,exist_ok=True)
+                          need(not os.path.lexists(dest))
+                          shutil.copy(p,dest)
+                      need(dest.resolve(strict=True)==dest and dest.is_file() and dest.read_bytes()==raw)
+                      need((dest.stat().st_mode&0o7777)==(p.stat().st_mode&0o7777))
+                  count += not key.startswith(".github/")
+                  if key.startswith(("scripts/","adapters/python-compat/")):
+                      proof.append(f"{mode.decode()}\t{actual}\t{len(raw)}\t{key}\n")
+              need(count == 300 and len(proof) == 57)
+              need(hashlib.sha256("".join(sorted(proof,key=lambda l:l.split("\t")[3])).encode()).hexdigest() ==
+                   "eb1738d31349b0d2e441b30c6b3c548d4a671d7c5d1a9a180cbe016c76579374")
+              for key,pin in CI.items():
+                  need(sha(ci/key)==pin)
+              for key,pin in pins.items():
+                  need(sha(root/key)==pin)
+              need(sha(root/"Cargo.lock")==lock)
+
+          def clean(repo,home):
+              for d in [home/"cargo-home",*(p/".cargo" for p in (repo,*repo.parents))]:
+                  for name in ("config","config.toml","credentials","credentials.toml"):
+                      need(not os.path.lexists(d/name))
+              return plain | {"PATH":str(tools)+":/usr/bin:/bin","HOME":str(home/"home"),
+                  "CARGO_HOME":str(home/"cargo-home"),"CARGO_NET_OFFLINE":"true","CARGO_INCREMENTAL":"0",
+                  "CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0","CARGO_TERM_COLOR":"never",
+                  "AWS_EC2_METADATA_DISABLED":"true","HEADROOM_OFFLINE":"1","HF_HUB_OFFLINE":"1"}
+
+          def reference():
+              need(sha(official/"Cargo.lock")=="a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5")
+              need(sha(official/"uv.lock")=="362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804")
+              gate = runpy.run_path(str(root/"scripts/compat_046.py"))
+              need(gate["RELEASE"]==release and gate["TREE"]==upstream and not (official/".git").exists())
+              need(gate["source_tree"](official)==(upstream,2973))
+              need(sum(p.stat().st_size for p in official.rglob("*") if p.is_file())==78991509)
+
+          def setup():
+              global stage
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(re.fullmatch("[a-f0-9]{40}",trial) and tmp.resolve(strict=True)==tmp and not tmp.is_relative_to(root))
+              need(tool.resolve(strict=True)==tool and tool.is_relative_to(scratch) and not (root/"target").exists())
+              for binary,rev in (("rustc",rust),("cargo","3acc79c0c841844675bc53a605922dbfc441e750")):
+                  path = tools/binary
+                  need(path.resolve(strict=True)==path)
+                  lines = execute(path,"-Vv").decode().splitlines()
+                  need(lines[0].startswith(binary+" 1.100.1 (") and "commit-hash: "+rev in lines and
+                       "host: x86_64-unknown-linux-gnu" in lines)
+              product()
+              need(shutil.disk_usage(tmp).free >= 10*G)
+              stage = "candidate-fetch"
+              need(not list(work.iterdir()))
+              graph = scratch/"graph"
+              graph.mkdir(mode=0o700)
+              product(graph,True)
+              clean(graph,work)
+              execute(py,"-IBS",graph/".github/ci/verify_dense_cargo_046.py","prepare","1.100.1",
+                      work,tools,cwd=graph,timeout=840)
+              product(graph)
+              stage = "official-fetch"
+              objects = scratch/"reference-objects"
+              official.mkdir()
+              execute("git","init","-q",objects)
+              def git(*args):
+                  return execute("git","-C",objects,*args,timeout=180)
+              git("fetch","--no-tags","--depth=1","https://github.com/headroomlabs-ai/headroom.git",release)
+              need(git("rev-parse","FETCH_HEAD")==release.encode() and git("rev-parse","FETCH_HEAD^{tree}")==upstream.encode())
+              git("read-tree",release)
+              need(git("write-tree")==upstream.encode())
+              rows = git("ls-files","--stage","-z").split(b"\x00")
+              need(len(rows)==2974 and not rows[-1] and all(x.startswith((b"100644 ",b"100755 ")) for x in rows[:-1]))
+              git("checkout-index","--all","--prefix="+str(official)+"/")
+              reference()
+              (scratch/"cargo-home").mkdir(mode=0o700)
+              online = clean(official,scratch)
+              del online["CARGO_NET_OFFLINE"]
+              execute(cargo,"fetch","--locked",env=online,cwd=official,timeout=300)
+              reference()
+              print("Authenticated product",tree,"trial",trial,"official",upstream,"locked source setup",flush=True)
+
+
+          def build():
+              global stage
+              stage = "candidate-build"
+              need(not list((tmp/"strict-core").iterdir()) and not os.path.lexists(root/"target"))
+              execute(cargo,"build","--locked","--offline","-p","headroom-core","--lib",
+                      "--target-dir",tmp/"strict-core","--message-format=json-render-diagnostics",
+                      stream=scratch/"candidate.jsonl",env=clean(root,work),timeout=480)
+              product()
+              stage = "official-core"
+              need(shutil.disk_usage(tmp).free >= 2*G and not os.path.lexists(scratch/"oracle"))
+              reference()
+              execute(cargo,"build","--frozen","--lib","-p","headroom-core","--target-dir",scratch/"oracle",
+                      "--message-format=json-render-diagnostics",env=clean(official,scratch),cwd=official,timeout=480,
+                      stream=scratch/"oracle.jsonl")
+              reference()
+              product()
+
+          def artifacts(image,label,repo,target,stream):
+              rows = [json.loads(line) for line in stream.read_bytes().splitlines()]
+              need(rows[-1] == {"reason":"build-finished","success":True})
+              builds = [r for r in rows if r["reason"] == "compiler-artifact"]
+              prod = label == "candidate"
+              seg, = [r for r in builds if r["target"]["name"]=="icu_segmenter"]
+              wanted = {"compiled_data"} if prod else {"compiled_data","default","auto","lstm"}
+              need(set(seg["features"])==wanted)
+              home = repo/"crates/headroom-core"
+              found = {}
+              for row in builds:
+                  t = row["target"]
+                  for path in map(P,row["filenames"]):
+                      if path.suffix not in (".rlib",".so"):
+                          continue
+                      rel = path.relative_to(target).as_posix()
+                      need(rel not in found and not row["profile"]["test"])
+                      if t["name"]=="headroom_core":
+                          need(t["kind"]==t["crate_types"]==["lib"] and row["fresh"] is False)
+                          need(row["manifest_path"]==str(home/"Cargo.toml") and t["src_path"]==str(home/"src/lib.rs"))
+                          need(row["features"]==([] if prod else ["default","ml"]) and rel=="debug/libheadroom_core.rlib")
+                      else:
+                          need(re.fullmatch(r"debug/(?:deps|build/[\w.-]+/[\w.-]+/out)/lib\w+(?:-[a-f0-9]+)?\.(?:rlib|so)",rel))
+                          need(path.suffix != ".so" or t["kind"]==["proc-macro"])
+                          need(path.name.split("-")[0].split(".")[0]=="lib"+t["name"].replace("-","_"))
+                      found[rel] = sha(path)
+                      image["add"]("/"+label+"/"+rel,path,label)
+              need(sum(P(k).match("libhttp-*.rlib") for k in found)==1)
+              need(any(P(k).match("libserde_json-*.rlib") for k in found))
+              need(len(found)<=1024 and sum((target/k).stat().st_size for k in found)<=1200*1024**2)
+              result = found["debug/libheadroom_core.rlib"]
+              identity = hashlib.sha256(image["encode"](found)).hexdigest()
+              print(label,"abi",len(found),identity,"core",result,flush=True)
+              if prod:
+                  need(len(found)==88 and identity=="07c5a8e207604060cf05e74401f9feccc6481f9616512772a57f9ceb86874795")
+              else:
+                  need(len(found)==273 and identity=="30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053")
+                  need(result=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
+              return result
+
+          def phase_a(image):
+              rows = [image["records"][k] for k in sorted(image["records"])]
+              host = [r for r in rows if r[1].startswith(("apt:","rust:"))]
+              full = hashlib.sha256(image["encode"](rows)).hexdigest()
+              subset = hashlib.sha256(image["encode"](host)).hexdigest()
+              print("Replay subset",len(rows),full,"host",len(host),subset,flush=True)
+              need(len(rows)==1083 and full=="d621e47685d4413e15f88710581f51b31edd47615076543d9085a0a20ec020c7")
+              need(len(host)==660 and subset=="5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
+              need(image["records"]["/usr/lib/x86_64-linux-gnu/libjansson.so.4"][-1]==
+                   "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26")
+
+
+          def prepare(roots,rustup,rev,helper,data):
+              global stage,owner,trial
+              owner,trial = roots,rev
+              owner.both()
+              stage = "rustup"
+              need(root==P("/home/runner/work/headroom/headroom") and not os.path.lexists(root/"target"))
+              need(rustup.is_absolute() and rustup.name=="rustup" and rustup.is_file() and os.access(rustup,os.X_OK))
+              execute(rustup,"toolchain","install","1.100.1","--profile","minimal","--no-self-update",
+                      timeout=150,cwd=scratch,env=dict(PATH="/usr/bin:/bin",HOME=str(scratch/"home"),LANG="C.UTF-8",
+                                                     RUSTUP_HOME=str(scratch/"rustup"),CARGO_HOME=str(scratch/"bootstrap")))
+              stage = "setup"
+              setup()
+              build()
+              owner.both()
+              image = vars(helper)
+              stage = "candidate-abi"
+              need(artifacts(image,"candidate",root,tmp/"strict-core",scratch/"candidate.jsonl")==core)
+              stage = "official-abi"
+              oracle = artifacts(image,"oracle",official,scratch/"oracle",scratch/"oracle.jsonl")
+              add = image["add"]
+              for key in sorted(k for k in pins if k.startswith("scripts/")):
+                  add("/port/"+key,root/key,"port")
+              add("/official/Cargo.lock",official/"Cargo.lock","release")
+              for group in ("text_crusher","log_compressor","diff_compressor"):
+                  for p in (official/"tests/parity/fixtures"/group).glob("*.json"):
+                      add("/official/"+p.relative_to(official).as_posix(),p,"release")
+              need(sha(scratch/"probe.py")=="8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c")
+              add("/probe.py",scratch/"probe.py","phase-a")
+              stage = "host"
+              helper.python()
+              helper.linker()
+              helper.toolchain(tool)
+              stage = "closure"
+              helper.closure()
+              stage = "seed"
+              phase_a(image)
+              original = {k:tuple(v) for k,v in helper.records.items()}
+              for key in ("xt046.py","xt046.rs"):
+                  p = scratch/key
+                  need(sha(p)==hashlib.sha256(data[key]).hexdigest())
+                  add("/"+key,p,"xt046")
+              need(len(helper.records)==1085 and set(helper.records)==set(original)|{"/xt046.py","/xt046.rs"})
+              need(all(tuple(helper.records[k])==v for k,v in original.items()))
+              product()
+              reference()
+              owner.both()
+              return oracle
+          XT_BUILD
+      - name: Read-only XT_CAPSULE source
+        run: |
+          set -euo pipefail
+          : <<'XT_CAPSULE'
+          """Seal the approved seed and two inert source files before any isolated link."""
+          import hashlib, io, json, os, re, shutil, tarfile, time
+          from pathlib import Path as P
+
+          stage = "archive"
+          G = 1024**3
+          FIELDS = ("body","before","after","format","ratio","key","legacy","oracle-change","port-change",
+                    "capture-drift","oracle-marker","port-marker","oracle-key","port-key")
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def archive(tmp,img):
+              records,members = img.records,img.members
+              rows = [records[n] for n in sorted(records)]
+              need(len(rows)==1085 and "/inventory.json" not in records and set(records)==set(members))
+              manifest = tmp/"inventory.json"
+              with manifest.open("xb") as f:
+                  f.write(img.encode(rows))
+              seal = img.digest(manifest)
+              img.add("/inventory.json",manifest,"inventory")
+              items = []
+              dirs = {str(d) for name in records for d in P(name).parents if str(d) != "/"}
+              need(not dirs.intersection(records) and not dirs.intersection({"/lib","/bin"}))
+              need(len(records)==1086 and set(records)==set(members))
+              for name in sorted(dirs | records.keys() | {"/lib","/bin"}):
+                  info = tarfile.TarInfo(name[1:])
+                  if name in ("/lib","/bin"):
+                      info.type,info.linkname,info.mode = tarfile.SYMTYPE,"usr"+name,0o777
+                  elif name in dirs:
+                      info.type,info.mode = tarfile.DIRTYPE,0o555
+                  else:
+                      info.mode,info.size = records[name][2:4]
+                  items.append((name,info))
+              fmt = tarfile.GNU_FORMAT
+              count = 1024 + sum(len(t.tobuf(format=fmt))+512*((t.size+511)//512) for _,t in items)
+              count = ((count+10239)//10240)*10240
+              need(count <= 3*G and len(items) <= 6000)
+              need(0<count<3*G and shutil.disk_usage(tmp).free>4*count+G)
+              tar = tmp/"xt.tar"
+              with tar.open("xb") as sink, tarfile.open(mode="w|",fileobj=sink,format=fmt) as out:
+                  for name,info in items:
+                      if info.isfile():
+                          raw = members[name].read_bytes()
+                          need(len(raw)==info.size and hashlib.sha256(raw).hexdigest()==records[name][-1])
+                          out.addfile(info,io.BytesIO(raw))
+                      else:
+                          out.addfile(info)
+              need(tar.stat().st_size==count)
+              return tar,seal
+
+          def corpus(b):
+              # Independent framing from the authenticated release and the 12 fixed descriptors.
+              def frame(rows):
+                  h = hashlib.sha256()
+                  for v in rows:
+                      h.update(("%d:"%len(v)).encode("ascii"))
+                      h.update(v)
+                  return h.hexdigest()
+              fn = b.root/"scripts/compare_native_046.py"
+              need(b.sha(fn)==b.pins["scripts/compare_native_046.py"])
+              cases = b.runpy.run_path(str(fn))["fixtures"](b.official)
+              logs = [entry["input"].encode() for kind,_,entry in cases if kind=="log_compressor"]
+              extra = []
+              for j in range(12):
+                  ending = b"\r\n" if j&2 else b"\n"
+                  label = "\u914d\u9001 e\u0301".encode() if j&1 else b"parcel checked"
+                  rows = []
+                  for idx in range((49,50,75)[j//4]):
+                      level = b"WARN" if idx==9 else b"ERROR" if idx==31 else b"INFO"
+                      rows.append(b"2024-01-01 12:00:01 %s %s %d"%(level if j&1 else b"INFO",label,idx))
+                  extra.append(ending.join(rows+([b""] if j&2 else [])))
+              need(len(logs)==20 and len(set(extra))==12 and max(map(len,logs))<=32768)
+              need(frame(extra)=="21c035cbb1b1cf0b088ed985a9c1ec4be3e4cddb83436e422047be183a5e0d02")
+              return frame(logs+extra),len(set(logs+extra))
+
+          def report(rc,data,seal,witness):
+              global stage
+              stage = "receipt"
+              stop = re.fullmatch(rb"stop:(inventory|sandbox|compiler|corpus|(?:reference|candidate)-(?:link|run|frame)|layout|contrast|post):(invalid|timeout)\n",data)
+              if stop:
+                  need(rc==2)
+                  return 2,"XT stop:"+stop[1].decode()+":"+stop[2].decode()
+              wire = re.fullmatch(rb"XT046L1:([0-9a-f]{64}):([1-3][0-9]):([0-9a-f]{240})\n",data)
+              need(wire and (wire[1].decode(),int(wire[2]))==witness)
+              masks = [int(wire[3][i:i+8],16) for i in range(0,240,8)]
+              mask20 = (1<<20)-1
+              mask32 = (1<<32)-1
+              n = int.bit_count
+              issues,partial = False,False
+              stats = []
+              for o in (0,14):
+                  v = masks[o:o+14]
+                  body,before,after,fmt,ratio,key,legacy,a,b,drift,am,bm,ak,bk = v
+                  strict = body|before|after|fmt|ratio|key
+                  need(not (legacy & ~strict) and not ((a^b)&~body) and not ((ak^bk)&~key))
+                  need(not ((am^bm)&~body) and not (drift & ~(0 if o else mask20)))
+                  need(not ((body|before|after)&~legacy))
+                  partial |= any(z in (0,mask32) for z in (a,b))
+                  issues |= bool(strict|legacy|am|bm)
+                  first = (strict|am|bm)&-(strict|am|bm)
+                  ordinal = first.bit_length()-1
+                  field = next((name for name,k in zip(FIELDS[:6],v[:6],strict=True) if first&k),
+                               "marker" if first else "none")
+                  stats.append(" ".join(("bias="+str(int(o==0)),
+                      f"exact-release={20-n(strict&mask20)}/20",f"exact-synthetic={12-n(strict&~mask20)}/12",
+                      f"legacy-fields-release={20-n(legacy&mask20)}/20",f"first={ordinal}:{field}",
+                      *(name+"="+str(n(k)) for name,k in zip(FIELDS,v,strict=True) if name!="capture-drift"))))
+              need(not ((masks[28]^masks[29])&~(sum_union(masks[:6])|sum_union(masks[14:20]))))
+              expected = 1 if issues else 2 if partial else 0
+              need(rc==expected)
+              state = ("scoped-equal","difference-or-marker","branch-unobserved")[rc]
+              line = " ".join(("XT046L1",state,"trial-only","formal-credit=0","seed=1083","capsule=1085",
+                  "inventory="+seal,"corpus="+wire[1].decode(),"distinct="+wire[2].decode(),"paired=64",
+                  "capture-drift-control="+str(n(masks[9])),"oracle-bias-sensitive="+str(n(masks[28])),
+                  "port-bias-sensitive="+str(n(masks[29])),*stats))
+              need(len(line)<1550 and re.fullmatch("[A-Za-z0-9 :/=-]+",line))
+              return rc,line
+
+          def sum_union(items):
+              result = 0
+              for m in items:
+                  result |= m
+              return result
+
+          def measure(b,runtime,transport,oracle):
+              global stage
+              need(transport.end-time.monotonic()>820)
+              witness = corpus(b)
+              tar,seal = archive(b.scratch,runtime)
+              b.owner.both()
+              stage = "import"
+              image = transport.import_tar(tar)
+              stage = "create"
+              argv = ["/usr/bin/python3.12","-IBS","/xt046.py",seal,oracle]
+              variables = ["PATH=/toolchain/bin:/bin:/usr/bin","HOME=/tmp","LANG=C.UTF-8",
+                           "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+              opts = "rw,exec,nodev,nosuid,size=3221225472,mode=1777"
+              restrictions = ["--network=none","--pull=never","--read-only","--user=65534:65534",
+                  "--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                  "--pids-limit=256","--cpus=3","--ipc=none","--memory=8g","--memory-swap=8g","--workdir=/tmp",
+                  "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables)]
+              cid = transport.create(restrictions,argv)
+              def secure(d):
+                  nonce = d.nonce
+                  fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                            "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                            "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                            "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                            "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                            "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                            "HostConfig.DeviceRequests","Mounts")
+                  got = d.details("container",cid,*fields)
+                  expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                              True,False,256,8*G,8*G,3000000000,"none",False,["ALL"],["no-new-privileges"],
+                              "none",{"/tmp":opts}]
+                  need(len(got)==30 and runtime.encode(got[:22])==runtime.encode(expected))
+                  need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+              stage = "transport"
+              rc,data = transport.start(secure)
+              stage = "post"
+              b.reference()
+              b.product()
+              b.owner.both()
+              need(not os.path.lexists(b.root/"target"))
+              return report(rc,data,seal,witness)
+          XT_CAPSULE
+      - name: Rebuild sealed cores and compare 64 pairs after isolated linkage
+        timeout-minutes: 33
+        run: |
+          set -euo pipefail
+          umask 022
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
+            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          rc=0
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
+            /usr/bin/timeout -k 70s 1810s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$setup" 2>/dev/null <<'XT_CONTROLLER'
+          import os, shutil, signal, stat, time, sys, re, hashlib, tempfile, subprocess as sp
+          from types import ModuleType
+          from pathlib import Path
+
+          T = Path("/home/runner/work/_temp")
+          C = T/"strict-core"
+          S,D = T/"phase-a",T/"dense-work"
+          OPEN = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+          SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
+          class Deadline(BaseException):
+              pass
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def stamp(st):
+              need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid())
+              return st.st_dev,st.st_ino
+
+          class Roots:
+              def __init__(self):
+                  self.held = {}
+                  self.writer = None
+                  need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0 and T.resolve(strict=True)==T)
+                  self.fd = os.open(T,OPEN)
+                  self.anchor = stamp(os.fstat(self.fd))
+                  self.parent()
+
+              def parent(self):
+                  need(T.resolve(strict=True)==T and stamp(T.lstat())==self.anchor==stamp(os.fstat(self.fd)))
+
+              def verify(self,p):
+                  self.parent()
+                  fd,key = self.held[p]
+                  current = os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                  need(stamp(current)==key==stamp(os.fstat(fd)) and key[0]==self.anchor[0])
+                  need(stat.S_IMODE(current.st_mode)==0o700 and p.resolve(strict=True)==p)
+
+              def create(self,p):
+                  need(p in (S,D,C) and p.parent==T and p not in self.held)
+                  old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      self.parent()
+                      os.mkdir(p.name,mode=0o700,dir_fd=self.fd)  # pre-existing => never adopt
+                      fd = os.open(p.name,OPEN,dir_fd=self.fd)
+                      self.held[p] = (fd,stamp(os.fstat(fd)))
+                      self.verify(p)
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,old)
+
+              def both(self):
+                  self.verify(S)
+                  self.verify(D)
+                  self.verify(C)
+
+              def settle(self):
+                  p = self.writer
+                  if p is None:
+                      return
+                  if p.poll() is None:
+                      need(os.getpgid(p.pid)==p.pid)
+                      try:
+                          os.killpg(p.pid,signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      p.wait(timeout=3)
+                  for _ in range(40):
+                      try:
+                          os.killpg(p.pid,0)
+                      except ProcessLookupError:
+                          self.writer = None
+                          return
+                      time.sleep(.05)
+                  raise ValueError()
+
+              def execute(self,args,cwd,env,timeout,collect,stream=None):
+                  self.both()
+                  need(self.writer is None)
+                  if stream is not None:
+                      need(stream in (S/"candidate.jsonl",S/"oracle.jsonl") and collect)
+                  with (tempfile.TemporaryFile(dir=S) if stream is None else stream.open("xb")) as out:
+                      old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                      try:
+                          self.writer = sp.Popen(args,cwd=cwd,env=env,start_new_session=True,stdin=sp.DEVNULL,
+                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,old),
+                              stdout=out if collect else sp.DEVNULL,stderr=sp.DEVNULL)
+                      finally:
+                          signal.pthread_sigmask(signal.SIG_SETMASK,old)
+                      rc = self.writer.wait(timeout=timeout)
+                      self.settle()
+                      self.both()
+                      need(rc==0)
+                      if stream is not None:
+                          need(0<out.tell()<16<<20)
+                          return
+                      need(out.tell()<1<<20)
+                      out.seek(0)
+                      return out.read()
+
+              def erase(self,end):
+                  failures = 0
+                  try:
+                      self.settle()
+                      for p in (C,D,S):
+                          if p not in self.held:
+                              continue
+                          fd,_ = self.held[p]
+                          try:
+                              need(time.monotonic()<end)
+                              self.verify(p)
+                              shutil.rmtree(p.name,dir_fd=self.fd)
+                              self.parent()
+                              try:
+                                  os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                              except FileNotFoundError:
+                                  need(os.fstat(fd).st_nlink==0)
+                              else:
+                                  raise ValueError()
+                          except Exception:
+                              failures += 1
+                          finally:
+                              os.close(fd)
+                  finally:
+                      os.close(self.fd)
+                  need(not failures and time.monotonic()<end)
+
+          def guarded(role,make_transport,work):
+              # Single-use owner in the step's main thread. No untrusted child or file before this point.
+              global cleanup_error
+              need(role=="measure")
+              start = time.monotonic()
+              work_end = start+1600
+              phase,until,interrupted = "work",work_end,False
+              roots = transport = None
+              def alarm(sig,_):
+                  nonlocal interrupted
+                  if sig==signal.SIGALRM:
+                      if time.monotonic()<until:  # stale timer during transition
+                          signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                          return
+                      raise Deadline()
+                  interrupted = True
+                  if phase=="work":
+                      raise KeyboardInterrupt()
+              for signum in SIGS:
+                  signal.signal(signum,alarm)
+              def arm(label,end):
+                  nonlocal phase,until
+                  prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      phase,until = label,end
+                      signal.setitimer(signal.ITIMER_REAL,max(.001,end-time.monotonic()))
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+              arm("work",work_end)
+              try:
+                  roots = Roots()
+                  roots.create(S)
+                  roots.create(D)
+                  roots.create(C)
+                  if role=="measure":
+                      transport = make_transport(work_end,roots)  # constructor: NO Docker operations
+                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
+                  need(time.monotonic()<work_end and not interrupted)
+                  roots.both()
+              finally:
+                  try:
+                      arm("transport",min(time.monotonic()+100,work_end+100))
+                      if transport is not None:
+                          transport.purge(until)
+                      need(time.monotonic()<until)
+                  except BaseException:
+                      cleanup_error = "transport-cleanup"
+                      raise
+                  finally:
+                      try:
+                          arm("local",min(time.monotonic()+45,work_end+145))
+                          if roots is not None:
+                              roots.erase(until)
+                          need(time.monotonic()<until)
+                          signal.setitimer(signal.ITIMER_REAL,0)
+                          phase = "work"
+                      except BaseException:
+                          cleanup_error = "local-cleanup"
+                          raise
+              need(not interrupted)
+              return result
+
+          import json, resource, uuid
+
+          class Transient(Exception):
+              pass
+
+          class OwnedDocker:
+              def __init__(self,end,roots):
+                  self.roots = roots
+                  self.end = end
+                  self.nonce = "xt046-"+uuid.uuid4().hex
+                  self.selector = "xt046="+self.nonce
+                  self.tags = {"xt046":self.nonce}
+                  self.image = self.cid = None
+                  self.importing = self.creating = self.started = False
+                  self.import_pending = self.create_pending = False
+
+              def rpc(self,*args,seconds=6,stdin=sp.DEVNULL,cap=8192):
+                  self.roots.both()
+                  def bound():
+                      resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap))
+                  wait = min(seconds,self.end-time.monotonic())
+                  need(wait>.05)
+                  env = dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C")
+                  with tempfile.TemporaryFile(dir=S) as a, tempfile.TemporaryFile(dir=S) as b:
+                      r = sp.run(["/usr/bin/docker",*args],stdin=stdin,cwd=S,env=env,stdout=a,stderr=b,
+                                 preexec_fn=bound,timeout=wait)
+                      need(a.tell()<cap and b.tell()<cap)
+                      a.seek(0)
+                      b.seek(0)
+                      return r.returncode,a.read(cap),b.read(cap)
+
+              def ok(self,*args,**kwargs):
+                  code,out,err = self.rpc(*args,**kwargs)
+                  if code:
+                      raise Transient()
+                  need(not err)
+                  return out
+
+              def exact(self,kind,val):
+                  need(kind in ("image","container") and isinstance(val,str))
+                  need(re.fullmatch(("sha256:" if kind=="image" else "")+"[0-9a-f]{64}",val))
+                  return val
+
+              def one(self,kind,query):
+                  rows = self.ok(kind,"ls","-aq","--no-trunc","--filter",query,seconds=5).decode("ascii").splitlines()
+                  need(len(rows)<=1)
+                  return self.exact(kind,rows[0]) if rows else None
+
+              def locate(self,kind):
+                  key = self.one(kind,"label="+self.selector)
+                  if kind=="container" and key!=self.one(kind,"name=^/"+self.nonce+"$"):
+                      raise Transient()
+                  return key
+
+              def details(self,kind,key,*fields):
+                  fmt = "\n".join("{{json ."+x+"}}" for x in fields)
+                  raw = self.ok(kind,"inspect","--format",fmt,self.exact(kind,key))
+                  rows = [json.loads(line) for line in raw.splitlines()]
+                  need(len(rows)==len(fields))
+                  return rows
+
+              def own_image(self,key):
+                  need(self.importing and self.image in (None,key))
+                  ident,labels,tags,digests = self.details("image",key,"Id","Config.Labels","RepoTags","RepoDigests")
+                  need((ident,labels)==(key,self.tags) and tags in (None,[]) and digests in (None,[]))
+
+              def own_container(self,key):
+                  need(self.creating and self.cid in (None,key) and self.image)
+                  need(self.details("container",key,"Id","Name","Image","Config.Labels")==
+                       [key,"/"+self.nonce,self.image,self.tags])
+
+              def import_tar(self,archive):
+                  need(not self.importing and self.end-time.monotonic()>760)
+                  need(self.ok("info","--format","{{.DockerRootDir}}",seconds=15).strip()==b"/var/lib/docker")
+                  need(os.stat("/var/lib/docker").st_dev==S.stat().st_dev)
+                  need(archive==S/"xt.tar" and archive.resolve(strict=True)==archive and archive.is_file())
+                  need(archive.stat().st_size<3*1024**3 and shutil.disk_usage(S).free>3*archive.stat().st_size+1024**3)
+                  need(not self.locate("image") and not self.locate("container"))
+                  with archive.open("rb") as source:
+                      self.importing = self.import_pending = True
+                      out = self.ok("image","import","--change","LABEL "+self.selector,"-",seconds=120,stdin=source)
+                  self.image = self.exact("image",out.strip().decode("ascii"))
+                  need(self.locate("image")==self.image)
+                  self.own_image(self.image)
+                  self.import_pending = False
+                  return self.image
+
+              def create(self,restrictions,argv):
+                  # restrictions is the literal, reviewed XT security/env vector, no caller input.
+                  need(self.image and not self.import_pending and not self.creating)
+                  self.creating = self.create_pending = True
+                  out = self.ok("container","create","--name",self.nonce,"--label",self.selector,
+                                *restrictions,self.image,*argv,seconds=20)
+                  self.cid = self.exact("container",out.strip().decode("ascii"))
+                  need(self.locate("container")==self.cid)
+                  self.own_container(self.cid)
+                  self.create_pending = False
+                  return self.cid
+
+              def start(self,inspect_restrictions):
+                  need(self.cid and not self.create_pending and not self.started)
+                  inspect_restrictions(self)   # all original exact 30 fields, now self.details(...)
+                  need(self.end-time.monotonic()>505)
+                  self.started = True
+                  rc,out,err = self.rpc("container","start","-a",self.cid,seconds=480,cap=4096)
+                  status = self.details("container",self.cid,"State.Status","State.OOMKilled","State.ExitCode")
+                  need(rc in (0,1,2) and not err and json.dumps(status,separators=(",",":"))=='["exited",false,'+str(rc)+']')
+                  return rc,out
+
+              def absent_image(self):
+                  key = self.exact("image",self.image)
+                  rc,out,err = self.rpc("image","inspect","--format","{{json .Id}}",key,seconds=5)
+                  if rc==0:
+                      need(not err and json.loads(out)==key)
+                      return False
+                  if (rc==1 and out.strip() in (b"",b"[]") and
+                      re.fullmatch(rb"(?:Error response from daemon: |Error: )No such (?:image|object): "+
+                                   re.escape(key.encode()),err.strip())):
+                      return True
+                  raise Transient()
+
+              def purge(self,end):
+                  if not self.importing:
+                      return
+                  self.end = end
+                  settle = time.monotonic()+(30 if self.import_pending or self.create_pending else 0)
+                  quiet = 0
+                  for _ in range(96):
+                      need(time.monotonic()<end)
+                      try:
+                          found = self.locate("container")
+                          if found:
+                              self.own_container(found)
+                              self.cid = found
+                              self.ok("container","rm","--force",self.cid,seconds=10)
+                              quiet = 0
+                          elif self.cid and self.one("container","id="+self.cid) is not None:
+                              raise Transient()
+                          elif self.create_pending and time.monotonic()<settle:
+                              quiet = 0  # never drop image under delayed create
+                          else:
+                              found = self.locate("image")
+                              if found:
+                                  self.own_image(found)
+                                  self.image = found
+                                  self.ok("image","rm",self.image,seconds=15)
+                                  quiet = 0
+                              elif self.image and not self.absent_image():
+                                  raise Transient()
+                              elif time.monotonic()>=settle:
+                                  quiet += 1
+                                  if quiet==3:
+                                      return
+                              else:
+                                  quiet = 0
+                      except (Transient,sp.TimeoutExpired,OSError):
+                          quiet = 0
+                      time.sleep(min(1,max(0,end-time.monotonic())))
+                  raise ValueError()
+
+          import contextlib, io
+          WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
+          parent = "e48c1e98752e654e0fac1f7b8d974a77c2c9c0bf"
+          pins = {
+              "XT_RS":"c27b23f77a0ebddaab64ea44a14c46296a7ed37ab975bc60c9f126cef830ae59",
+              "XT_PROBE":"ed80e7b6b658f3dc0a6d4fa8e9dba24d843099c6bdeba865e1e754405402b012",
+              "XT_BUILD":"42454cc194c7308928db5e05f2f2c805282f8b9fe6ca3d38e0bd0aea1b331d8a",
+              "XT_CAPSULE":"142eb0a6f35d805d25470b3ee700b24ad3adb59d7df7edc6bacb3ebc57201757",
+              "image.py":"07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df",
+              "probe.py":"8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
+          }
+          stage = "preflight"
+          cleanup_error = driver = None
+
+          def digest(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def cut(lines,begin,end):
+              start = b" "*10+begin
+              need(lines.count(start)==1)
+              p = lines.index(start)+1
+              rows = lines[p:lines.index(b" "*10+end,p)]
+              need(rows and all(not l or l.startswith(b" "*10) for l in rows))
+              return b"".join(l[10:]+b"\n" for l in rows)
+
+          def parts(roots):
+              need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<524288)
+              lines = WF.read_bytes().split(b"\n")
+              data = {k:cut(lines,b": <<'"+k.encode()+b"'",k.encode()) for k in pins if k.startswith("XT_")}
+              args = ["git","show",parent+":.github/workflows/headroom-compat-ci.yml"]
+              env = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C",GIT_CONFIG_GLOBAL="/dev/null",
+                         GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
+              before = roots.execute(args,Path.cwd(),env,30,True)
+              need(len(before)==422625 and digest(before)=="f6be6e5bb2124b7d5a6c7df416a090df090b265091141719d4e3224d22bad4ca")
+              rows = before.split(b"\n")
+              for key,ops in (("image.py",("> ",">> ")),("probe.py",("> ",))):
+                  data[key] = b"".join(cut(rows,("cat "+op+"\"$RUNNER_TEMP/phase-a/"+key+"\" <<'PY'").encode(),
+                                            b"PY") for op in ops)
+              need({k:digest(v) for k,v in data.items()}==pins)
+              return data
+
+          def module(name,raw):
+              need(digest(raw)==pins[name])
+              obj = ModuleType(name)
+              exec(compile(raw,name,"exec"),obj.__dict__)
+              return obj
+
+          def work(roots,transport,end):
+              global driver,stage
+              need(re.fullmatch("[0-9a-f]{40}",commit) and transport.end==end)
+              roots.both()
+              (S/"home").mkdir(mode=0o700)
+              (S/"bootstrap").mkdir(mode=0o700)
+              stage = "sources"
+              code = parts(roots)
+              data = {"xt046.rs":code["XT_RS"],"xt046.py":code["XT_PROBE"],"probe.py":code["probe.py"]}
+              for name,raw in data.items():
+                  with (S/name).open("xb") as f:
+                      f.write(raw)
+              build = driver = module("XT_BUILD",code["XT_BUILD"])
+              img = module("image.py",code["image.py"])
+              need(build.scratch==S and build.work==D and build.tmp==T and build.root==Path.cwd())
+              oracle = build.prepare(roots,Path(rustup),commit,img,data)
+              roots.both()
+              driver = module("XT_CAPSULE",code["XT_CAPSULE"])
+              return driver.measure(build,img,transport,oracle)
+
+          try:
+              _,commit,rustup = sys.argv
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(sys.executable=="/usr/bin/python3.12")
+              with contextlib.redirect_stdout(io.StringIO()) as audit,contextlib.redirect_stderr(io.StringIO()) as noise:
+                  status,receipt = guarded("measure",OwnedDocker,work)
+              need(not noise.getvalue() and len(audit.getvalue())<8192)
+              need(status in (0,1,2) and len(receipt)<1550 and re.fullmatch("[A-Za-z0-9 :/=-]+",receipt))
+          except BaseException as exc:
+              label = cleanup_error or getattr(driver,"stage",stage)
+              if label not in ("preflight","sources","inputs","rustup","setup","candidate-fetch","official-fetch",
+                               "candidate-build","official-core","candidate-abi","official-abi","host","closure","seed",
+                               "archive","import","create","transport","post","receipt","transport-cleanup","local-cleanup"):
+                  label = "invalid"
+              print("XT stop:"+label+":"+("timeout" if isinstance(exc,(Deadline,sp.TimeoutExpired)) else "invalid"))
+              sys.exit(2)
+          print(receipt)
+          sys.exit(status)
+          XT_CONTROLLER
+          ) || rc=$?
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test ! -e target && test ! -L target || exit 2
+          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work" "$RUNNER_TEMP/strict-core"; do
+            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          done
+          if [[ "$rc" == 2 && "$report" =~ ^XT\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            printf '%s\n' "$report"
+            exit 2
+          fi
+          if [[ "$rc" =~ ^[012]$ && "$report" =~ ^XT046L1\ [A-Za-z0-9\ :/=-]+$ ]]; then
+            printf '%s\n' "$report"
+            exit "$rc"
+          fi
+          echo 'XT receipt missing or invalid'
+          exit 2
