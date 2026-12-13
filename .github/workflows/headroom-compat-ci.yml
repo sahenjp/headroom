@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == 'b6a13e18570bf52f160bba5bb058edd8ec2fb1c9' &&
-            github.event.head_commit.message == 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb') }}
+      ${{ !(github.event.before == 'c7d2d9ab867338ad580c0e75f1acd2f6e147796f' &&
+            github.event.head_commit.message == 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1356,8 +1356,8 @@ jobs:
   phase-a:
     name: Rust 1.100.1 / frozen link smoke only (not matrix or parity)
     if: >-
-      github.event.before == 'b6a13e18570bf52f160bba5bb058edd8ec2fb1c9' &&
-      github.event.head_commit.message == 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb'
+      github.event.before == 'c7d2d9ab867338ad580c0e75f1acd2f6e147796f' &&
+      github.event.head_commit.message == 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb'
-          parent=b6a13e18570bf52f160bba5bb058edd8ec2fb1c9
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d'
+          parent=c7d2d9ab867338ad580c0e75f1acd2f6e147796f
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 106b3e2c7aec7483ce64d9176bcb56eab61b0808
+          test "$(git rev-parse "$parent^{tree}")" = c0b6cb51ad7535a12c7f7c369f9f4204b5eef7b4
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 15632ad431a040416d59e4c69d036b27779512d91ebb2ed9340159e653b591f9
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fd9127f3493b0de3507e025b6b699a5c78cad24cbbad1380f528548d7f289e2f
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -1472,7 +1472,18 @@ jobs:
                   packages[pkg] = (pkg + ":" + arch + "=" + ver,table)
               return packages[pkg]
 
+          def elf_step(kind,name,dependency=""):
+              # Fixed class plus digests only. Do not print readelf or package text.
+              global stage
+              stage = "elf "+kind+" component="+elf_id(name)
+              if dependency:
+                  stage += " target="+elf_id(dependency)
+
+          def elf_id(value):
+              return hashlib.sha256(P(value).name.encode("utf-8","surrogatepass")).hexdigest()
+
           def owner(src):
+              global stage
               key = str(src)
               for pkg,(label,table) in packages.items():
                   if key in table:
@@ -1488,6 +1499,8 @@ jobs:
                   line, = q.stdout.splitlines()
                   pkg, match = line.split(": ",1)
                   pkg = pkg.removesuffix(":amd64")
+                  if stage.startswith("elf package ") and match==path and pkg not in origins:
+                      stage += " denied-owner="+elf_id(pkg)
                   need(match == path and pkg in origins)
                   return pkg
               raise ValueError()
@@ -1590,24 +1603,36 @@ jobs:
                   if p in seen:
                       continue
                   seen.add(p)
+                  elf_step("unavailable",name)
                   with p.open("rb") as f:
                       magic = f.read(20)
                   if not magic.startswith(b"\x7fELF"):
                       continue
+                  elf_step("arch",name)
                   need(magic[4:6] == b"\x02\x01" and magic[18:] == b">\x00")
+                  elf_step("unavailable",name)
                   details = invoke("/usr/bin/readelf","-Wd",p)
+                  elf_step("SONAME",name)
                   names = re.findall(r"\(SONAME\).*?\[([^]]+)\]",details)
                   if names and name.startswith(str(M)+"/") and ".so." in name:
+                      elf_step("SONAME",name,names[0])
                       need(names == [P(name).name])
+                  elf_step("DT_NEEDED",name)
                   libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",details)
                   need(len(libs) == details.count("(NEEDED)"))
                   for so in libs:
+                      elf_step("DT_NEEDED",name,so)
                       need(re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[\w.-]+)?|ld-linux-x86-64\.so\.2",so))
                       if "/toolchain/lib/"+so in records or "/toolchain/lib/rustlib/"+TRIPLE+"/lib/"+so in records:
                           continue
                       lib = M/so
                       if str(lib) not in records:
-                          system(lib)
+                          elf_step("package",name,so)
+                          try:
+                              system(lib)
+                          except OSError:
+                              elf_step("unavailable",name,so)
+                              raise
                           remaining.append(str(lib))
 
           def cap(size):
@@ -2197,7 +2222,7 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          e64defd5322adfb3f682453d135118df0b2b4a2549ca5ad9c4caa9781c992fd5  image.py
+          f9c242fae3748d2565fc0f209caf1c02d3d52b14804317d7a1225ba8c410c9c3  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
           8b426331b668c81ffd312154d99e5603f4c8304175c6ec927dc8ffbe6879ef78  main.py
           SHA
