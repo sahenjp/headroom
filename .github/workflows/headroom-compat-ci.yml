@@ -146,6 +146,7 @@ jobs:
           cat "$out/fingerprint.txt"
           printf 'sha256=%s\n' "$(sha256sum "$out/fingerprint.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Test locked workspace
+        id: workspace
         env:
           AWS_EC2_METADATA_DISABLED: "true"
           HF_HUB_OFFLINE: "1"
@@ -164,6 +165,146 @@ jobs:
           env -i HOME="$RUNNER_TEMP/dense-work/home" PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/timeout 60s /usr/bin/python3.12 -IBS .github/ci/verify_dense_cargo_046.py \
             tests "$RUSTUP_TOOLCHAIN" "$RUNNER_TEMP/dense-work" "$compiler"
+      - name: Check stock registry and prepare locked historical inputs before other registry uses
+        id: stock
+        if: matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE
+        env:
+          FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          git diff --quiet HEAD --
+          rustc -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+          rustc -Vv | grep -Fx "release: 1.100.1"
+          printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
+          work=$(mktemp -d "$RUNNER_TEMP/metering.XXXXXXXX")
+          export GIT_TERMINAL_PROMPT=0
+          checkout_public() {
+            local src="$work/$1" objects="$work/$1-objects"
+            mkdir "$src"
+            git init -q "$objects"
+            git -C "$objects" fetch --no-tags --depth=1 "https://github.com/$2.git" "$3"
+            test "$(git -C "$objects" rev-parse FETCH_HEAD)" = "$3"
+            test "$(git -C "$objects" rev-parse 'FETCH_HEAD^{tree}')" = "$4"
+            git -C "$objects" read-tree "$3"
+            git -C "$objects" checkout-index --all --prefix="$src/"
+            printf '%s  %s\n' "$5" "$src/Cargo.lock" | sha256sum --check --strict
+            echo "$1=$3 tree=$4 lock=$5"
+          }
+          checkout_public baseline sahenjp/headroom 6528956211d1c2dad95fedf9afc9311b5e19ee34 \
+            73aba447b573bcaf44725278bc65d61f9f4e8178 4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0
+          checkout_public reference headroomlabs-ai/headroom af9f752c802aa9f249aa5be89e10f3f6bccb5623 \
+            64d70561e911eae65e87b7532b8942c4ae2cc030 a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5
+          # Reuse only the SHA-bound official dependency lock, not an installed SDK.
+          setup="$RUNNER_TEMP/mcp-sdk-230"
+          mkdir -m 0700 "$setup"
+          test ! -L "$work/reference/uv.lock"
+          cp -- "$work/reference/uv.lock" "$setup/uv.lock"
+          printf '%s  %s\n' 362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804 \
+            "$setup/uv.lock" | sha256sum --check --strict --status
+          (
+            cd "$work/baseline"
+            toolbin="$(dirname "$(realpath -e "$(rustup which rustc)")")"
+            test "$(realpath -e "$(rustup which cargo)")" = "$toolbin/cargo"
+            cache="$RUNNER_TEMP/meter-baseline-046"
+            test "$HOME" = /home/runner
+            stock="$HOME/.cargo"
+            test "${CARGO_HOME:-$stock}" = "$stock"
+            test "$(type -P cargo)" = "$stock/bin/cargo"
+            umask 022
+            mkdir -m 0700 "$cache" "$cache/home"
+            test "$(realpath -e "$cache")" = "$cache"
+            clean=(env -i HOME="$cache/home" CARGO_HOME="$stock"
+                   PATH="$toolbin:/usr/bin:/bin" LANG=C.UTF-8 CARGO_INCREMENTAL=0
+                   CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never)
+            stock_guard() {
+              "${clean[@]}" /usr/bin/timeout 45s /usr/bin/python3.12 -IBS - "$1" <<'PY'
+          from pathlib import Path
+          import hashlib, os, re, stat, sys, tomllib
+          def check(ok):
+              if not ok:
+                  raise ValueError()
+          def owned(path, directory=True):
+              info = path.lstat()
+              check(info.st_uid == os.geteuid() and info.st_mode & 0o022 == 0
+                    and path.resolve(strict=True) == path)
+              if directory:
+                  check(stat.S_ISDIR(info.st_mode) and info.st_mode & 0o700 == 0o700)
+              else:
+                  check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+              return info.st_size
+          phase = "identity"
+          try:
+              home = Path("/home/runner")
+              base = home/".cargo"
+              check(os.geteuid() != 0 and os.environ["CARGO_HOME"] == str(base))
+              owned(home); owned(base); owned(base/"bin")
+              phase = "policy"
+              for folder in [base, *(p/".cargo" for p in (Path.cwd(), *Path.cwd().parents))]:
+                  check(not folder.is_symlink())
+                  for name in ("config", "config.toml", "credentials", "credentials.toml"):
+                      check(not os.path.lexists(folder/name))
+              check(not os.path.lexists(base/"git"))
+              phase = "initial"
+              root = base/"registry"
+              if sys.argv[1] == "initial":
+                  if os.path.lexists(root):
+                      owned(root)
+                      check(not any(root.iterdir()))
+                  print("Stock Cargo preflight: owner, permissions, policy and empty registry checked")
+              else:
+                  phase = "layout"
+                  check(sys.argv[1] in {"fetched", "built"})
+                  owned(root); owned(root/"cache")
+                  folder, = (root/"cache").iterdir()
+                  owned(folder)
+                  check(re.fullmatch(r"index[.]crates[.]io-[0-9a-f]{16}",folder.name))
+                  phase = "inventory"
+                  lock = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+                  expected = {}
+                  for row in lock:
+                      if "source" not in row:
+                          continue
+                      check(row["source"] == "registry+https://github.com/rust-lang/crates.io-index")
+                      name = row["name"] + "-" + row["version"] + ".crate"
+                      check(name not in expected and Path(name).name == name)
+                      expected[name] = row["checksum"]
+                  check(len(expected) == 233 and set(expected) == {p.name for p in folder.iterdir()})
+                  phase = "checksum"
+                  total = 0
+                  for name, pin in expected.items():
+                      path = folder/name
+                      size = owned(path,False)
+                      total += size
+                      check(0 < size <= 64*1024**2 and total <= 512*1024**2)
+                      with path.open("rb") as f:
+                          check(hashlib.file_digest(f,"sha256").hexdigest() == pin)
+                  print("Stock Cargo archives:",sys.argv[1],len(expected),"verified")
+          except Exception:
+              raise SystemExit("Stock Cargo check failed: " + phase)
+          PY
+            }
+            stock_guard initial
+            "${clean[@]}" "$toolbin/rustc" -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            "${clean[@]}" "$toolbin/cargo" -Vv | grep -Fx "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
+            baseline_guard() {
+              test "$(realpath -e Cargo.toml)" = "$PWD/Cargo.toml"
+              test "$(realpath -e Cargo.lock)" = "$PWD/Cargo.lock"
+              printf '%s  %s\n' e3ad3a77f7ca3d4e8156844073edae9021df5da17ea9b00e5d244bdc33b5746a Cargo.toml \
+                4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0 Cargo.lock | sha256sum --check --strict
+            }
+            baseline_guard
+            "${clean[@]}" /usr/bin/timeout -k 10s 300s "$toolbin/cargo" fetch --locked --manifest-path "$PWD/Cargo.toml"
+            baseline_guard
+            stock_guard fetched
+            "${clean[@]}" "$toolbin/cargo" build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
+            baseline_guard
+            stock_guard built
+            sha256sum target/debug/headroom
+          )
+          printf 'name=%s\n' "${work##*/}" >> "$GITHUB_OUTPUT"
+          git diff --quiet HEAD --
       - name: Test Bedrock, signer startup, standard SDK and MCP retrieve on isolated loopback
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
@@ -724,6 +865,7 @@ jobs:
           printf 'route_pin=%s\n' "$(sha256sum "$work/route-image" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           git diff --quiet HEAD --
       - name: Check staged files against the build
+        id: checked
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
         run: |
@@ -878,6 +1020,7 @@ jobs:
             ${{ runner.temp }}/native-icu/provenance.json
             ${{ runner.temp }}/native-icu/debug/**/*.rlib
       - name: Retain native-checks comparison inputs for one day
+        id: prepared
         if: matrix.rust == '1.100.1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -894,6 +1037,7 @@ jobs:
         if: matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
+          INPUTS: ${{ steps.stock.outputs.name }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -902,49 +1046,14 @@ jobs:
           rustc -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
           rustc -Vv | grep -Fx "release: 1.100.1"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
-          work=$(mktemp -d "$RUNNER_TEMP/metering.XXXXXXXX")
-          export GIT_TERMINAL_PROMPT=0
-          checkout_public() {
-            local src="$work/$1" objects="$work/$1-objects"
-            mkdir "$src"
-            git init -q "$objects"
-            git -C "$objects" fetch --no-tags --depth=1 "https://github.com/$2.git" "$3"
-            test "$(git -C "$objects" rev-parse FETCH_HEAD)" = "$3"
-            test "$(git -C "$objects" rev-parse 'FETCH_HEAD^{tree}')" = "$4"
-            git -C "$objects" read-tree "$3"
-            git -C "$objects" checkout-index --all --prefix="$src/"
-            printf '%s  %s\n' "$5" "$src/Cargo.lock" | sha256sum --check --strict
-            echo "$1=$3 tree=$4 lock=$5"
-          }
-          checkout_public baseline sahenjp/headroom 6528956211d1c2dad95fedf9afc9311b5e19ee34 \
-            73aba447b573bcaf44725278bc65d61f9f4e8178 4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0
-          checkout_public reference headroomlabs-ai/headroom af9f752c802aa9f249aa5be89e10f3f6bccb5623 \
-            64d70561e911eae65e87b7532b8942c4ae2cc030 a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5
-          (
-            cd "$work/baseline"
-            toolbin="$(dirname "$(realpath -e "$(rustup which rustc)")")"
-            test "$(realpath -e "$(rustup which cargo)")" = "$toolbin/cargo"
-            cache="$RUNNER_TEMP/meter-baseline-046"
-            mkdir -m 0700 "$cache" "$cache/home" "$cache/cargo-home"
-            test "$(realpath -e "$cache")" = "$cache"
-            clean=(env -i HOME="$cache/home" CARGO_HOME="$cache/cargo-home"
-                   PATH="$toolbin:/usr/bin:/bin" LANG=C.UTF-8 CARGO_INCREMENTAL=0
-                   CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never)
-            "${clean[@]}" "$toolbin/rustc" -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
-            "${clean[@]}" "$toolbin/cargo" -Vv | grep -Fx "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
-            baseline_guard() {
-              test "$(realpath -e Cargo.toml)" = "$PWD/Cargo.toml"
-              test "$(realpath -e Cargo.lock)" = "$PWD/Cargo.lock"
-              printf '%s  %s\n' e3ad3a77f7ca3d4e8156844073edae9021df5da17ea9b00e5d244bdc33b5746a Cargo.toml \
-                4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0 Cargo.lock | sha256sum --check --strict
-            }
-            baseline_guard
-            "${clean[@]}" /usr/bin/timeout -k 10s 300s "$toolbin/cargo" fetch --locked --manifest-path "$PWD/Cargo.toml"
-            baseline_guard
-            "${clean[@]}" "$toolbin/cargo" build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
-            baseline_guard
-            sha256sum target/debug/headroom
-          )
+          [[ "$INPUTS" =~ ^metering\.[A-Za-z0-9]{8}$ ]]
+          work="$RUNNER_TEMP/$INPUTS"
+          test "$(realpath -e "$work")" = "$work"
+          test "$(realpath -e "$work/reference")" = "$work/reference"
+          test "$(realpath -e "$work/baseline")" = "$work/baseline"
+          git -C "$work/reference-objects" --work-tree="$work/reference" diff --no-ext-diff --exit-code --quiet af9f752c802aa9f249aa5be89e10f3f6bccb5623 --
+          printf '%s  %s\n' a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5 \
+            "$work/reference/Cargo.lock" | sha256sum --check --strict
           (
             cd "$work/reference"
             cargo fetch --locked
@@ -975,6 +1084,9 @@ jobs:
               "baseline": (baseline, "f4029626b50458ef2b5c8050d001509249a6c1c4d602f31dc3ae282ddb8fa5f1"),
               "candidate": (candidate, "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"),
           }
+          for name, path in (("baseline",baseline),("candidate",candidate),("reference",reference)):
+              require(helper["regular"](path, work.parent), "Executable origin mismatch")
+              print("Measured metering SHA256:", name, digest(path), flush=True)
           for path, pin in [*clients.values(), (reference, ref_sha)]:
               require(helper["regular"](path, work.parent) and digest(path) == pin, "Binary pin mismatch")
               print("Verified metering executable:", pin, flush=True)
@@ -1050,21 +1162,22 @@ jobs:
           require(outcomes == [True, True], "Historical metering evidence incomplete or different")
           PY
           git diff --quiet HEAD --
-          # Reuse only the SHA-bound official dependency lock, not an installed SDK.
-          setup="$RUNNER_TEMP/mcp-sdk-230"
-          mkdir -m 0700 "$setup"
-          test ! -L "$work/reference/uv.lock"
-          cp -- "$work/reference/uv.lock" "$setup/uv.lock"
-          printf '%s  %s\n' 362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804 \
-            "$setup/uv.lock" | sha256sum --check --strict --status
       - name: Check MCP SDK pins and provision exact public wheels without installing
-        if: matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE
+        id: sdkprep
+        if: >-
+          !cancelled() && matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE &&
+          steps.stage.outcome == 'success' && steps.workspace.outcome == 'success' &&
+          steps.stock.outcome == 'success' && steps.checked.outcome == 'success' &&
+          steps.prepared.outcome == 'success'
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --quiet HEAD --
           setup="$RUNNER_TEMP/mcp-sdk-230"
+          test "$(realpath -e "$setup/uv.lock")" = "$setup/uv.lock"
+          printf '%s  %s\n' 362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804 \
+            "$setup/uv.lock" | sha256sum --check --strict --status
           sha256sum --check --strict --status <<'SHA256'
           d6366c03c1a395ec296470d1f084f60967e327af1535bc03cab147f1c7eee133  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
@@ -1089,7 +1202,11 @@ jobs:
             /usr/bin/timeout 300s /usr/bin/python3.12 -IBS .github/ci/prepare_mcp_sdk_230.py \
             download "$setup/uv.lock" "$setup/wheels"
       - name: Exercise the real pinned MCP SDK over synthetic stdio and HTTP
-        if: matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE
+        if: >-
+          !cancelled() && matrix.rust == '1.100.1' && env.RUNTIME_TREE == env.PRODUCT_TREE &&
+          steps.stage.outcome == 'success' && steps.workspace.outcome == 'success' &&
+          steps.stock.outcome == 'success' && steps.checked.outcome == 'success' &&
+          steps.prepared.outcome == 'success' && steps.sdkprep.outcome == 'success'
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
         run: |
