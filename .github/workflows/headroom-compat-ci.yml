@@ -23,7 +23,9 @@ jobs:
          !(github.event.before == '2225913e4993e1c33438358e56de5ddbecd0c473' &&
            github.event.head_commit.message == 'ci: trial SDK regression ab80f4d3 2225913e 587df574') &&
          !(github.event.before == 'e48c1e98752e654e0fac1f7b8d974a77c2c9c0bf' &&
-           github.event.head_commit.message == 'ci: trial XT046 log bias 64 pairs 7c4cc479 e48c1e98') }}
+           github.event.head_commit.message == 'ci: trial XT046 log bias 64 pairs 7c4cc479 e48c1e98') &&
+         !(github.event.before == 'c72080985d9e3de6a9a1cbab352f29f6a8c28a07' &&
+           github.event.head_commit.message == 'ci: trial FACTOR046 primitive vs core 16 cases c7208098') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -8841,4 +8843,546 @@ jobs:
             exit "$rc"
           fi
           echo 'XT receipt missing or invalid'
+          exit 2
+
+  factor046:
+    name: FACTOR046 / measured primitive vs core, no SDK
+    if: >-
+      github.event.before == 'c72080985d9e3de6a9a1cbab352f29f6a8c28a07' &&
+      github.event.head_commit.message == 'ci: trial FACTOR046 primitive vs core 16 cases c7208098'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the reviewed isolated factor job shape
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Verify the exact workflow parent and product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
+          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
+          parent=c72080985d9e3de6a9a1cbab352f29f6a8c28a07
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial FACTOR046 primitive vs core 16 cases c7208098'
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = 9d4a58f0036a4ba393f2487c33059a0893716ce8
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 16fe3808627f247c2e08fe82271b6f199d41566393e9ef2a4c2f6446c57c1800
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(git rev-parse "$parent:$workflow")" = 9f3032b835f90d9fe161670ead49b3b77af0984d
+          test "$(git ls-tree HEAD -- "$workflow" | cut -d " " -f1)" = 100644
+          sha256sum "$workflow"
+          test ! -e "$RUNNER_TEMP/strict-core" && test ! -L "$RUNNER_TEMP/strict-core" || exit 2
+      - name: Read-only FACTOR_RS source
+        run: |
+          : <<'FACTOR_RS'
+          //! FACTOR046/1. One synthetic render. No service, archive or resolver.
+          use headroom_core::compaction::{expand_compacted, factor_values, verify};
+          use std::io::{self, Read, Write};
+
+          fn main() {
+              let mut args = std::env::args().skip(1);
+              let ordinal: u8 = args.next().unwrap().parse().unwrap();
+              assert!(ordinal < 16 && args.next().is_none());
+
+              let mut input = String::new();
+              io::stdin().take(513).read_to_string(&mut input).unwrap();
+              assert!((1..=512).contains(&input.len()));
+              let result = factor_values(&input);
+              assert!((1..=512).contains(&result.len()));
+              let stable = factor_values(&result) == result;
+
+              // Zero bytes means the *input* was rejected, never an empty decoded array.
+              let (rows, conserved) = match expand_compacted(&input) {
+                  Some(rows) => {
+                      assert!(rows.len() <= 8);
+                      let ok = verify::decodes_to(&result, &rows);
+                      let parts: Vec<_> = rows.iter().map(ToString::to_string).collect();
+                      (format!("[{}]", parts.join(",")), ok)
+                  }
+                  None => (String::new(), result == input && expand_compacted(&result).is_none()),
+              };
+              assert!(rows.len() <= 512);
+              let mut frame = b"F046".to_vec();
+              frame.extend_from_slice(&[ordinal, u8::from(stable), u8::from(conserved)]);
+              for part in [result, rows] {
+                  frame.extend_from_slice(&(part.len() as u16).to_be_bytes());
+                  frame.extend_from_slice(part.as_bytes());
+              }
+              io::stdout().lock().write_all(&frame).unwrap();
+          }
+          FACTOR_RS
+      - name: Read-only FACTOR_PROBE source
+        run: |
+          : <<'FACTOR_PROBE'
+          """FACTOR046/1: isolated primitive and Rust core. No SDK, proxy, wheel, store or model."""
+          import hashlib, json, os, re, resource, runpy, selectors, socket, stat
+          import struct, subprocess, sys, tempfile, time, typing
+          from pathlib import Path
+
+          stage = "inventory"
+          HOST = "5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b"
+          ABI = "07c5a8e207604060cf05e74401f9feccc6481f9616512772a57f9ceb86874795"
+          CORE = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
+          VEC = "d935f2df0de746a09f7569fa2a5906b717fbd1d701b264ca53637d4fd8524464"
+          OFF = "fcf5ca1ae818a1d2497f5bc6a3f4e65e69b50a4de145db382840b42adeacd343"
+          RS = "c1d64587462c45b16be9f8ba73486c04e519c46b533d4605f522e78dcfe592d7"
+          IDS = ("a10 a11 a19 a20 quoted20 quoted32 cjk10 cjk11 quoted_cell nullable order "
+                 "factored equals marker missing_lf inflation").split()
+          EXPECTED = (0x07be,0x07a8,0x0016,0x0012,0x0004,0x9fff,0x9fff,0,0,0,0,0,0)
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def reject(_):
+              raise ValueError()
+
+          def unique(items):
+              d = dict(items)
+              need(len(d)==len(items))
+              return d
+
+          def parse(data):
+              return json.loads(data,object_pairs_hook=unique,parse_constant=reject)
+
+          def sha(file):
+              with file.open("rb") as stream:
+                  return hashlib.file_digest(stream,"sha256").hexdigest()
+
+          def seal(value):
+              raw = json.dumps(value,sort_keys=True,separators=(",",":")).encode()
+              return hashlib.sha256(raw).hexdigest()
+
+          def inventory():
+              file = Path("/inventory.json")
+              need(len(sys.argv)==2 and 0<file.stat().st_size<512*1024 and sha(file)==sys.argv[1])
+              rows = parse(file.read_bytes())
+              names = [r[0] for r in rows]
+              need(len(names)==752 and names==sorted(set(names)))
+              host = [r for r in rows if r[1].startswith(("apt:","rust:"))]
+              need(len(host)==660 and seal(host)==HOST)
+              libs,delta = {},{}
+              for name,origin,mode,size,digest in rows:
+                  p = Path(name)
+                  st = p.lstat()
+                  need(p.is_absolute() and p.resolve(strict=True)==p and stat.S_ISREG(st.st_mode))
+                  need(st.st_mode & 0o7777==mode and st.st_uid==st.st_gid==0)
+                  need(st.st_size==size and sha(p)==digest)
+                  if origin=="candidate":
+                      need(mode==0o444 and name.startswith("/candidate/debug/"))
+                      libs[name.removeprefix("/candidate/")] = digest
+                  elif origin=="factor046":
+                      need(mode==0o444)
+                      delta[name] = digest
+              need(len(libs)==88 and seal(libs)==ABI and libs["debug/libheadroom_core.rlib"]==CORE)
+              need(delta=={"/factor046.rs":RS, "/factor046.json":VEC,
+                           "/compaction_codec.py":OFF, "/factor046.py":sha(Path(__file__))})
+              need(Path(__file__)==Path("/factor046.py"))
+
+          def sources():
+              src = Path("/compaction_codec.py")
+              raw = src.read_bytes()
+              need(len(raw)==25382 and hashlib.sha1(b"blob 25382\0"+raw).hexdigest()==
+                   "e6922c4cba0db5767384bcc7719a55c8f4aef04b")
+              ref = runpy.run_path(str(src),run_name="factor046_reference")
+              need(ref["json"] is json and ref["re"] is re and ref["Any"] is typing.Any)
+              need(not any(n=="headroom" or n.startswith("headroom.") for n in sys.modules))
+              raw = Path("/factor046.json").read_bytes()
+              need(len(raw)==9059)
+              data = parse(raw.decode("utf-8"))
+              cases = data["cases"]
+              need(data["format"]=="headroom.factor046.vectors/1" and len(data["controls"])==6)
+              need(len(cases)==16 and [c["id"] for c in cases]==IDS)
+              for c in cases:
+                  for field in ("old","render",c["P"],c["R"]):
+                      need(type(c[field]) is str and 0<len(c[field].encode())<=512)
+              return cases,ref["factor_values"],ref["expand_compacted"],ref["same_json"]
+
+          # LINK
+          def frame(buf,n):
+              tag,index,stable,preserved,size = struct.unpack_from(">4sBBBH",buf)
+              need((tag,index)==(b"F046",n) and max(stable,preserved)<=1 and 0<size<=512)
+              k = 9+size
+              count, = struct.unpack_from(">H",buf,k)
+              need(count<=512 and len(buf)==k+2+count)
+              rows = parse(buf[k+2:].decode()) if count else None
+              need(not count or (type(rows) is list and len(rows)<=8 and all(type(x) is dict for x in rows)))
+              return buf[9:k].decode(),rows,stable,preserved
+
+          def compare(exe,cases,factor,decode,same):
+              global stage
+              until = time.monotonic()+60
+              masks,sizes = [0]*len(EXPECTED),[]
+              for i,c in enumerate(cases):
+                  stage = "primitive"
+                  t = c["render"]
+                  old = parse(c["old"])
+                  base = decode(t)
+                  p = factor(t)
+                  need(type(p) is str and 0<len(p.encode())<=512)
+                  again = factor(p)
+                  stage = "native"
+                  buf = run(exe,i,t.encode(),until)
+                  stage = "frame"
+                  r,rows,stable,preserved = frame(buf,i)
+                  stage = "compare"
+                  valid = c["id"] not in {"marker","missing_lf"}
+                  if valid:
+                      drift = not all(same(x,old) for x in (base,decode(p),decode(r),rows))
+                  else:
+                      drift = not (base is None and rows is None and p==r==t)
+                  a,b,d = len(t.encode()),len(p.encode()),len(r.encode())
+                  if 1<=i<=4:
+                      sizes.extend((a,b,d))
+                  flags = (p!=t,r!=t,p!=r,b>a,p!=t and a==b,base is not None,rows is not None,
+                           p!=c[c["P"]],r!=c[c["R"]],drift,not preserved,
+                           p!=again or not stable,r!=t and d>=a)
+                  for k,flag in enumerate(flags):
+                      masks[k] |= int(flag)<<i
+              need(time.monotonic()<until)
+              return int(tuple(masks)!=EXPECTED),"FACTOR046/1:S=unmeasured:"+VEC+":"+(
+                  "".join(f"{k:04x}" for k in masks)+":"+"".join(f"{k:03x}" for k in sizes))
+
+          # SANDBOX
+              stage = "sources"
+              cases,factor,decode,same = sources()
+              root = Path("/tmp")
+              need(not list(root.iterdir()))
+              with tempfile.TemporaryDirectory(dir=root) as d:
+                  folder = Path(d)
+                  exe = folder/"factor"
+                  stage = "link"
+                  link(compiler,Path("/candidate/debug/libheadroom_core.rlib"),exe)
+                  digest = sha(exe)
+                  def verify():
+                      need(list(root.iterdir())==[folder] and list(folder.iterdir())==[exe])
+                      need(exe.resolve(strict=True)==exe and exe.stat().st_mode & 0o7777==0o555 and sha(exe)==digest)
+                  folder.chmod(0o555)
+                  try:
+                      stage = "layout"
+                      verify()
+                      answer = compare(exe,cases,factor,decode,same)
+                      stage = "post"
+                      verify()
+                  finally:
+                      folder.chmod(0o700)
+              need(not list(root.iterdir()))
+              inventory()
+              return answer
+
+          try:
+              code,report = probe()
+          except BaseException as exc:
+              kind = "timeout" if isinstance(exc,subprocess.TimeoutExpired) else "invalid"
+              print("stop:"+stage+":"+kind)
+              sys.exit(2)
+          print(report)
+          sys.exit(code)
+          FACTOR_PROBE
+      - name: Compare 16 synthetic renderings inside a fresh capsule
+        timeout-minutes: 33
+        run: |
+          set -euo pipefail
+          umask 022
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
+            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          rc=0
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+            /usr/bin/timeout -k 70s 1810s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$setup" 2>/dev/null <<'FACTOR_DRIVER'
+          """FACTOR046/1. Only the candidate core and a pinned stdlib reference module."""
+          import contextlib, hashlib, io, json, os, re, subprocess as sp, sys
+          from pathlib import Path
+          from types import ModuleType
+
+          WF = ".github/workflows/headroom-compat-ci.yml"
+          parent = "c72080985d9e3de6a9a1cbab352f29f6a8c28a07"
+          pre = "16fe3808627f247c2e08fe82271b6f199d41566393e9ef2a4c2f6446c57c1800"
+          stage = "identity"
+          owner = driver = None
+          pins = {
+              "factor046.py":"f7e5e2d1fd4fb4de24eefb2c35c459dd9de7fe726d11bfc96f17edcd79eb56e7",
+              "factor046.rs":"c1d64587462c45b16be9f8ba73486c04e519c46b533d4605f522e78dcfe592d7",
+              "factor046.json":"d935f2df0de746a09f7569fa2a5906b717fbd1d701b264ca53637d4fd8524464",
+              "compaction_codec.py":"fcf5ca1ae818a1d2497f5bc6a3f4e65e69b50a4de145db382840b42adeacd343",
+          }
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+
+          def module(name,data,pin):
+              need(sha(data)==pin)
+              m = ModuleType(name)
+              exec(compile(data,name,"exec"),vars(m))
+              return m
+
+          def block(lines,key,start=None,end=None):
+              a = b" "*10+(start or b": <<'"+key+b"'")
+              need(lines.count(a)==1)
+              i = lines.index(a)+1
+              part = lines[i:lines.index(b" "*10+(end or key),i)]
+              need(part and all(not l or l.startswith(b" "*10) for l in part))
+              return b"".join(l[10:]+b"\n" for l in part)
+
+          def select(data,*ranges):
+              # Zero-based half-open line pairs from the authenticated parent.
+              lines = data.splitlines(keepends=True)
+              pairs = iter(ranges)
+              return b"".join(b"".join(lines[i:j]) for i,j in zip(pairs,pairs,strict=True))
+
+          def assemble():
+              global owner,stage
+              old = sp.run(["/usr/bin/git","show",parent+":"+WF],check=True,timeout=15,
+                           stdin=sp.DEVNULL,stdout=sp.PIPE).stdout
+              need(len(old)==492771 and sha(old)==pre)
+              lines = old.split(b"\n")
+              wf = Path(WF)
+              need(wf.resolve(strict=True)==Path.cwd()/WF and wf.stat().st_size<524288)
+              local = wf.read_bytes().split(b"\n")
+              ctl = block(lines,b"XT_CONTROLLER",b'  "$GITHUB_SHA" "$setup" 2>/dev/null <<\'XT_CONTROLLER\'')
+              owner = module("owner",select(ctl,0,349),"a4eeb0c252d5df2a732884c20ac77a4e80f5529fface89287e2a0ee01e888680")
+              owner.cleanup_error = None
+              build = block(lines,b"XT_BUILD")
+              core = select(build,1,101,109,131,153,161,170,205,208,210,222,239,250,256)
+              core += b"\n"+select(build,210,213,214,215,217,222).replace(b"phase_a",b"host_seal")
+              b = module("core",core,"16e814bbe90fdd471ad4fb29cd5cce7cee3bfac200c4de4a948e6903002d538f")
+              code = b"".join(block(lines,None,b'cat '+op+b' "$RUNNER_TEMP/phase-a/image.py" <<\'PY\'',b"PY")
+                              for op in (b">",b">>"))
+              img = module("image",code,"07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df")
+              cap = select(block(lines,b"XT_CAPSULE"),1,6,9,52,126,129,130,162,163,166)
+              cap = cap.replace(b"1085",b"752").replace(b"1086",b"753").replace(b"transport,oracle):",b"transport):")
+              cap = cap.replace(b'"/xt046.py",seal,oracle',b'"/factor046.py",seal')+b"    return rc,data,seal\n"
+              box = module("box",cap,"4aec7850c6e6a30a3a2b64a456440c0f78dc067f3d4f4732266db4fb718d393c")
+              proto = block(lines,b"XT_PROBE")
+              link = select(proto,47,52,54,106).replace(b"exe,ref",b"exe").replace(b"xt046.rs",b"factor046.rs")
+              link = link.replace(b"len(raw)<=32768",b"0<len(raw)<=512").replace(b"68*1024",b"1035")
+              env = select(proto,177,187,188,192,193,204)
+              probe = block(local,b"FACTOR_PROBE").replace(b"# LINK\n",link).replace(b"# SANDBOX\n",env)
+              stage = "payloads"
+              files = {"factor046.py":probe,"factor046.rs":block(local,b"FACTOR_RS"),"factor046.json":vectors()}
+              need(all(sha(raw)==pins[k] for k,raw in files.items()))
+              return b,img,box,files
+
+          def work(roots,transport,end):
+              global stage,driver
+              roots.both()
+              root = owner.S
+              need(b.scratch==root and b.work==owner.D and b.tmp==owner.T and b.root==Path.cwd())
+              need(re.fullmatch("[a-f0-9]{40}",commit) and end==transport.end)
+              for d in ("home","bootstrap"):
+                  (root/d).mkdir(mode=0o700)
+              for name,data in files.items():
+                  with (root/name).open("xb") as f:
+                      f.write(data)
+              stage = "core"
+              driver = b
+              source = b.root/"crates/headroom-core/src"
+              need(b.sha(source/"compaction.rs")=="8879e9a96da96dc9fd13d65c46a796c1228bb5e7f84dca994369b53094e0e397")
+              need(b.sha(source/"compaction/verify.rs")=="b10d37f7acb8eff65575a2e061aefa9a4d19e791a8467f09b95482cd4a6187aa")
+              b.prepare(roots,Path(setup),commit,img,files)
+              b.host_seal(vars(img))
+              driver = None
+              roots.both()
+              stage = "reference"
+              name = "compaction_codec.py"
+              dest = root/name
+              need(not os.path.lexists(dest))
+              url = "https://raw.githubusercontent.com/headroomlabs-ai/headroom/"+b.release+"/headroom/transforms/"+name
+              rc = b.execute("/usr/bin/curl","--disable","--noproxy","*","--proto","=https","--max-redirs","0",
+                             "--fail","--silent","--connect-timeout","8","--max-time","27","--max-filesize","25382",
+                             "--write-out","%{http_code}","--output",dest,url,timeout=30)
+              need(rc==b"200" and b.sha(dest)==pins[name] and dest.stat().st_size==25382)
+              need(hashlib.sha1(b"blob 25382\0"+dest.read_bytes()).hexdigest()=="e6922c4cba0db5767384bcc7719a55c8f4aef04b")
+              stage = "inventory"
+              need(len(img.records)==748)
+              for k,pin in pins.items():
+                  need(b.sha(root/k)==pin)
+                  img.add("/"+k,root/k,"factor046")
+              need(len(img.records)==752)
+              b.product()
+              roots.both()
+              driver = box
+              rc,data,seal = box.measure(b,img,transport)
+              driver = None
+              stage = "receipt"
+              b.host_seal(vars(img))
+              need(all(img.digest(p)==img.records[n][-1] for n,p in img.members.items()))
+              entries = [img.records[n] for n in sorted(img.records) if n!="/inventory.json"]
+              need(len(entries)==752 and sha(img.encode(entries))==img.digest(root/"inventory.json")==seal)
+              status,line = factor_receipt(rc,data)
+              return status,line+" trial="+commit+" core="+b.core+" inventory="+seal+" P="+pins[name]+" vectors="+pins["factor046.json"]
+
+          def vectors():
+              def pretty(data):
+                  return json.dumps(data,ensure_ascii=False,indent=2)
+              cases = []
+              r,s = "render","proposal"
+              def add(name,old,text,proposal=None,p=r,q=r,agent=None):
+                  c = dict(id=name,old=old,render=text)
+                  if proposal:
+                      c[s] = proposal
+                  c.update(P=p,R=q,agent=agent or q)
+                  cases.append(c)
+              for name,n,p,q in (("a10",10,r,r),("a11",11,s,r),("a19",19,s,r),("a20",20,s,s),
+                                 ("quoted20",20,s,r),("quoted32",32,s,s),("cjk10",10,r,r),("cjk11",11,s,s)):
+                  v = ("\u754c" if name.startswith("cjk") else "x")*n
+                  a = "[2]{k:string}\n"+(v+"\n")*2
+                  b = '[2]{k:string} __dict:1\n@k=["'+v+'"]\n0\n0\n'
+                  if name.startswith("quoted"):
+                      a,b = json.dumps(a),json.dumps(b)
+                  add(name,pretty([dict(k=v)]*2),a,b,p,q)
+              f = 'src/a,"repeat"\r\nmodule/main.py'
+              h = "[3]{k:string,n:int,ok:bool,v:float}"
+              fields = ["1,true,-0.0","2,false,1.5","3,true,2.5"]
+              cell = pretty([dict(k=f,n=i,ok=i!=2,v=v) for i,v in enumerate((-0.0,1.5,2.5),1)])
+              add("quoted_cell",cell,h+"\n"+"".join('"'+f.replace('"','""')+'",'+u+"\n" for u in fields),
+                  h+" __dict:1\n@k="+json.dumps([f])+"\n"+"".join("0,"+u+"\n" for u in fields),s,s)
+              v = "x"*32
+              add("nullable",pretty([dict(k=v),{},dict(k=None),dict(k=""),dict(k="null")]+[dict(k=v)]*3),
+                  "[8]{k:string?}\n"+v+'\n\nnull\n""\n"null"\n'+(v+"\n")*3,
+                  '[8]{k:string?} __dict:1\n@k=["'+v+'","","null"]\n0\n\nnull\n1\n2\n0\n0\n0\n',s,s)
+              z,a,y,b = (c*20 for c in "zayb")
+              h = "[4]{z:string,a:string,step:int}"
+              pairs = [(z,y),(a,y),(z,b),(a,b)]
+              rows = [dict(z=l,a=u,step=i) for i,(l,u) in enumerate(pairs)]
+              add("order",pretty(rows),h+"\n"+"".join(f"{l},{u},{i}\n" for i,(l,u) in enumerate(pairs)),
+                  h+f' __dict:2\n@z=["{z}","{a}"]\n@a=["{y}","{b}"]\n0,0,0\n1,0,1\n0,1,2\n1,1,3\n',s,s)
+              t = cases[3]
+              add("factored",t["old"],t[s])
+              add("equals",pretty([{"k=part":v}]*2),"[2]{k=part:string}\n"+(v+"\n")*2)
+              reject = "reverted:unverified"
+              add("marker",t["old"],t[r][:-1]+" __dropped:1\n",agent=reject)
+              add("missing_lf",t["old"],t[r][:-1],agent=reject)
+              add("inflation",'[{"k":"x"}]','[1]{k:string} __dict:1\n@k=["x"]\n0\n',agent="protected:inflation")
+              rows[0] = dict(a=y,z=z,step=0)
+              controls = [
+                  dict(id="order_mismatch",base="order",old=pretty(rows),agent=reject),
+                  dict(id="type_mismatch",base="quoted_cell",old=cell.replace('"n": 1','"n": true'),agent=reject),
+                  dict(id="ordinary",base="quoted32",call="compress",mode=None,agent=r),
+                  dict(id="frozen",base="a20",frozen_message_count=1,agent="protected:frozen_prefix"),
+                  dict(id="recent",base="a20",protect_recent=5,agent="protected:recent"),
+                  dict(id="minimum",base="a20",min_tokens_to_compress=100000,agent="protected:min_tokens")]
+              scope = "Static expected bytes, not measured outputs. UTF-8 file, LF final. Each old, render and proposal is exact text."
+              return (pretty(dict(format="headroom.factor046.vectors/1",scope=scope,cases=cases,controls=controls))+"\n").encode()
+
+          def factor_receipt(rc, data):
+              """Return fixed ASCII after successful capsule exit, OOM check and teardown."""
+              import re
+              def need(ok):
+                  if not ok:
+                      raise ValueError()
+              need(type(rc) is int and rc in (0,1,2) and type(data) is bytes and len(data)<=256)
+              stop = re.fullmatch(rb"stop:(inventory|sandbox|compiler|sources|link|layout|primitive|native|frame|compare|post):(timeout|invalid)\n",data)
+              if stop:
+                  need(rc==2)
+                  return rc, "FACTOR046/1 S=unmeasured "+data[:-1].decode("ascii")
+              tag = b"FACTOR046/1:S=unmeasured:d935f2df0de746a09f7569fa2a5906b717fbd1d701b264ca53637d4fd8524464:"
+              need(data.startswith(tag) and re.fullmatch(rb"[0-9a-f]{52}:[0-9a-f]{36}\n",data[len(tag):]))
+              raw,counts = data[len(tag):-1].split(b":")
+              sizes = tuple(int(counts[k:k+3],16) for k in range(0,36,3))
+              masks = tuple(int(raw[k:k+4],16) for k in range(0,52,4))
+              p,r,d,grow,tie,pv,rv,pe,rex,rows,native,repeat,size = masks
+              need(not ((p^r)&~d or d&~(p|r) or grow&tie or (grow|tie)&~p or size&~r))
+              need(not ((p^0x07be)&~pe or (r^0x07a8)&~rex or (d^0x0016)&~(pe|rex)))
+              need(not ((pv^0x9fff | rv^0x9fff)&~rows))
+              lengths = []
+              for i,name in enumerate(("a11","a19","a20","quoted20")):
+                  bit = 2<<i
+                  a,b,c = sizes[3*i:3*i+3]
+                  need(0<min(b,c) and max(b,c)<=512 and a==(38,54,56,61)[i])
+                  need((a==b or p&bit) and (a==c or r&bit) and (b==c or d&bit))
+                  need((b>a)==bool(grow&bit) and (a==b and bool(p&bit))==bool(tie&bit))
+                  need((c>=a and bool(r&bit))==bool(size&bit))
+                  need(pe&bit or b==(46,54,55,63)[i])
+                  need(rex&bit or c==(38,54,55,61)[i])
+                  lengths.append(f"{name}={a}/{b}/{c}")
+              expected = (0x07be,0x07a8,0x0016,0x0012,0x0004,0x9fff,0x9fff,0,0,0,0,0,0)
+              need(rc==int(masks!=expected))
+              ids = ("a10 a11 a19 a20 quoted20 quoted32 cjk10 cjk11 quoted-cell nullable order "
+                     "factored equals marker missing-lf inflation").split()
+              names = "/".join(name for k,name in enumerate(ids) if d&(1<<k)) or "none"
+              n = int.bit_count
+              state = "expected-differences" if not rc else "unexpected-drift"
+              return rc," ".join(("FACTOR046/1",state,"S=unmeasured","credit=0","base=16","bytes-input/P/R",*lengths,
+                                  f"P-changed={n(p)} R-changed={n(r)} differing={n(d)} ids={names}",
+                                  f"P-valid={n(pv)} R-valid={n(rv)} P-growing={n(grow)} P-tied={n(tie)}",
+                                  f"R-nonshrink={n(size)} rows-drift={n(rows)} native-drift={n(native)}",
+                                  f"unstable={n(repeat)} masks={raw.decode('ascii')}"))
+
+          try:
+              _,commit,setup = sys.argv
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(sys.executable=="/usr/bin/python3.12")
+              with contextlib.redirect_stdout(io.StringIO()) as audit,contextlib.redirect_stderr(io.StringIO()) as noise:
+                  b,img,box,files = assemble()
+                  status,receipt = owner.guarded("measure",owner.OwnedDocker,work)
+              need(not noise.getvalue() and len(audit.getvalue())<8192)
+              need(status in (0,1,2) and len(receipt)<1200 and re.fullmatch("[A-Za-z0-9 :/=-]+",receipt))
+          except BaseException:
+              label = getattr(owner,"cleanup_error",None) or getattr(driver,"stage",stage)
+              if label not in ("identity","payloads","core","rustup","setup","candidate-fetch","candidate-build","candidate-abi",
+                               "host","closure","reference","inventory","archive","import","create","transport","post",
+                               "receipt","transport-cleanup","local-cleanup"):
+                  label = "invalid"
+              print("FACTOR046/1 S=unmeasured stop:"+label)
+              sys.exit(2)
+          print(receipt)
+          sys.exit(status)
+          FACTOR_DRIVER
+          ) || rc=$?
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test ! -e target && test ! -L target || exit 2
+          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work" "$RUNNER_TEMP/strict-core"; do
+            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          done
+          if [[ "$rc" =~ ^[012]$ && "$report" =~ ^FACTOR046/1\ [A-Za-z0-9\ :/=-]+$ ]]; then
+            printf '%s\n' "$report"
+            exit "$rc"
+          fi
+          echo 'FACTOR046/1 S=unmeasured invalid-report'
           exit 2
