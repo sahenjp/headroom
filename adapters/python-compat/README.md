@@ -228,6 +228,61 @@ Rust JSON results. Adapted from the pinned
 and [dynamic detection](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/dynamic_detector.py)
 modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
+### Select a built-in policy for one client
+
+`headroom_cache_dispatch.py` selects only the three local planners. Pass
+the provider name explicitly, not a client, endpoint or credential.
+Use **one preview instance per client and conversation**. This example
+starts with an existing `RustSession` and keeps the verified simulation
+separate from the optional cache proposal.
+
+```python
+from headroom_cache_dispatch import CacheOptimizerConfig, ClientCachePreview
+
+model = "local-estimation-v046"
+preview = ClientCachePreview("OpenAI", CacheOptimizerConfig(min_cacheable_tokens=2048))
+simulation = local.chat.completions.simulate(model=model, messages=messages)
+plan = preview.preview(simulation.messages_optimized, model=model)
+if plan is not None:
+    print(plan.metrics.cacheable_tokens)
+```
+
+- Like the pinned client, this lowercases the supplied provider name.
+  `auto_detect_provider` is a config field, not a model-name lookup.
+  The configured minimum is passed through; each planner retains its
+  own v0.46 minimum and token-counting rules.
+- A disabled policy, unknown name, audit or simulate mode returns
+  `None`. The separate preview above explicitly uses optimize mode
+  (the default for `preview`). Semantic caching is rejected. Neither
+  simulation nor compression applies a policy implicitly.
+- The preview accepts up to 2,048 plain JSON messages, depth 64, with a
+  budget of 2,097,152 nodes plus string/key characters. It snapshots its
+  config, serializes planning and partitions prefix state by model.
+  A ninth model evicts the least recently used one. Proposals never
+  change the input, simulation, request counters or provider state.
+- For direct lookup, `CacheOptimizerRegistry.get("google")` returns a
+  fresh optimizer, even if the class method was saved and called twice.
+  A **private** `registry = CacheOptimizerRegistry()` can reuse a planner
+  via `registry.get("google", config=cfg)`, where `cfg` is a local
+  `CacheConfig`, not a `CacheOptimizerConfig`. It holds up to 16 entries
+  keyed by provider and config identity. Configuration changes invalidate
+  the previous lookup. Use `cached=False` to avoid reuse. Lookup names
+  are case-sensitive; unregistered tiers fall back to the built-in.
+  There is no global instance cache or plugin registration/discovery.
+  To avoid sharing mutable state, create new registries and previews
+  rather than copying them (both copy operations raise `TypeError`).
+  Do not share a returned stateful planner across clients or threads.
+
+Run `python -IB adapters/python-compat/verify_cache_dispatch.py` in the
+pinned environment to compare configurations, lookup errors and client
+selection without a provider transport. The full `--reference` suite
+compares explicit plans after real Rust and SDK simulations. It does
+not invoke a provider's `create`. Adapted from the pinned
+[registry](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/registry.py),
+[client](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/client.py)
+and [configuration](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py)
+modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ## Independent relevance scoring (Python only)
 
 `headroom_relevance.py` is a standard-library implementation of the
@@ -548,9 +603,9 @@ cache-detector and cache-policy methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-40 have partial support (including five counter/waste APIs, six local
+42 have partial support (including five counter/waste APIs, six local
 scoring interfaces, seven hook/lifecycle exports, nine parser, cache
-and diagnostic interfaces, and nine cache-policy exports), and 42 are absent.
+and diagnostic interfaces, and eleven cache-policy exports), and 40 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

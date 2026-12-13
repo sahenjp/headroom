@@ -10,7 +10,7 @@ use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_store::ccr::CompressionStore;
 use serde_json::{value::RawValue, Value};
 
-use super::{is_protected_call, protected_name};
+use super::{is_protected_call, protected_name, successful_output};
 use crate::compress_request::{
     compress_text_with_native, CompressionSummary, RequestCompressConfig,
 };
@@ -137,8 +137,7 @@ pub(crate) fn compress_frame(
             || item["name"]
                 .as_str()
                 .is_some_and(|n| protected_name(n, config))
-            || item["is_error"] == true
-            || item["status"].as_str().is_some_and(|s| s != "completed")
+            || !successful_output(item)
         {
             continue;
         }

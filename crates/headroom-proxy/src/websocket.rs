@@ -537,7 +537,7 @@ struct Session {
 
 impl Session {
     fn remember(&mut self, call: &Value) {
-        if self.exhausted || self.native.pending_text_producer(call) {
+        if self.exhausted {
             return;
         }
         let expected = match call["type"].as_str() {
@@ -552,6 +552,14 @@ impl Session {
         };
         if id.len() > 512 || (!self.calls.contains_key(id) && self.calls.len() >= MAX_TOOL_IDS) {
             self.exhausted = true;
+            return;
+        }
+        if crate::responses::pending_producer(call) {
+            // Never authorize on an intermediate event or reuse a completed
+            // grant if its ID appears again in a new, still partial call.
+            if let Some(previous) = self.calls.get_mut(id) {
+                *previous = None;
+            }
             return;
         }
         let unnamed = matches!(expected, "function_call_output" | "custom_tool_call_output")
@@ -734,6 +742,10 @@ impl Session {
         let stripped = (!self.state.config.lossless)
             .then(|| crate::responses::strip_orphaned_web_search_calls(original))
             .flatten();
+        // Splices require the same input positions in the original frame.
+        if (flatten || stripped.is_some()) && crate::responses::has_opaque_parts(original) {
+            return None;
+        }
         let payload = stripped.as_ref().unwrap_or(original);
         let mut summary = None;
         let mut updated = None;
@@ -761,7 +773,7 @@ impl Session {
         } else if !flatten {
             return None;
         }
-        let encoded = serde_json::to_string(&frame).ok()?;
+        let encoded = crate::responses::encode_legacy(raw.as_bytes(), &frame, wrapped)?;
         (encoded.len() < raw.len()).then_some((encoded, model, summary))
     }
 

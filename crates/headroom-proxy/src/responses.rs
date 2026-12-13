@@ -5,8 +5,10 @@
 //! the shared compressor. Never reinterpret arbitrary nested JSON as text.
 
 mod native;
+mod opaque;
 pub(crate) use native::compress_frame as compress_frame_with_native;
 pub use native::{compress_native_frame, compress_native_ws_frame};
+pub(crate) use opaque::{encode_legacy, has_opaque_parts};
 
 use crate::kompress_native::Attempt;
 use std::collections::{HashMap, HashSet};
@@ -16,8 +18,8 @@ use headroom_store::ccr::CompressionStore;
 use serde_json::Value;
 
 use crate::compress_request::{
-    compress_text_with_native, is_tool_protected, CompressError, CompressOutcome,
-    CompressionSummary, RequestCompressConfig,
+    compress_text_with_native, is_tool_protected, successful_tool_item, CompressError,
+    CompressOutcome, CompressionSummary, RequestCompressConfig,
 };
 
 // Match the bare tool as well as the two MCP wrapper forms accepted by
@@ -84,6 +86,31 @@ fn protected_script(script: &str) -> bool {
     })
 }
 
+// Only objects carry a part status. Primitive siblings are opaque: never
+// rewrite them and never let one hide an adjacent structured failure.
+// A nested array is ambiguous and is not an admitted part container.
+fn successful_output(item: &Value) -> bool {
+    successful_tool_item(item)
+        && item
+            .get("output")
+            .and_then(Value::as_array)
+            .is_none_or(|parts| {
+                parts.iter().all(|part| match part {
+                    Value::Object(_) => successful_tool_item(part),
+                    Value::Array(_) => false,
+                    _ => true,
+                })
+            })
+}
+
+// A streaming partial is not a grant to compress a future output, but
+// do not poison its ID before seeing the completed producer either.
+pub(crate) fn pending_producer(call: &Value) -> bool {
+    call["status"] == "in_progress"
+        && call.get("is_error").is_none_or(|v| v == false)
+        && call.get("error").is_none_or(Value::is_null)
+}
+
 /// Shared with the WS continuation tracker. Only remember a protected
 /// call's ID; its input and result must not outlive the frame.
 pub(crate) fn is_protected_call(call: &Value, config: &RequestCompressConfig) -> bool {
@@ -96,7 +123,7 @@ pub(crate) fn is_protected_call(call: &Value, config: &RequestCompressConfig) ->
         _ => return false,
     };
     let name = call["name"].as_str().unwrap_or_default();
-    if protected_name(name, config) {
+    if !successful_tool_item(call) || protected_name(name, config) {
         return true;
     }
     // A deferred Hermes batch may mix retrievals and normal tool results.
@@ -251,8 +278,7 @@ pub(crate) fn compress_responses_with_native(
             || item["name"]
                 .as_str()
                 .is_some_and(|name| protected_name(name, config))
-            || item["is_error"] == true
-            || item["status"].as_str().is_some_and(|s| s != "completed")
+            || !successful_output(item)
         {
             continue;
         }
@@ -359,6 +385,69 @@ mod tests {
             .map(|i| format!("warning: unused variable v{i} in module_{i}"))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn release_046_error_and_status_guards_cover_producers_and_parts() {
+        let store = CompressionStore::open_memory().unwrap();
+        let cfg = RequestCompressConfig {
+            protect_recent: 0,
+            ..Default::default()
+        };
+        let prose: String = (0..90)
+            .map(|i| {
+                format!(
+                    "Record {i} describes topic {} and the fallback route for the delivery. ",
+                    i % 7
+                )
+            })
+            .collect();
+        let key = headroom_core::ccr::ccr_hash(&prose);
+        let body = json!({"input":[
+            {"type":"function_call","name":"lookup","call_id":"a","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":prose}
+        ]});
+        let protected = |v: &Value| {
+            let raw = serde_json::to_vec(v).unwrap();
+            assert!(compress_native_frame(&raw, &cfg, Some(&store)).is_none());
+            assert!(compress_native_ws_frame(&raw, &cfg, Some(&store)).is_none());
+            assert!(matches!(
+                compress_responses_body(v, &cfg, Some(&store)).unwrap(),
+                CompressOutcome::Unchanged { .. }
+            ));
+            assert!(!store.matches_original(&key, &prose));
+        };
+        for (field, value) in [
+            ("status", json!("failed")),
+            ("status", json!({"status":"completed"})),
+            ("is_error", json!(true)),
+            ("is_error", json!("false")),
+            ("error", json!({})),
+        ] {
+            for index in [0, 1] {
+                let mut denied = body.clone();
+                denied["input"][index][field] = value.clone();
+                protected(&denied);
+            }
+            let mut denied = body.clone();
+            denied["input"][1]["output"] = json!([
+                {"type":"output_text","text":prose}, {"type":"output_text","text":"uncertain"}
+            ]);
+            denied["input"][1]["output"][1][field] = value;
+            protected(&denied);
+        }
+        let mut ok = body;
+        ok["input"][0]["status"] = json!("completed");
+        ok["input"][1]["is_error"] = json!(false);
+        ok["input"][1]["error"] = Value::Null;
+        let raw = serde_json::to_vec(&ok).unwrap();
+        assert!(compress_native_frame(&raw, &cfg, Some(&store)).is_some());
+        assert!(compress_native_ws_frame(&raw, &cfg, Some(&store)).is_some());
+        assert!(matches!(
+            compress_responses_body(&ok, &cfg, Some(&store)).unwrap(),
+            CompressOutcome::Compressed { .. }
+        ));
+        assert!(store.matches_original(&key, &prose));
     }
 
     #[test]

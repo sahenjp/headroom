@@ -662,6 +662,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
+ "crc32fast",
  "futures-util",
  "headroom-core",
  "headroom-store",

@@ -729,6 +729,39 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(result.messages, baseline.messages)
         self.assertEqual(source, original)
 
+    def test_explicit_policy_dispatch_after_sdk_simulation(self):
+        from copy import deepcopy
+        import headroom
+        from headroom_cache_dispatch import ClientCachePreview
+        from headroom_rust_sdk import RustSession
+        from verify_cache_dispatch import reference_client
+        from verify_cache_policy import _snapshot
+
+        model = "local-estimation-v046"
+        for name in ("OpenAI", "Anthropic", "Google"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp, reference_client(tmp, name) as ref:
+                rust = RustSession(port=CLIENT.port)
+                plan = ClientCachePreview(name)
+                source = [{"role": "system", "content": "match this   prefix " * 260}, *messages(name == "Anthropic")]
+                original = deepcopy(source)
+                target = rust.messages if name == "Anthropic" else rust.chat.completions
+                official = ref.messages if name == "Anthropic" else ref.chat.completions
+                simulation = target.simulate(model=model, messages=source)
+                server = official.simulate(model=model, messages=deepcopy(source))
+                self.assertGreater(simulation.tokens_saved, 0)
+                self.assertEqual(simulation.messages_optimized, server.messages_optimized)
+                context = headroom.OptimizationContext(model=model, provider=name.lower(),
+                                                       query=ref._extract_query(server.messages_optimized))
+                # simulate() does not apply a policy. Compare the explicitly
+                # selected SDK optimizer after both independent simulations.
+                for _ in range(2):
+                    got = plan.preview(simulation.messages_optimized, model=model)
+                    expected = ref._cache_optimizer.optimize(deepcopy(server.messages_optimized), context)
+                    self.assertEqual(_snapshot(got), _snapshot(expected))
+                    self.assertEqual(simulation.messages_optimized, server.messages_optimized)
+                self.assertEqual(ref.get_stats()["session"], rust.get_stats()["session"])
+                self.assertEqual(source, original)
+
     def test_pinned_public_surface(self):
         import headroom
         from sdk_surface import inventory
@@ -826,12 +859,14 @@ if __name__ == "__main__":
                           PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
         from verify_analysis import AnalysisTests, PairedAnalysisTests
+        from verify_cache_dispatch import CacheDispatchTests, PairedCacheDispatchTests
         from verify_cache_policy import CachePolicyTests, PairedCachePolicyTests
         from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CacheDispatchTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CachePolicyTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
@@ -845,6 +880,7 @@ if __name__ == "__main__":
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FrameworkTests))
             if "--reference" in sys.argv:
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedAnalysisTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedCacheDispatchTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedCachePolicyTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHookTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))

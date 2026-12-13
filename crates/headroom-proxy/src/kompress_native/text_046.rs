@@ -152,12 +152,6 @@ fn valid_call(item: &Value) -> bool {
 }
 
 impl super::Native {
-    // A partial provider event is not an authorization. Until the final
-    // call arrives we may not even have its full arguments.
-    pub(crate) fn pending_text_producer(&self, call: &Value) -> bool {
-        self.engine == super::Engine::Text046 && self.responses && call["status"] == "in_progress"
-    }
-
     pub(crate) fn invalid_text_producer(&self, call: &Value) -> bool {
         self.engine == super::Engine::Text046 && self.responses && !valid_call(call)
     }
@@ -336,7 +330,7 @@ mod tests {
             let mut producer = call.clone();
             producer[key] = value;
             assert_eq!(
-                native.pending_text_producer(&producer),
+                crate::responses::pending_producer(&producer),
                 producer["status"] == "in_progress"
             );
             assert!(native.invalid_text_producer(&producer));

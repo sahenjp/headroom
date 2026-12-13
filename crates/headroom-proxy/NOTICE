@@ -60,3 +60,10 @@ src/fixed_cache_control.rs adapts the same revision's
 crates/headroom-core/src/cache_control.rs and crates/headroom-proxy/src/
 compression/anthropic.rs (Apache-2.0). Per-marker and request details
 are omitted; the warning scope and final boundary remain observable.
+
+src/bedrock/eventstream.rs and src/bedrock/eventstream_to_sse.rs adapt
+the same v0.46.0 release's parser, public types and deterministic tests
+from crates/headroom-proxy/src/bedrock/{eventstream,eventstream_to_sse}.rs
+(Apache-2.0). Changes consolidate bounds checks, check fixture lengths,
+redact exceptions, reject unsafe SSE content and omit tracing. These pure
+library helpers never start a provider or change the gateway wire format.

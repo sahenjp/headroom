@@ -1076,6 +1076,11 @@ async fn handle_responses_request(
             .then(|| crate::responses::strip_orphaned_web_search_calls(&parsed))
             .flatten()
         {
+            // Dropping items would invalidate a mixed frame's splice offsets.
+            if crate::responses::has_opaque_parts(&parsed) {
+                return forward_raw(&state, headers, original, Api::OpenAi, path, base_override)
+                    .await;
+            }
             if let Ok(bytes) = serde_json::to_vec(&stripped) {
                 parsed = stripped;
                 original = Bytes::from(bytes);
@@ -1094,8 +1099,8 @@ async fn handle_responses_request(
         .await;
         match result {
             Ok(Ok(CompressOutcome::Compressed { body, summary })) => {
-                match serde_json::to_vec(&body) {
-                    Ok(bytes) if bytes.len() < original.len() => {
+                match crate::responses::encode_legacy(&original, &body, false) {
+                    Some(bytes) if bytes.len() < original.len() => {
                         (Bytes::from(bytes), Some(summary))
                     }
                     _ => (original, None),

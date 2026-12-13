@@ -5,6 +5,15 @@
 //! Wire contracts: headroomlabs-ai/headroom af9f752, proxy/handlers/bedrock.py,
 //! providers/proxy_routes.py and tests/test_bedrock_model_discovery.py.
 
+/// Pure frame and negotiation helpers. No effect on any proxy route.
+pub mod eventstream;
+pub mod eventstream_to_sse;
+pub use eventstream::{
+    parse as parse_eventstream, CrcValidation, EventStreamMessage, EventStreamParser, HeaderValue,
+    MessageBuilder, ParseError,
+};
+pub use eventstream_to_sse::{translate_message, OutputMode, TranslateError, TranslateOutcome};
+
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
