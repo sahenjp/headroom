@@ -1,0 +1,75 @@
+name: Headroom workspace checks
+
+on:
+  push:
+    branches: ["uhen/headroom-compat-ci"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: headroom-compat-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workspace:
+    name: Rust ${{ matrix.rust }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - rust: "1.89.0"
+            compiler: "29483883eed69d5fb4db01964cdf2af4d86e9cb2"
+          - rust: "1.100.1"
+            compiler: "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify pinned compiler and fetch locked dependencies
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          rustc -Vv | grep -Fx "commit-hash: $COMPILER"
+          rustc -Vv | grep -Fx "release: $RUSTUP_TOOLCHAIN"
+          cargo -V
+          cargo fetch --locked
+      - name: Build the CLI and offline examples
+        run: |
+          cargo build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
+          cargo build --locked --offline -p headroom-core --lib --example verify_046 --example sdk_046
+          sha256sum Cargo.lock target/debug/headroom target/debug/examples/{headroom-proxy,verify_046,sdk_046}
+      - name: Test locked workspace
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+          HF_HUB_OFFLINE: "1"
+          HEADROOM_OFFLINE: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --offline --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/headroom-tests.log"
+      - name: Record workspace evidence
+        if: always()
+        run: |
+          {
+            printf 'Rust %s on %s\n\n' "$RUSTUP_TOOLCHAIN" "$GITHUB_SHA"
+            echo 'Workspace tests only. This does not establish full upstream compatibility.'
+            if [[ -s "$RUNNER_TEMP/headroom-tests.log" ]]; then
+              awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
