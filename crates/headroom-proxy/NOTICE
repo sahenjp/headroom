@@ -72,3 +72,9 @@ from crates/headroom-proxy/src/bedrock/{eventstream,eventstream_to_sse}.rs
 (Apache-2.0). Changes consolidate bounds checks, check fixture lengths,
 redact exceptions, reject unsafe SSE content and omit tracing. These pure
 library helpers never start a provider or change the gateway wire format.
+
+src/gemini_batch/wire_046/sample.rs adapts the same revision's
+crates/headroom-core/src/transforms/adaptive_sizer.rs and smart_crusher/
+{crushers,error_keywords,stats_math}.rs (Apache-2.0). Changes specialize
+the string selector to the bounded batch profile and reuse this workspace's
+zlib backend. Similarity fingerprints never authorize content retrieval.

@@ -49,14 +49,14 @@ jobs:
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "d1c309de3ee90d7a353164695a40b08160bd6326"
+          test "$source_tree" = "0702c9710f13b9f2c6e80aa307317dccd3f064ee"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
-          75984ba21e88d9cfd5bb0529c80d83707a371f691bde77cc2c75f7b22a54deec  Cargo.lock
+          be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
-          99a1bf1efe1f36d6abaca27aec2496028ecaace5dc1afd96a97ba3942fdae525  .github/ci/verify_text_crusher_bridge_046.py
+          12d9a25dec7dba329a456547cd0fd10d35b784dd56a0852f78dbf29535e57bf9  .github/ci/verify_text_crusher_bridge_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -112,8 +112,8 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "d1c309de3ee90d7a353164695a40b08160bd6326"
-          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "75984ba21e88d9cfd5bb0529c80d83707a371f691bde77cc2c75f7b22a54deec"
+          test "$source_tree" = "0702c9710f13b9f2c6e80aa307317dccd3f064ee"
+          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
           """Offline loopback-only verification for the isolated Bedrock CI trial."""
@@ -139,7 +139,7 @@ jobs:
               "messages::tests::invoke_json::cli_first_frame_before_corrupt_tail_and_binary_identity",
           }
           LOCK = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
-          WORKSPACE_LOCK = "75984ba21e88d9cfd5bb0529c80d83707a371f691bde77cc2c75f7b22a54deec"
+          WORKSPACE_LOCK = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
 
 
           def require(ok, label):
@@ -294,7 +294,7 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' '4492270c01009ad0277a19b8dd5460d10ce6c4679ba251fc061b877f1dedb02f' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' 'c41deb34c68ed93b04c2be0d9e712ab740a365238c5bc0830cf709b7d5d8e487' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
@@ -331,7 +331,7 @@ jobs:
             cargo build --locked --offline --lib --manifest-path "$manifest" \
             --target-dir "$work/target" --message-format=json-render-diagnostics > "$work/text.jsonl"
           git diff --quiet HEAD --
-          printf '%s  %s\n' '4492270c01009ad0277a19b8dd5460d10ce6c4679ba251fc061b877f1dedb02f' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' 'c41deb34c68ed93b04c2be0d9e712ab740a365238c5bc0830cf709b7d5d8e487' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json

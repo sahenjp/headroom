@@ -719,3 +719,72 @@ async fn two_switch_default_is_one_round_and_does_not_relabel_model_history() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn resampling_never_admits_new_rows_and_replays_only_the_bound_original() {
+    let _settings = SETTINGS.lock().await;
+    let (mut row, _, compact) = fixture();
+    let source: Vec<String> = serde_json::from_str(&compact).unwrap();
+    let (base, provider, server) = start_mock("{}").await;
+    configure(&base, "1");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    let mut mixed = json!(source);
+    mixed[80] = json!(123);
+    let events: Vec<_> = source.iter().map(|s| format!("REJECTED {s}")).collect();
+    let mut untouched = vec![
+        serde_json::to_string_pretty(&vec![source[0].clone(); 85]).unwrap(),
+        serde_json::to_string_pretty(&events).unwrap(),
+        mixed.to_string(),
+        r#"[1,2,3]"#.into(),
+    ];
+    for n in [13, 14] {
+        untouched.push(serde_json::to_string_pretty(&source[..n]).unwrap());
+        untouched.push(serde_json::to_string(&source[..n]).unwrap());
+    }
+    untouched.push(serde_json::to_string(&source[..15]).unwrap());
+    for text in untouched {
+        let canonical = serde_json::from_str::<Value>(&text).unwrap().to_string();
+        let wire = status(&ccr_hash12(&canonical)).to_string();
+        provider.lock().unwrap().result = wire.clone();
+        row["request"]["contents"][0]["parts"][0]["text"] = json!(text);
+        let original = create(json!([row]));
+        assert_eq!(app.create(&original).await, ACCEPTED);
+        let calls = take(&provider);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].data.as_ref(), original.as_bytes());
+        verify_passthrough(app.poll(), &wire, &provider).await;
+    }
+
+    let original = serde_json::to_string_pretty(&source[..36]).unwrap();
+    let compact = serde_json::to_string(&source[..36]).unwrap();
+    let label = ccr_hash12(&compact);
+    provider.lock().unwrap().result = status(&label).to_string();
+    row["request"]["contents"][0]["parts"][0]["text"] = json!(original);
+    assert_eq!(app.create(&create(json!([row]))).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    let request = &sent["batch"]["input_config"]["requests"]["requests"][0]["request"];
+    let text = request["contents"][0]["parts"][0]["text"].as_str().unwrap();
+    let view: Vec<String> = serde_json::from_str(text).unwrap();
+    let mut expected: Vec<String> = [0usize, 1, 2, 3, 5, 10, 15, 20, 25, 30, 34, 35]
+        .into_iter()
+        .map(|i| source[i].clone())
+        .collect();
+    expected.push(headroom_core::ccr::scalar_sentinel(24, &label, 24));
+    assert_eq!(view, expected);
+    for _ in 0..2 {
+        assert!(start_poll(&app).await.unwrap().contains("Restored."));
+    }
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].method, Method::GET);
+    assert_eq!(calls[1].method, Method::POST);
+    assert_eq!(calls[2].method, Method::GET);
+    let replay: Value = serde_json::from_slice(&calls[1].data).unwrap();
+    assert_eq!(replay["contents"][0]["parts"][0]["text"], original);
+    assert_eq!(
+        replay["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"hash":label,"original_content":compact,"original_item_count":0})
+    );
+    server.abort();
+}
