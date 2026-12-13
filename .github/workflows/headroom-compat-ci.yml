@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == '2f9bc701272c03842fcff0bf52deee2b09cdd82d' &&
-            github.event.head_commit.message == 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f') }}
+      ${{ !(github.event.before == 'd763ecd597cf738173614d166c91b8cc30ff101d' &&
+            github.event.head_commit.message == 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1356,8 +1356,8 @@ jobs:
   phase-b:
     name: Rust 1.100.1 / frozen 30-row measurement (strict exit; not release)
     if: >-
-      github.event.before == '2f9bc701272c03842fcff0bf52deee2b09cdd82d' &&
-      github.event.head_commit.message == 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f'
+      github.event.before == 'd763ecd597cf738173614d166c91b8cc30ff101d' &&
+      github.event.head_commit.message == 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B metadata diagnosis 7c4cc479 2f9bc701 34be2c9f'
-          parent=2f9bc701272c03842fcff0bf52deee2b09cdd82d
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179'
+          parent=d763ecd597cf738173614d166c91b8cc30ff101d
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = dffceffde0a017af514f28934481843b71990dad
+          test "$(git rev-parse "$parent^{tree}")" = ea323ed00affbd609ef07accd7307ec0a05e0277
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a4d7058b9f2fac54ee708b92b84d9cd3cb593186d890aa77fb8833d1e0b774b5
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = ce4118a3a62be01ba6b1618b390fa46e8d424a47158a2b31cd1f12aae9ebfa61
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -2174,7 +2174,7 @@ jobs:
               "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
               "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
               "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
-              "launch.py": "094489dc388e3e4fb8a8b7036ea35d6cb619508d2983df201b3703e6016d59e4",
+              "launch.py": "914342f916d03ca4d6de4541b8f42a588bb0957e6dece8568dd5fdeb2e0dd4ae",
               "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
           }
           stage = "inputs"
@@ -3268,7 +3268,10 @@ jobs:
               if not all(isinstance(t,str) for t in got):
                   return deny(w,"tag-format")
               th = digest("\n".join(got).encode("utf-8","surrogatepass"))
-              if not set(got)<=tags:
+              if wheel in PAIRED:
+                  if not measured_pair(filename,kver,label,wheel,digest(raw[r]),digest(raw[w]),msg,tags):
+                      return deny(w,"tag-mismatch",th)
+              elif not set(got)<=tags:
                   # Distinct diagnostic only: exact single compressed filename spelling.
                   if got==["-".join(fn[-3:])]:
                       return deny(w,"tag-compressed",th)
@@ -3316,6 +3319,7 @@ jobs:
               need(len(plan)==81)
               scan_schemes(plan)
               check_scripts(plan)
+              need(len(PAIRED)==3 and set(PAIRED)<={h for _,h,_ in plan.values()})
               # Descriptor and script gates passed. Only the three exact .dist-info
               # members are read here; any denial aborts before the original installer.
               issues = []
@@ -3434,7 +3438,11 @@ jobs:
                           need(one(w,"Wheel-Version")=="1.0")
                           need(one(w,"Root-Is-Purelib").lower() in (("true",) if label=="extras" else ("true","false")))
                           tags = {"-".join(t) for t in product(*(v.split(".") for v in fn[-3:]))}
-                          need(w.get_all("Tag") and set(w.get_all("Tag"))<=tags)
+                          if wheel in PAIRED:
+                              need(measured_pair(p.name,kver,label,wheel,installed[dest/record],
+                                                 installed[dest/dist/"WHEEL"],w,tags))
+                          else:
+                              need(w.get_all("Tag") and set(w.get_all("Tag"))<=tags)
                           need(label!="extras" or tags=={"py3-none-any"})
                           actual[record] = ["",""]
                           mark("record",wheel,record)
@@ -3529,6 +3537,32 @@ jobs:
           '''
               quiet(py,"-IB","-c",check,json.dumps(versions),ref)
               return py,extra
+
+          # Three sealed archives in run 49167872608 use the complete filename tag in one
+          # WHEEL header. Interpret this pair only; never edit the archive or installed bytes.
+          PAIRED = {
+              "808527f2407f58a76c916d6aa15d58692a4a019fdf8d4c32ac7ff303b7d7af09":
+                  ("fastuuid","0.14.0","80051eb0ad14e95730478ef88b12ab144a6cb26a3d5250a3c863956fb0f3af58"),
+              "4321e8a3d868919bcb1abb1db550d41f2b5b326f72df29e53b2df8b006eb9403":
+                  ("jiter","0.12.0","a4bcad70293e31aab99ec2a2f821da0c222c92e5f6d60d109bfc52d369a5015f"),
+              "eceb81a8d74f9267ef4081e246ffd6d129da5d87e37a77c9bde550cb04870c1c":
+                  ("pydantic-core","2.41.5","860e4fe060906bb49907cd9db48437f8e8b0564fccc7383417bd9cf4b85e9e76"),
+          }
+          def measured_pair(filename,kver,label,wheel,record_sha,wheel_sha,msg,tags):
+              if wheel not in PAIRED:
+                  return False
+              name,version,record = PAIRED[wheel]
+              flat = "cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64"
+              stem = name.replace("-","_")+"-"+version+"-"
+              if (label!="base" or kver!=(name,version) or filename!=stem+flat+".whl" or
+                      record_sha!=record or wheel_sha!="0144bbb47381bd68356c3b0f7078358f73ffacac6a79b11d791fbe9481879322" or
+                      msg.get_all("Wheel-Version")!=["1.0"] or msg.get_all("Root-Is-Purelib")!=["false"] or
+                      msg.get_all("Generator")!=["maturin (1.9.6)"] or msg.get_all("Tag")!=[flat]):
+                  return False
+              tag, = msg.get_all("Tag")
+              interpreter,abi,platform = tag.split("-")
+              aliases = {interpreter+"-"+abi+"-"+s for s in platform.split(".")}
+              return aliases==tags=={"cp312-cp312-manylinux_2_17_x86_64","cp312-cp312-manylinux2014_x86_64"}
 
           def snapshot():
               total = 0
@@ -3861,10 +3895,10 @@ jobs:
             sha256sum --check --strict <<'SHA'
           07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
-          cfac09013d124c57324241570d9de8c287e477338c1387c8521bf4a9db065773  main.py
+          98ddf1c073d828e354fae057e184ca66743e5463b9ae42cab17fd8cb20b01486  main.py
           da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468  wheels.py
           d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b  proxy.py
-          094489dc388e3e4fb8a8b7036ea35d6cb619508d2983df201b3703e6016d59e4  launch.py
+          914342f916d03ca4d6de4541b8f42a588bb0957e6dece8568dd5fdeb2e0dd4ae  launch.py
           736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6  sanitizer.py
           SHA
           )
