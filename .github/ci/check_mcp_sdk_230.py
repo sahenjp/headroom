@@ -22,7 +22,7 @@ def clean():
         return 2
     verify(set(data) == {"sdk","binary","records","synthetic","rows"})
     verify(data["sdk"] == "2.3.0" and data["synthetic"] is True)
-    verify(data["binary"] == "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10")
+    verify(data["binary"] == "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663")
     records = data["records"]
     verify(set(records) == {"mcp","mcp-types"} and all(re.fullmatch(r"[0-9a-f]{64}",v) for v in records.values()))
     rows = data["rows"]

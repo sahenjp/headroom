@@ -32,7 +32,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: never
       PRODUCT_TREE: "7c4cc47968be0899e09c9b29914c6e859592b80b"
-      RUNTIME_TREE: "9df65108e1d2cc93328747d15ec927c45e8e480c"
+      RUNTIME_TREE: "7c4cc47968be0899e09c9b29914c6e859592b80b"
     defaults:
       run:
         shell: bash
@@ -73,9 +73,7 @@ jobs:
           git diff --quiet HEAD --
           test "$PRODUCT_TREE" = "$source_tree"
           echo "source_tree=$source_tree"
-          if [[ "$PRODUCT_TREE" != "$RUNTIME_TREE" ]]; then
-            echo "Calibration only. Historical pricing and MCP SDK 2.3.0 are pinned to a prior CLI and not tested in this run."
-          fi
+          test "$RUNTIME_TREE" = "$source_tree"
           sha256sum --check --strict <<'SHA256'
           85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
@@ -85,11 +83,11 @@ jobs:
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
           4c73affb009470ff70e85ba425d87a14bb70eed21830c4084237caf83ee97106  .github/ci/verify_pricing_046.py
-          d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
+          d6366c03c1a395ec296470d1f084f60967e327af1535bc03cab147f1c7eee133  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8  .github/ci/run_mcp_sdk_230.py
-          eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
+          bd24df9460a90c95d822ac9266191cda3ff1a8a9aadbc7271a607d9da74ac215  .github/ci/run_mcp_sdk_230.py
+          4f11dd904fa80133e53f2091ef116f6e89a33a165d3efa08843bd4350d854fd9  .github/ci/verify_mcp_sdk_230.py
           078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91  .github/ci/icu046.rs
           6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9  .github/ci/icu046.toml
           5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b  .github/ci/verify_icu046.py
@@ -924,7 +922,28 @@ jobs:
             64d70561e911eae65e87b7532b8942c4ae2cc030 a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5
           (
             cd "$work/baseline"
-            cargo build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
+            toolbin="$(dirname "$(realpath -e "$(rustup which rustc)")")"
+            test "$(realpath -e "$(rustup which cargo)")" = "$toolbin/cargo"
+            cache="$RUNNER_TEMP/meter-baseline-046"
+            mkdir -m 0700 "$cache" "$cache/home" "$cache/cargo-home"
+            test "$(realpath -e "$cache")" = "$cache"
+            clean=(env -i HOME="$cache/home" CARGO_HOME="$cache/cargo-home"
+                   PATH="$toolbin:/usr/bin:/bin" LANG=C.UTF-8 CARGO_INCREMENTAL=0
+                   CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never)
+            "${clean[@]}" "$toolbin/rustc" -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            "${clean[@]}" "$toolbin/cargo" -Vv | grep -Fx "commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750"
+            baseline_guard() {
+              test "$(realpath -e Cargo.toml)" = "$PWD/Cargo.toml"
+              test "$(realpath -e Cargo.lock)" = "$PWD/Cargo.lock"
+              printf '%s  %s\n' e3ad3a77f7ca3d4e8156844073edae9021df5da17ea9b00e5d244bdc33b5746a Cargo.toml \
+                4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0 Cargo.lock | sha256sum --check --strict
+            }
+            baseline_guard
+            "${clean[@]}" /usr/bin/timeout -k 10s 300s "$toolbin/cargo" fetch --locked --manifest-path "$PWD/Cargo.toml"
+            baseline_guard
+            "${clean[@]}" "$toolbin/cargo" build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
+            baseline_guard
+            sha256sum target/debug/headroom
           )
           (
             cd "$work/reference"
@@ -954,7 +973,7 @@ jobs:
           candidate = work.parent / "headroom-ci/headroom"
           clients = {
               "baseline": (baseline, "f4029626b50458ef2b5c8050d001509249a6c1c4d602f31dc3ae282ddb8fa5f1"),
-              "candidate": (candidate, "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10"),
+              "candidate": (candidate, "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"),
           }
           for path, pin in [*clients.values(), (reference, ref_sha)]:
               require(helper["regular"](path, work.parent) and digest(path) == pin, "Binary pin mismatch")
@@ -1047,11 +1066,11 @@ jobs:
           git diff --quiet HEAD --
           setup="$RUNNER_TEMP/mcp-sdk-230"
           sha256sum --check --strict --status <<'SHA256'
-          d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
+          d6366c03c1a395ec296470d1f084f60967e327af1535bc03cab147f1c7eee133  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8  .github/ci/run_mcp_sdk_230.py
-          eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
+          bd24df9460a90c95d822ac9266191cda3ff1a8a9aadbc7271a607d9da74ac215  .github/ci/run_mcp_sdk_230.py
+          4f11dd904fa80133e53f2091ef116f6e89a33a165d3efa08843bd4350d854fd9  .github/ci/verify_mcp_sdk_230.py
           SHA256
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3.12 -IBS - <<'PY'
           from pathlib import Path
@@ -1081,7 +1100,7 @@ jobs:
           setup="$RUNNER_TEMP/mcp-sdk-230"
           printf '%s  %s\n' 213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179 \
             "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict --status
-          printf '%s  %s\n' 071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8 \
+          printf '%s  %s\n' bd24df9460a90c95d822ac9266191cda3ff1a8a9aadbc7271a607d9da74ac215 \
             .github/ci/run_mcp_sdk_230.py | sha256sum --check --strict --status
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/timeout 440s /usr/bin/python3.12 -IBS .github/ci/run_mcp_sdk_230.py \

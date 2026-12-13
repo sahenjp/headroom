@@ -11,7 +11,7 @@ HOST = "127.0.0.1"
 BIN = Path("/bin/headroom")
 SDK = Path("/sdk")
 LOCK = Path("/checks/mcp_sdk_230.lock")
-EXE = "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10"
+EXE = "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"
 LOCK_SHA = "a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2"
 PEERS = (
     dict(hash="0123456789ab", original_content="fixture 雪\n", original_tokens=17,

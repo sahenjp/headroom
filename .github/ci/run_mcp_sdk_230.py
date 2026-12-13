@@ -6,13 +6,13 @@ import importlib.util, io, re, runpy, subprocess, sys, tarfile
 
 FILES = {
     "mcp_sdk_230.lock": "a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2",
-    "verify_mcp_sdk_230.py": "eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78",
-    "check_mcp_sdk_230.py": "d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9",
+    "verify_mcp_sdk_230.py": "4f11dd904fa80133e53f2091ef116f6e89a33a165d3efa08843bd4350d854fd9",
+    "check_mcp_sdk_230.py": "d6366c03c1a395ec296470d1f084f60967e327af1535bc03cab147f1c7eee133",
     "prepare_mcp_sdk_230.py": "c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03",
 }
-CLI = "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10"
-TREE = "9df65108e1d2cc93328747d15ec927c45e8e480c"
-HELPER = "70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a"
+CLI = "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"
+TREE = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+HELPER = "213e65448b5886a70865a96b10c6a911202fce973c20b1bc99df7a27c4a05179"
 stage = "pins"
 preparer = None
 def require(ok):
@@ -120,8 +120,8 @@ def main():
     require(identity.read_text(encoding="ascii").splitlines() == [
         "commit="+trial,"source_tree="+TREE,"rust=1.100.1",
         "compiler=20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
-        "lock_sha256=4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0",
-        CLI+"  headroom","35a0ff9537c6b6965e0b904a3fa1d58ee7e471a9b0c5f5fc59bb03bcd3b09b61  headroom-proxy"])
+        "lock_sha256=85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251",
+        CLI+"  headroom","fd55a6eb459eaab52cfdcb05991ae355c6ba9fa8a1d97dba610e397e8297378e  headroom-proxy"])
     stage = "verify"
     # No site initialization or path hooks. Use an existing runner metadata parser only.
     for base in ("/usr/lib/python3/dist-packages","/usr/local/lib/python3.12/dist-packages"):
