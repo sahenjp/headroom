@@ -222,9 +222,12 @@ class CacheAligner:
         return max(0.0, 100.0 - 10 * _volatile(messages).total())
 
     def apply(self, messages: list[dict[str, Any]], tokenizer: Tokenizer, **kwargs: Any) -> TransformResult:
+        return self._measure(messages, tokenizer, kwargs.get("frozen_message_count", 0), log=True)
+
+    def _measure(self, messages, tokenizer, frozen, *, log):
         before = tokenizer.count_messages(messages)
         detached = deepcopy(messages)
-        frozen = max(0, kwargs.get("frozen_message_count", 0))
+        frozen = max(0, frozen)
         findings = _volatile(detached[frozen:])
         warnings = []
         if findings:
@@ -232,7 +235,8 @@ class CacheAligner:
             warnings.append(f"CacheAligner: detected volatile content in system prompt ({counts}); "
                             "cache prefix unstable. Move dynamic values out of the system prompt "
                             "to recover cache hits.")
-            logging.getLogger(__name__).warning(warnings[0])
+            if log:
+                logging.getLogger(__name__).warning(warnings[0])
 
         # The detector's hash covers all system text on the first turn,
         # and the frozen transcript plus any trailing systems on later turns.

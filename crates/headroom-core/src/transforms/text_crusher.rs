@@ -29,7 +29,7 @@ const SALIENCE_LENGTH_BASIS: f64 = 200.0;
 /// Configuration for [`TextCrusher`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextCrusherConfig {
-    /// Target fraction to keep (non-CJK: UTF-8 bytes, clamped to 0.05–1.0).
+    /// Target keep fraction, clamped to 0.05–1.0 (non-CJK: UTF-8 bytes).
     pub target_ratio: f64,
     /// Weight of segment recency (later segments score higher).
     pub w_recency: f64,
@@ -163,7 +163,7 @@ impl TextCrusher {
 
         let target = target_ratio
             .unwrap_or(self.config.target_ratio)
-            .clamp(0.0, 1.0);
+            .clamp(0.05, 1.0);
         let target_chars = target * total_chars as f64;
         let shingles: Vec<HashSet<String>> = docs.iter().map(|d| word_shingles(d)).collect();
 
@@ -477,6 +477,48 @@ mod tests {
         );
         assert_eq!(dense.compressed, content);
         assert_eq!(result.compressed, content);
+    }
+
+    #[test]
+    fn dense_ratio_floor_applies_to_call_and_config() {
+        let text: String = (0..40)
+            .map(|i| format!("出荷番号{i:02}の荷物を倉庫で確認しました。"))
+            .collect();
+        let floor = crusher().compress(&text, "", Some(0.05));
+        assert_eq!(
+            floor.compressed,
+            "出荷番号38の荷物を倉庫で確認しました。\n出荷番号39の荷物を倉庫で確認しました。"
+        );
+        assert_eq!((floor.kept_segments, floor.total_segments), (2, 40));
+        let ordinary = crusher().compress(&text, "", None);
+        assert_eq!(ordinary.kept_segments, 20);
+        for ratio in [-0.1, 0.0, 0.001, 0.049] {
+            let configured = TextCrusher::new(TextCrusherConfig {
+                target_ratio: ratio,
+                ..Default::default()
+            });
+            assert_eq!(crusher().compress(&text, "", Some(ratio)), floor);
+            assert_eq!(configured.compress(&text, "", None), floor);
+            assert_eq!(configured.compress(&text, "", Some(0.5)), ordinary);
+        }
+    }
+
+    #[test]
+    fn dense_ratio_floor_preserves_refusals() {
+        let text = "東京で出荷記録を確認しました。".repeat(12);
+        for (input, ratio) in [
+            (text.clone(), f64::NAN),
+            (text.clone(), f64::INFINITY),
+            (text.clone(), f64::NEG_INFINITY),
+            (format!("{text}<<ccr:0123456789ab>>"), 0.0),
+            (format!("{text}Retrieve full diff: hash=0123456789ab"), -0.1),
+        ] {
+            let out = crusher().compress(&input, "", Some(ratio));
+            assert_eq!(out.compressed, input);
+            assert_eq!((out.kept_segments, out.total_segments), (0, 0));
+            assert_eq!(out.original_tokens, out.compressed_tokens);
+            assert_eq!(out.compression_ratio, 1.0);
+        }
     }
 
     #[test]

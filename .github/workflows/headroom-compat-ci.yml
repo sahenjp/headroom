@@ -47,10 +47,11 @@ jobs:
           test "$(git ls-tree -r --name-only HEAD -- .github)" = "$(printf '%s\n' \
             .github/ci/text_crusher_bridge_046.rs \
             .github/ci/verify_bedrock_startup.py \
+            .github/ci/verify_mcp_retrieve.py \
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "0ddf79d0ff58ebe19f70ca57b724736ef07f5557"
+          test "$source_tree" = "73aba447b573bcaf44725278bc65d61f9f4e8178"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
@@ -59,6 +60,7 @@ jobs:
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
           c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
+          91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -102,7 +104,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --offline --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/headroom-tests.log"
-      - name: Test Bedrock, signer startup and standard SDK on isolated loopback
+      - name: Test Bedrock, signer startup, standard SDK and MCP retrieve on isolated loopback
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
         run: |
@@ -114,7 +116,7 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "0ddf79d0ff58ebe19f70ca57b724736ef07f5557"
+          test "$source_tree" = "73aba447b573bcaf44725278bc65d61f9f4e8178"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
@@ -247,6 +249,11 @@ jobs:
                       "3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca",
                       "Unexpected startup harness")
               files["checks/startup.py"] = script
+              retrieve = project / ".github/ci/verify_mcp_retrieve.py"
+              require(retrieve.resolve(strict=True) == retrieve and digest(retrieve) ==
+                      "91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1",
+                      "Unexpected MCP harness")
+              files["checks/retrieve.py"] = retrieve
               names = subprocess.check_output(["git", "ls-files", "--", "adapters/python-compat/*.py"],
                                               text=True).splitlines()
               for name in names:
@@ -271,10 +278,37 @@ jobs:
               names = re.findall(r"^test_\w+ \(([\w.]+)\) \.\.\. ", sdk.stderr, re.M)
               sha = hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("ascii")).hexdigest()
               print("Python SDK standard tests:", len(names), "name digest:", sha)
-              require(sdk.returncode == 0 and len(names) == len(set(names)) == 41
-                      and re.search(r"^Ran 41 tests in [0-9.]+s\n\nOK\n\Z", sdk.stderr, re.M)
-                      and sha == "2700323ffaf6a05bdc25de2a8b3d84f4ee97d7d03c5a5c4c0c464e8fde9b96fc",
+              added = {
+                  "verify_pipeline.PipelineTests.test_exact_lexemes_protection_and_detachment",
+                  "verify_pipeline.PipelineTests.test_no_defaults_providers_callbacks_or_foreign_records",
+                  "verify_pipeline.PipelineTests.test_per_call_opt_in_and_configuration_snapshot",
+                  "verify_pipeline.PipelineTests.test_skip_ambiguous_unsafe_or_unprofitable_data",
+              }
+              previous = sorted(set(names) - added)
+              old_sha = hashlib.sha256(("\n".join(previous) + "\n").encode("ascii")).hexdigest()
+              require(sdk.returncode == 0 and len(names) == len(set(names)) == 45
+                      and len(previous) == 41 and added <= set(names)
+                      and old_sha == "2700323ffaf6a05bdc25de2a8b3d84f4ee97d7d03c5a5c4c0c464e8fde9b96fc"
+                      and re.search(r"^Ran 45 tests in [0-9.]+s\n\nOK\n\Z", sdk.stderr, re.M)
+                      and sha == "fe11b4fae835c26e4d9f675eafa9c0794d001b2e041bbc5514d755d2128ea419",
                       "Missing or failed standard SDK tests")
+
+
+          def verify_mcp(prefix, python, env, cli_sha):
+              result = subprocess.run([*prefix, python, "-IBS", "/checks/retrieve.py",
+                                       "/bin/headroom", "--sha256", cli_sha, "--expect", "new"],
+                                      env=env, text=True, capture_output=True, timeout=65)
+              expected = {
+                  "expected_profile": "new", "binary_sha256": cli_sha,
+                  "fixture_sha256": "9a2f48a22b855fd8905d7d4e20de218b7017742b013a1c81d186bb8ecbe495e0",
+                  "output_sha256": "c95e69947606ce62c408cfbbe097f8523516b45ba91ee13cf8180c3144f8c9f6",
+                  "responses": 19, "single_get_per_case": True, "metadata_delta_cases": 6,
+                  "unchanged_controls": 13, "synthetic": True,
+              }
+              require(result.returncode == 0 and not result.stderr and
+                      result.stdout == json.dumps(expected, sort_keys=True) + "\n",
+                      "MCP retrieve fixture comparison failed")
+              print(result.stdout, end="")
 
 
           def main():
@@ -368,12 +402,13 @@ jobs:
                           and names_sha == "5ac7def2f61deab293f068806531a42c6127cdcccdc97f692bbd4ecd619e9195",
                           "Missing or failed expected tests")
                   verify_adapters([*prefix, image], python, env)
+                  verify_mcp([*prefix, image], python, env, hashes["headroom"])
 
 
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' '5e43c44c5d445c68b4f30195e6907fd3105977f519ff8d72f710dd626506feb8' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
@@ -430,7 +465,7 @@ jobs:
           done
           git diff --quiet HEAD --
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
-          printf '%s  %s\n' '5e43c44c5d445c68b4f30195e6907fd3105977f519ff8d72f710dd626506feb8' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" "$RUSTUP_TOOLCHAIN" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json
