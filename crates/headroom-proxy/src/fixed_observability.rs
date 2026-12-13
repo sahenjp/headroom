@@ -378,7 +378,7 @@ fn lane(method: &Method, path: &str) -> Option<Lane> {
     })
 }
 
-// Exact-match subset, USD per million tokens [input, output, read, write].
+// Reviewed cards, USD per million tokens [input, output, read, write].
 // Not live prices. v0.46.0 crates/headroom-proxy/data/model_prices_and_context_window.json
 // SHA256 7af81eb522eb30e121964c1b6e540a4b04a8c4faffe309f92df8fa3556af9147.
 // Do not guess unknown prices, or retain a client-controlled model string.
@@ -389,6 +389,7 @@ const CARDS: &[(&str, [f64; 4])] = &[
     ("claude-opus-4-6", [5., 25., 0.5, 6.25]),
     ("claude-haiku-4-5", [1., 5., 0.1, 1.25]),
     ("claude-haiku-4-5-20251001", [1., 5., 0.1, 1.25]),
+    ("claude-haiku-5-5", [0.1, 0.5, 0.01, 0.125]),
     ("gpt-4o", [2.5, 10., 1.25, 2.5]),
     ("gpt-4o-mini", [0.15, 0.60, 0.075, 0.15]),
     ("gpt-5", [1.25, 10., 0.125, 1.25]),
@@ -408,12 +409,32 @@ impl RequestModel {
 }
 
 fn known_model(model: &str) -> &'static str {
+    let model = model.trim();
+    // Only canonical IDs may be persisted. The pinned catalog has no distinct
+    // OpenAI route or numeric-revision cards for these GPT IDs. Never strip
+    // arbitrary providers, nested routes or textual billing tiers.
+    let (key, routed) = match model.split_once('/') {
+        None => (model, false),
+        Some((provider, tail)) if provider.eq_ignore_ascii_case("openai") && model.len() <= 120 => {
+            let key = match tail.rsplit_once(':') {
+                Some((bare, rev)) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => {
+                    bare
+                }
+                _ => tail,
+            };
+            (key, true)
+        }
+        Some(_) => return "unknown",
+    };
     CARDS
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(model.trim()))
+        .find(|(name, _)| (!routed || name.starts_with("gpt-")) && name.eq_ignore_ascii_case(key))
         .map_or("unknown", |c| c.0)
 }
 fn prices(model: &str, total: u64) -> Option<[f64; 4]> {
+    if total > 100_000 && model == "claude-haiku-5-5" {
+        return Some([0.5, 2.5, 0.05, 0.625]);
+    }
     if total > 200_000 && matches!(model, "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929") {
         return Some([6., 22.5, 0.6, 7.5]);
     }
@@ -1326,6 +1347,67 @@ mod tests {
         );
         assert!(lane(&Method::POST, "/model/id/invoke").is_none());
         assert!(lane(&Method::GET, "/v1/responses").is_none());
+    }
+
+    #[test]
+    fn routed_gpt_uses_only_reviewed_canonical_keys() {
+        for alias in ["openai/gpt-4o", "OPENAI/GPT-4O:2", " openai/gpt-4o:012 "] {
+            assert_eq!(known_model(alias), "gpt-4o");
+            let mut saved = Saved::fresh();
+            saved.per_model.insert(alias.into(), Totals::default());
+            assert!(!saved.valid());
+        }
+        for unknown in [
+            "openai/gpt-4o:free",
+            "openai/gpt-4o:",
+            "openai/gpt-4o:２",
+            "openai/gpt-4o:2:3",
+            "openai/other/gpt-4o",
+            "other/gpt-4o",
+            "openai/claude-haiku-5-5",
+            "openai/ gpt-4o",
+            "gpt-4o:not-listed",
+        ] {
+            assert_eq!(known_model(unknown), "unknown");
+        }
+        let long = format!("openai/gpt-4o:{}", "1".repeat(120));
+        assert_eq!(known_model(&long), "unknown");
+        let ledger = Ledger::open(None);
+        row(
+            &ledger,
+            "openai_chat",
+            br#"{"model":"openai/gpt-4o:2","usage":{"prompt_tokens":90,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":60}}}"#,
+        );
+        let s = ledger.snapshot();
+        assert_eq!(s["lifetime_by_model"]["gpt-4o"]["requests"], 1);
+        assert_eq!(s["recent_requests"][0]["priced"], true);
+        assert_eq!(s["session"]["input_cost_usd"], 0.00015);
+        assert_eq!(s["session"]["output_cost_usd"], 0.00012);
+        assert_eq!(s["session"]["cache_savings_usd"], 0.000075);
+        assert!(!s.to_string().contains("openai/gpt-4o"));
+    }
+
+    #[test]
+    fn haiku_context_includes_reads_and_writes_before_pricing_all_buckets() {
+        for (input, read, write, expected) in [
+            (99_839, 150, 10, [9_986_650, 6_000, 13_250]),
+            (99_796, 4, 200, [10_004_640, 6_000, 0]),
+            (99_986, 10, 5, [49_996_625, 30_000, 3_875]),
+        ] {
+            let ledger = Ledger::open(None);
+            let body = json!({"model":"claude-haiku-5-5","usage":{
+                "input_tokens":input, "output_tokens":12,
+                "cache_read_input_tokens":read, "cache_creation_input_tokens":write
+            }});
+            row(&ledger, "anthropic", body.to_string().as_bytes());
+            let s = ledger.snapshot();
+            assert_eq!(s["recent_requests"][0]["priced"], true);
+            let fields = ["input_cost_usd", "output_cost_usd", "cache_savings_usd"];
+            for (field, n) in fields.into_iter().zip(expected) {
+                let nanos = s["session"][field].as_f64().unwrap() * 1e9;
+                assert!((nanos - f64::from(n)).abs() < 1e-4, "{field} for {input}");
+            }
+        }
     }
 
     #[test]
