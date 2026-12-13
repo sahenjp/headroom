@@ -6,8 +6,9 @@ use std::{error::Error, fmt};
 
 mod config;
 mod crusher;
+mod reference_unicode;
 
-// Unmodified upstream modules, including the original BM25 path and tests.
+// Pinned upstream BM25 path and tests with a versioned scoring profile.
 #[doc(hidden)]
 pub mod relevance {
     mod base;

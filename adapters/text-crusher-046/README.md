@@ -138,3 +138,66 @@ This compares the actual tool-result selection to the Rust reference on
 Chat and Messages, plus both Responses HTTP and WebSocket wire profiles.
 It separately checks the local pointer, recovered bytes, default, opt-out,
 missing-worker and protected paths. A timeout is a test failure, not a pass.
+
+## Optional Unicode 18 scoring profile
+
+The worker normally follows its compiler, just like v0.46.0. Rust 1.89.0
+uses Unicode 16.0.0; the reference built with Rust 1.100.1 uses 18.0.0.
+Even with identical ICU4X 2.2.0 word boundaries, some newer letters can
+change token counts and which sentences survive. To target the latter
+build explicitly on the MSRV:
+
+```sh
+cargo build --locked --offline --features reference-unicode18
+```
+
+The option affects scoring, not the returned spelling, storage, or wire
+protocol. It does not enable a worker or change the main workspace. Treat
+this as a new binary: review it and install it with a new trusted hash if
+you choose to use it. The profile accepts precisely Unicode 16.0.0 and
+18.0.0 compiler tables. For 18 it uses native methods; for 16 it applies
+the generated scalar changes. Unsupported versions fail at compile time.
+The ordinary build remains available on those compilers.
+
+The small scoring delta is generated offline, not at build time. It
+covers only the properties and casing used here, including the context of
+Greek final sigma. It is **not** a general Unicode normalizer or a different
+ICU dictionary. See NOTICE for the pinned compiler commits and licensing.
+
+### Replay
+
+Use trusted toolchains with `RUST16` and `RUST18` set to their installation
+prefixes. Keep Rust 1.100.1 first on PATH for the full reference library.
+Use empty, absolute scratch directories for `NATIVE` and `PROJECTED`.
+The offline cache must already contain the locked adapter dependencies.
+
+```sh
+export PATH="$RUST18/bin:$PATH"
+python3 -IB tools/unicode_delta.py \
+  --rust16 "$RUST16/bin/rustc" --rust18 "$RUST18/bin/rustc"
+export RUSTC="$RUST16/bin/rustc"
+"$RUST16/bin/cargo" build --locked --offline --target-dir "$NATIVE"
+"$RUST16/bin/cargo" build --locked --offline --target-dir "$PROJECTED" \
+  --features reference-unicode18
+python3 -IB verify_unicode.py "$PINNED_SOURCE" \
+  "$ORACLE_TARGET/debug/libheadroom_core.rlib" \
+  "$NATIVE/debug/headroom-text-046" "$PROJECTED/debug/headroom-text-046" \
+  --worker-rustc "$RUSTC" --deps "$NATIVE/debug" \
+  --proxy ../../target/debug/headroom
+```
+
+The scalar verifier checks both pinned rustc commits and native probe
+hashes before comparing all 1,112,064 Unicode scalars. Pass `--write`
+only to regenerate the delta. The differential separately compares the
+native worker with the four pristine upstream modules compiled with the
+same compiler, and the projected worker with the full v0.46.0 reference.
+The upstream workspace lock requires Rust 1.90 for tree-sitter; the
+isolated module check does not claim a full Rust 1.89 upstream build.
+Repeat with both workers built using Rust 1.100.1 for a native control.
+
+The 433 extended and 321 CJK diagnostic requests share one captured
+fixture. Together with 197 plain and 96 additional requests, they cover
+1,046 distinct inputs. The optional Linux `--proxy` check uses loopback
+HTTP and a temporary SQLite store to verify the selected text and exact
+original recovery. It does not make provider requests. This does not
+change or certify the default core's separate CJK behavior.

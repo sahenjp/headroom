@@ -49,14 +49,14 @@ jobs:
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "0702c9710f13b9f2c6e80aa307317dccd3f064ee"
+          test "$source_tree" = "67fe67b8d307c7b55e5c9147bc69dec278aea385"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
           be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
-          12d9a25dec7dba329a456547cd0fd10d35b784dd56a0852f78dbf29535e57bf9  .github/ci/verify_text_crusher_bridge_046.py
+          bb9f6fc3a7d0f51691c4f6259aa826a87efe5ce25d8887e02d01b95e93e14ec0  .github/ci/verify_text_crusher_bridge_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -112,7 +112,7 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "0702c9710f13b9f2c6e80aa307317dccd3f064ee"
+          test "$source_tree" = "67fe67b8d307c7b55e5c9147bc69dec278aea385"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
@@ -311,8 +311,9 @@ jobs:
           git diff --exit-code -- adapters/bedrock-native/Cargo.lock Cargo.lock
           python3 -IB "$RUNNER_TEMP/verify_bedrock_trial.py" "$work/products.jsonl" \
             "$work/artifacts" "$RUNNER_TEMP/headroom-ci/headroom"
-      - name: Check isolated TextCrusher CJK bridge (not enabled by default)
+      - name: Check isolated TextCrusher native and Unicode 18 worker profiles
         env:
+          FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
           COMPILER: ${{ matrix.compiler }}
         run: |
           set -euo pipefail
@@ -324,15 +325,31 @@ jobs:
           manifest="$PWD/adapters/text-crusher-046/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/text-bridge.XXXXXXXX")"
           cargo fetch --locked --manifest-path "$manifest"
+          # The preceding Bedrock step installed the second exact compiler.
+          if [[ "$RUSTUP_TOOLCHAIN" == 1.89.0 ]]; then
+            /usr/bin/python3 -IBS adapters/text-crusher-046/tools/unicode_delta.py \
+              --rust16 "$(rustup which --toolchain 1.89.0 rustc)" \
+              --rust18 "$(rustup which --toolchain 1.100.1 rustc)"
+          fi
           cargo build --locked --offline --lib -p headroom-core -p headroom-store \
-            --target-dir "$work/target" --message-format=json-render-diagnostics > "$work/main.jsonl"
-          # Keep transitive symbols distinct where the two lockfiles resolve different graphs.
-          RUSTFLAGS="-Cmetadata=headroom_text_046_ci" \
-            cargo build --locked --offline --lib --manifest-path "$manifest" \
-            --target-dir "$work/target" --message-format=json-render-diagnostics > "$work/text.jsonl"
+            --target-dir "$work/main" --message-format=json-render-diagnostics > "$work/main.jsonl"
+          # Separate targets prevent either feature profile from overwriting the other.
+          for profile in native projected; do
+            flags=()
+            if [[ "$profile" == projected ]]; then flags=(--features reference-unicode18); fi
+            options=(--manifest-path "$manifest" --locked --offline --target-dir "$work/$profile")
+            # Give transitive symbols from the two lockfiles separate namespaces.
+            RUSTFLAGS="-Cmetadata=headroom_text_046_ci" \
+              cargo test "${options[@]}" "${flags[@]}" --no-fail-fast \
+              | tee "$work/$profile.tests" | sed -u "s/^/$profile: /"
+            RUSTFLAGS="-Cmetadata=headroom_text_046_ci" \
+              cargo build "${options[@]}" "${flags[@]}" --lib --bin headroom-text-046 \
+                --message-format=json-render-diagnostics > "$work/$profile.jsonl"
+          done
           git diff --quiet HEAD --
+          printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           printf '%s  %s\n' 'c41deb34c68ed93b04c2be0d9e712ab740a365238c5bc0830cf709b7d5d8e487' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
-          /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
+          /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" "$RUSTUP_TOOLCHAIN" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json
           import re
@@ -344,25 +361,26 @@ jobs:
 
           work = P(sys.argv[1])
           root = P.cwd()
-          target = work / "target"
-          bridge = work / "text-bridge"
           src = ".github/ci/text_crusher_bridge_046.rs"
           check = ".github/ci/verify_text_crusher_bridge_046.py"
           common = runpy.run_path(sys.argv[2])
           collect, digest, require = (common[k] for k in ("collect", "digest", "require"))
           env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "LANG": "C"}
-          deps = set()
-          externs = []
-          inputs = {
-              "main": {"headroom_core": "crates/headroom-core",
-                       "headroom_store": "crates/headroom-store"},
-              "text": {"headroom_text_046": "adapters/text-crusher-046"},
-          }
-          for stream, expected in inputs.items():
+          stage = work.parent / "headroom-ci"
+          cli = stage / "headroom"
+          compiler = sys.argv[3]
+          fingerprint = (stage / "fingerprint.txt").read_text(encoding="ascii").splitlines()
+          require(common["regular"](cli, stage) and digest(cli) + "  headroom" in fingerprint
+                  and "rust=" + compiler in fingerprint, "Staged CLI mismatch")
+          adapter = "adapters/text-crusher-046"
+          worker = "headroom-text-046"
+
+          def artifacts(stream, expected, features):
+              target = work / stream
               records = [json.loads(s) for s in (work / (stream + ".jsonl")).read_text().splitlines()]
               require(records[-1].get("reason") == "build-finished" and
                       records[-1].get("success") is True, "Incomplete Cargo stream")
-              found = set()
+              found, deps = {}, set()
               for item in records:
                   if item.get("reason") != "compiler-artifact":
                       continue
@@ -380,28 +398,65 @@ jobs:
                   if name not in expected:
                       continue
                   crate = root / expected[name]
-                  require(name not in found and spec["kind"] == spec["crate_types"] == ["lib"]
+                  kind = "bin" if name == worker else "lib"
+                  source = "src/main.rs" if kind == "bin" else "src/lib.rs"
+                  require(name not in found and spec["kind"] == spec["crate_types"] == [kind]
                           and spec["edition"] == "2021" and item["profile"]["test"] is False
-                          and item["executable"] is None and spec["src_path"] == str(crate / "src/lib.rs")
                           and item["manifest_path"] == str(crate / "Cargo.toml")
-                          and len(libraries) == 1, "Wrong library identity: " + name)
-                  lib, = libraries
-                  require(re.fullmatch(r"lib" + name + r"(?:-[a-f0-9]+)?\.rlib", lib.name),
-                          "Wrong library name")
-                  print(name, digest(lib), flush=True)
-                  externs.extend(["--extern", f"{name}={lib}"])
-                  found.add(name)
-              require(found == set(expected), "Missing library")
-          subprocess.run(["rustc", "--edition=2021", src, "-o", bridge, *externs,
-                          *(f"-Ldependency={p}" for p in sorted(deps))], check=True, timeout=120)
-          print("text-bridge", digest(bridge), flush=True)
+                          and spec["src_path"] == str(crate / source)
+                          and item["features"] == features, "Wrong Cargo identity: " + name)
+                  if kind == "bin":
+                      exe = P(item["executable"])
+                      require(common["regular"](exe, target) and str(exe) in item["filenames"]
+                              and exe.name == worker and not libraries, "Wrong worker")
+                      found[name] = exe
+                  else:
+                      require(item["executable"] is None and len(libraries) == 1, "Wrong library")
+                      lib, = libraries
+                      require(re.fullmatch(r"lib" + name + r"(?:-[a-f0-9]+)?\.rlib", lib.name),
+                              "Wrong library name")
+                      found[name] = lib
+                  print(stream, name, digest(found[name]), "features", features, flush=True)
+              require(found.keys() == expected.keys(), "Missing Cargo artifact")
+              return found, deps
 
-          # Include only the system interpreter, stdlib, bridge and tracked proof inputs.
+          main, shared = artifacts("main", {"headroom_core": "crates/headroom-core",
+                                            "headroom_store": "crates/headroom-store"}, [])
+          binaries = {"bin/headroom": cli}
+          names = {}
+          for profile, features in (("native", []), ("projected", ["reference-unicode18"])):
+              log = (work / (profile + ".tests")).read_text()
+              summaries = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
+                                     r"0 measured; 0 filtered out;", log, re.M)
+              passed = re.findall(r"^test (.+) \.\.\. ok$", log, re.M)
+              names[profile] = set(passed)
+              require(sum(map(int, summaries)) == len(passed) == len(set(passed)) == 43 + len(features)
+                      and "reference_unicode::tests::native_profile_is_transparent" in passed
+                      and "six_pinned_release_captures_match_the_executable" in passed,
+                      "Unexpected adapter test results: " + profile)
+              products, deps = artifacts(profile, {"headroom_text_046": adapter, worker: adapter}, features)
+              binaries[f"bin/{profile}/{worker}"] = products.pop(worker)
+              bridge = work / (profile + "-bridge")
+              externs = []
+              for name, path in (main | products).items():
+                  externs.extend(["--extern", f"{name}={path}"])
+              subprocess.run(["rustc", "--edition=2021", src, "-o", bridge, *externs,
+                              *(f"-Ldependency={p}" for p in sorted(shared | deps))],
+                             check=True, timeout=120)
+              binaries[f"bin/{profile}/bridge"] = bridge
+              print(profile, "bridge", digest(bridge), "tests", len(passed), flush=True)
+          require(names["projected"] == names["native"] |
+                  {"reference_unicode::tests::reference_casing_and_word_properties"},
+                  "Unexpected feature test set")
+
+          # Include only verified executables, the system interpreter, stdlib and tracked inputs.
           files = {}
+          hashes = {name: digest(path) for name, path in binaries.items()}
+          for name, path in binaries.items():
+              collect(path, name, files, env)
           python = P(sys.executable).resolve(strict=True)
           stdlib = P("/usr/lib") / f"python{sys.version_info.major}.{sys.version_info.minor}"
           require(python == P("/usr/bin") / stdlib.name, "Unexpected system Python")
-          collect(bridge, "bin/text-bridge", files, env)
           collect(python, str(python.relative_to("/")), files, env)
           for path in sorted(stdlib.rglob("*.py")):
               if path.is_file() and path.resolve(strict=True) == path:
@@ -416,7 +471,8 @@ jobs:
               else:  # ldd reports "statically linked" for dependency-free extensions.
                   files[dest] = path
           tracked = subprocess.check_output(["git", "ls-files", "--", src, check, "Cargo.lock",
-                                             "adapters/text-crusher-046"], text=True).splitlines()
+                                             "adapters/text-crusher-046", "scripts/verify_proxy_046.py"],
+                                            text=True).splitlines()
           for name in tracked:
               path = root / name
               require(path.resolve(strict=True) == path and path.is_file(), "Invalid input")
@@ -435,6 +491,8 @@ jobs:
                   info.mode = 0o555
                   with path.open("rb") as f:
                       tar.addfile(info, f)
+          require(hashes == {name: digest(path) for name, path in binaries.items()},
+                  "Binary changed during staging")
           with archive.open("rb") as f:
               image = subprocess.check_output(["docker", "image", "import", "-"], stdin=f,
                                               env=env, text=True, timeout=90).strip()
@@ -444,7 +502,8 @@ jobs:
                           "--security-opt=no-new-privileges", "--pids-limit=64",
                           "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777", "-w", "/src",
                           "-e", "HOME=/tmp", "-e", "LANG=C.UTF-8", image,
-                          python, "-IBS", check, "/bin/text-bridge"],
+                          python, "-IBS", check, "/bin/native/bridge", "/bin/projected/bridge",
+                          "/bin/native/" + worker, "/bin/projected/" + worker, compiler, "/bin/headroom"],
                          check=True, env=env, timeout=180)
           PY
           git diff --quiet HEAD --

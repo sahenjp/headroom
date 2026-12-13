@@ -1,11 +1,15 @@
 """Offline, trial-only differential for a trusted prebuilt TextCrusher bridge.
 
-Run once from the checkout: python3 -IBS <this file> /path/to/bridge
-No package installation, reference build, live proxy or external account.
+Arguments: native bridge, projected bridge, native worker, projected worker,
+compiler version and the existing headroom CLI. Only local proxy endpoints.
+No package installation, reference build, provider request or external account.
 """
+import contextlib
 import hashlib
 import json
 from pathlib import Path
+import runpy
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -23,14 +27,19 @@ CAPTURES = {
     "short_passthrough_d30100c6f67f": "58d609159fcdc19b11dae02c703e431d96010446907cc4173d02a864505f793a",
     "unicode_d46b3fb761b1": "9407416a13dc3c544e607bfbe84973b2a14a8f634e07cf9e536d3b8fb28e2301",
 }
-# Four pristine release modules plus the port's bounded adapter and locked inputs.
+# Pin the reviewed scoring overlay and the unchanged fixtures separately.
 PINS = {
+    "src/main.rs": "ba820c31eecae6ccb3c0a260763bb1c6a21cde57272f99a15c3d744bebdaddb1",
+    "src/reference_unicode.rs": "9a4888252b8b061271947f92d3b1d879f786fe62f8a2ff055199fb7965e94a5e",
+    "src/unicode_delta.rs": "5c8e93af45b99d26abe6aa324c327a305adb1d8af08a69b11733ad7349d53d59",
+    "NOTICE": "e977d543adb31ce6d18871bbaf1e63c2fce1dd2f4c9021ba78caf2e741bd8b0c",
+    "LICENSE-UNICODE-RUST": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
     "src/config.rs": "89adab735d0f632680f9048f5609f2705a06ea7ea9e0337171d984adf009165f",
-    "src/crusher.rs": "afadf996bc023782c6f9852700bc1f5c51bd7422403b3deb0b3fce9411470556",
+    "src/crusher.rs": "29ffdee76b323301cb62a350cbfe9121339af9cac9154bb3b3ab12c6df2d18d8",
     "src/relevance/base.rs": "f66a7472c356fec570c6dc84d60cc10193de6c7cef185ef18197228bc8bf27fa",
-    "src/relevance/bm25.rs": "0256f87ee38ef4d52d67a0e33546af2a04d9eed76cce16c20809c88350ef0eb9",
-    "src/lib.rs": "4e032a4d68317fe9781f7795f7b234d13908dbd4e0e3b1057865ffd48bad70bd",
-    "Cargo.toml": "507a91b8ee5c23cb46ddac23d8291aacf316c8b2decb23d8903e690ed9cdbf88",
+    "src/relevance/bm25.rs": "82fcf6907e261f1db0aa0dbaa5c5c29b8cdc13760dd97cc9740d9af05a1f10e4",
+    "src/lib.rs": "5d1ef833d0481c3186d12b0521140c1a50c6f005ba840c8407d3b5aab11b7903",
+    "Cargo.toml": "b0d0513b988406044be91beb4a95b9b99bcd6337d532cbea11d0fb881bf788e9",
     "Cargo.lock": "9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3",
 }
 FIELDS = ("compressed", "original_tokens", "compressed_tokens",
@@ -79,8 +88,29 @@ def controls():
         yield name, request, expected, "icu"
 
 
-def run(exe):
-    cases = [*captures(), *controls()]
+SCALAR = "\U00016ea0"
+TOKYO = f"東京 {SCALAR}。"
+NARA = "奈良 temple。"
+SHORT = "\r\n".join([TOKYO, "福岡 cloud。", "京都 river。", "大阪 train。", "千葉 sea。", NARA, ""])
+
+
+def supplementary(legacy):
+    # A newer letter affects classification, relevance and even the selected
+    # sentence. These are synthetic controls, not additional release captures.
+    require(len(SHORT.encode()) == 100 and hashlib.sha256(SHORT.encode()).hexdigest()
+            == "3c1a012b6760ae7265fc3d074bfc2a5d6ffcf6a13d2a40b013ad9013a2046233",
+            "Changed 100-byte input")
+    for query in (SCALAR, "", "東京", "奈良"):
+        first = query == "東京" or (not legacy and query == SCALAR)
+        before, after = (11 if legacy else 12), (1 if first and legacy else 2)
+        request = dict(content=SHORT, context=query, target_ratio=0.1)
+        expected = dict(compressed=TOKYO if first else NARA, original_tokens=before,
+                        compressed_tokens=after, compression_ratio=after / before,
+                        kept_segments=1, total_segments=6)
+        yield "scalar/" + ascii(query), request, expected, "icu"
+
+
+def bridge(exe, cases):
     vectors = bytearray()
     for _, req, _, _ in cases:
         ratio = req["target_ratio"]
@@ -121,13 +151,117 @@ def run(exe):
         require(marked == f"{selected}\n<<ccr:{key}>>" and original == source,
                 f"Changed pointer or recovered bytes: {name}")
         recovered += 1
-    require(next(result, None) is None and len(cases) == 11 and recovered == 8,
+    require(next(result, None) is None and len(cases) == 15 and recovered == 12,
             "Unexpected record or recovery count")
-    print("TextCrusher release captures (all six fields): default 5/6, isolated bridge 6/6")
+
+
+def worker(exe, cases):
+    frames = bytearray()
+    measured = []
+    selections = []
+    for name, req, want, _ in cases:
+        raw = json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode()
+        run = subprocess.run([exe, "--preview"], input=raw, env={}, capture_output=True,
+                             timeout=10, check=True)
+        got = json.loads(run.stdout)
+        require(not run.stderr and got == want and
+                all(type(got[k]) is type(want[k]) for k in FIELDS), f"Worker drift: {name}")
+        measured.append(got)
+        frames.extend(raw + b"\n")
+        selections.append(dict(sequence=len(selections) + 1, compressed=want["compressed"]))
+    require(hashlib.sha256(frames).hexdigest()
+            == "306750e892a8e9674aecf9683c832e9d539d347a4bc595d30f8e78eead171c37",
+            "Input corpus drift")
+    run = subprocess.run([exe, "--stdio"], input=frames, env={}, capture_output=True,
+                         timeout=30, check=True)
+    require(not run.stderr and run.stdout.endswith(b"\n")
+            and [json.loads(s) for s in run.stdout.splitlines()] == selections,
+            "Out-of-order or altered worker response")
+    bad = json.dumps({"content": SHORT + "<<ccr:123456789abc>>"}).encode()
+    for mode, data in [("--preview", bad), ("--stdio", bad + b"\n" + frames)]:
+        run = subprocess.run([exe, mode], input=data, env={}, capture_output=True, timeout=10)
+        require(run.returncode == 2 and not run.stdout and SCALAR.encode() not in run.stderr,
+                "Worker accepted or echoed a protected frame")
+    return measured
+
+
+def proxy(cli, exe, legacy):
+    # The 100-byte input is under the HTTP threshold. Use related eligible
+    # prose as a separate check through the ordinary CLI and real SQLite CCR.
+    harness = Path("scripts/verify_proxy_046.py")
+    pinned(harness, "fc7b17da5a107eb93441f276d22c417dc062f68b563a4a0b32580b8bf6bea84b")
+    wire = runpy.run_path(str(harness))
+    lines = [f"東京 {SCALAR} transit report for route zero。"] + [
+        f"記録 {i:02d} from area sector_{i:02d} confirms train status for line_{i:02d}。"
+        for i in range(1, 29)]
+    text = " ".join(lines) + "\r\n"
+    key = hashlib.sha256(text.encode()).hexdigest()
+    require(key == "1630b1a788400bdd040daa84c9a62a67b65f05d06307204996162d14d6fff988",
+            "HTTP corpus drift")
+    selected = "\n".join([lines[14 if legacy else 0], *lines[15:]])
+    marker = f"<<ccr:{key[:24]}>>"
+
+    def payload(body, name="lookup"):
+        return {"messages": [
+            {"role": "assistant", "tool_calls": [{"type": "function", "id": "a",
+             "function": {"name": name, "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": body},
+            *wire["TAIL"][:3], {"role": "user", "content": SCALAR},
+        ]}
+
+    flag = "HEADROOM_TEXT_CRUSHER_046"
+    env = {flag: "1", flag + "_BIN": str(exe), "HEADROOM_OFFLINE": "1",
+           flag + "_BIN_SHA256": hashlib.sha256(exe.read_bytes()).hexdigest()}
+    with wire["proxy"](cli, "http://127.0.0.1:9", env) as (port, db):
+        wire["local_status"](port, authorized=False)
+        for req in [payload(SHORT), payload(text, "Read"), payload(text + marker),
+                    payload("\r\n".join(lines) + "\r\n")]:
+            result = json.loads(wire["post"](port, "/v1/compress", req))
+            require(result["transforms"] == [] and result["messages"] == req["messages"],
+                    "Protected, short or tabular input was modified")
+        stats = wire["local_status"]
+        require(stats(port, "/v1/retrieve/stats")["entries"] == 0, "Unexpected stored entry")
+        result = json.loads(wire["post"](port, "/v1/compress", payload(text)))
+        require(result["transforms"] == ["text_crusher_046"] and result["tokens_saved"] > 0
+                and result["messages"] == payload(selected + "\n" + marker)["messages"],
+                "Wrong actual CLI selection")
+        restored = json.loads(wire["post"](port, "/v1/retrieve", marker.encode()))
+        require(restored["found"] is True and restored["original_content"] == text
+                and stats(port, "/v1/retrieve/stats")["entries"] == 1, "CLI recovery failed")
+        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            row, = conn.execute("SELECT entry_json FROM ccr_entries WHERE hash=?", (key[:24],)).fetchone()
+            entry = json.loads(row)
+            require(entry["compression_strategy"] == "text_crusher_046"
+                    and entry["original_content"] == text and entry["compressed_content"] == selected,
+                    "Stored result differs from HTTP selection")
+    return hashlib.sha256(selected.encode()).hexdigest()
+
+
+def run(native_bridge, projected_bridge, native_worker, projected_worker, compiler, cli):
+    require(__debug__ and compiler in ("1.89.0", "1.100.1"), "Unexpected test profile")
+    common = [*captures(), *controls()]
+    target = [*common, *supplementary(False)]
+    for name, test, exe in [("native", native_bridge, native_worker),
+                            ("projected", projected_bridge, projected_worker)]:
+        legacy = compiler == "1.89.0" and name == "native"
+        cases = [*common, *supplementary(legacy)]
+        bridge(test, cases)
+        measured = worker(exe, cases)
+        selected = proxy(cli, exe, legacy)
+        fields = sum(row == ref[2] for row, ref in zip(measured, target, strict=True))
+        bodies = sum(row["compressed"] == ref[2]["compressed"]
+                     for row, ref in zip(measured, target, strict=True))
+        require((fields, bodies) == ((11, 14) if legacy else (15, 15)), "Inactive regression")
+        print(f"{compiler} {name}: vs target fields {fields}/15, bodies {bodies}/15; "
+              f"ordered 15/15; CCR 12/12; unchanged 3/3; refusal 21/21; invalid spans 8/8; "
+              f"worker refusals 2/2; HTTP guards 4/4; HTTP+SQLite restore 1/1; selected {selected}")
+    print("Release captures: default core 5/6, isolated bridge 6/6, both worker builds 6/6")
     print("Unicode: default 72 -> 30; bridge 144 -> 60, 5/12 segments")
-    print("Synthetic controls 5/5; CCR restores 8/8; unchanged 3/3; refusals 21/21; invalid spans 8/8")
+    print("Separate synthetic controls: 5 standard + 4 U+16EA0 cases; no default changes")
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) == 2, "Expected one trusted bridge executable")
-    run(Path(sys.argv[1]).resolve(strict=True))
+    require(len(sys.argv) == 7, "Expected four test binaries, compiler version and headroom")
+    files = [Path(x).resolve(strict=True) for x in [*sys.argv[1:5], sys.argv[6]]]
+    require(len(set(files)) == 5 and all(p.is_file() for p in files), "Invalid test binaries")
+    run(*files[:4], sys.argv[5], files[4])

@@ -3,7 +3,7 @@ Copyright 2025 Headroom Contributors
 
 This product includes software developed by the Headroom Contributors.
 
-The following files are unmodified from headroomlabs-ai/headroom
+The following files derive from headroomlabs-ai/headroom
 v0.46.0, revision af9f752c802aa9f249aa5be89e10f3f6bccb5623:
 https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f6bccb5623
 
@@ -14,6 +14,11 @@ https://github.com/headroomlabs-ai/headroom/tree/af9f752c802aa9f249aa5be89e10f3f
   tests/fixtures/*.json
     from tests/parity/fixtures/text_crusher/
 
+The captures, config and base scorer are unchanged. Local modifications to
+crusher.rs and bm25.rs dispatch classification and lowercase calls through
+versioned scoring methods. verify.py checks the original published hashes
+and the exact substitution and local hashes separately.
+
 These sources and captures are licensed under the Apache License,
 Version 2.0 (LICENSE-APACHE). The standalone package, bounded preview
 API, CLI, integration tests and differential runner are new. No other
@@ -21,3 +26,10 @@ Headroom runtime, provider, model weights or dashboard files are bundled.
 
 The compiled ICU4X data and associated crates use the Unicode License
 Version 3 (LICENSE-UNICODE). See THIRD-PARTY for additional notices.
+
+src/unicode_delta.rs is generated from observable Unicode behavior of
+rustc 1.89.0 (29483883eed69d5fb4db01964cdf2af4d86e9cb2, Unicode 16.0.0)
+and 1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf, Unicode 18.0.0).
+Unicode data © 1991-2024 Unicode, Inc.; see LICENSE-UNICODE-RUST.
+Both toolchains include this license under share/doc/rust/licenses/.
+No Rust implementation source or ICU tables are copied into the delta.

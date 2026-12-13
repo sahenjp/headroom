@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use super::config::TextCrusherConfig;
+// Local modification: versioned scoring properties, not content.
+use crate::reference_unicode::{ReferenceChar, ReferenceStr};
 use crate::relevance::{BM25Scorer, RelevanceScorer};
 use icu_segmenter::{
     SentenceSegmenter, SentenceSegmenterBorrowed, WordSegmenter, WordSegmenterBorrowed,
@@ -348,8 +350,8 @@ fn tokens_ascii(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for c in text.chars() {
-        if c.is_alphanumeric() || c == '_' {
-            for lc in c.to_lowercase() {
+        if c.is_alphanumeric_046() || c == '_' {
+            for lc in c.lower_046() {
                 cur.push(lc);
             }
         } else if !cur.is_empty() {
@@ -382,8 +384,8 @@ fn tokens_icu(text: &str) -> Vec<String> {
     for b in seg.segment_str(text) {
         if b > prev {
             let w = text[prev..b].trim();
-            if !w.is_empty() && w.chars().any(|c| c.is_alphanumeric()) {
-                out.push(w.chars().map(width_fold).collect::<String>().to_lowercase());
+            if !w.is_empty() && w.chars().any(|c| c.is_alphanumeric_046()) {
+                out.push(w.chars().map(width_fold).collect::<String>().lower_046());
             }
             prev = b;
         }
@@ -476,13 +478,13 @@ fn is_salient(word: &str) -> bool {
         return true;
     }
     let lower = word
-        .trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
+        .trim_matches(|c: char| !c.is_alphanumeric_046())
+        .lower_046();
     if KEYWORDS.contains(&lower.as_str()) {
         return true;
     }
-    let alpha: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
-    if alpha.len() >= 2 && alpha.iter().all(|c| c.is_uppercase()) {
+    let alpha: Vec<char> = word.chars().filter(|c| c.is_alphabetic_046()).collect();
+    if alpha.len() >= 2 && alpha.iter().all(|c| c.is_uppercase_046()) {
         return true;
     }
     if let Some(dot) = word.find('.') {
@@ -492,10 +494,10 @@ fn is_salient(word: &str) -> bool {
             && !b.is_empty()
             && a.chars()
                 .next()
-                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                .is_some_and(|c| c.is_alphabetic_046() || c == '_')
             && b.chars()
                 .next()
-                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                .is_some_and(|c| c.is_alphabetic_046() || c == '_')
         {
             return true;
         }
