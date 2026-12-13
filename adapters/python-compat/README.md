@@ -46,6 +46,51 @@ callback = LocalCompression(client=client)
 # Register callback using your application's normal LiteLLM configuration.
 ```
 
+## Explicit native expansion (Linux, Python 3.11+)
+
+Use the **normal workspace CLI** from a trusted installation. The standalone
+`headroom_codec.py` adapter needs no Python SDK. Supply the executable's
+canonical absolute path and SHA-256 obtained independently from the operator
+or trusted build manifest, not an on-the-fly digest of an unknown file.
+
+```python
+from headroom_codec import bind_cli
+
+sdk = bind_cli(executable=installed_path, sha256=trusted_sha256)
+rows = sdk.expand_compacted(text="[1]{id:int}\n7\n")
+assert rows == [{"id": 7}]
+```
+
+The operator must keep the installation immutable, including any underlying
+mount. This profile requires a regular Linux ELF (at most 256 MiB) on a
+read-only executable filesystem, no symlinks, set-ID or group/world write,
+and descriptor execution via procfs. Binding verifies the pin and probes
+a zero-row table before accepting caller data. Each call opens, rechecks,
+hashes and executes that same file by descriptor, with fresh pipes and a
+five-second exchange deadline. No PATH lookup, service or upstream fallback.
+This explicit process cost is for occasional local recovery, not a hot path.
+
+`headroom expand-compacted-046` reads one UTF-8 render (up to 64 KiB) from
+stdin through EOF without adding or stripping a newline. It uses the strict
+decoder, not a marker store. Successful stdout is one LF-terminated JSON
+record (up to 4 MiB) with format `headroom.csv-schema/0.46.0:1` and
+`rows`: an array of objects or null. Exit 3 indicates a profile size limit.
+The Python result is a fresh list (possibly empty) or `None` for an invalid
+render. Numbers follow Python JSON types and object key order is preserved.
+`CodecUnavailable` means the installation cannot be trusted or run,
+`CodecLimit` means the local profile was exceeded, and `CodecTransport`
+means no complete valid reply. All derive from `CodecError`. This is not a
+replacement for `headroom_rust_sdk` or its independent Python verification.
+
+From this adapter directory, compare both public entry points separately
+against the original v0.46.0 `tests/parity/fixtures/compaction_codec/cases.json`.
+Use the pinned offline SDK interpreter for the reference only.
+
+```sh
+python3 -IBS verify_codec.py "$CASES" --candidate "$CLI" --sha256 "$TRUSTED_CLI_SHA256"
+"$SDK_PY" -IB verify_codec.py "$CASES" --reference
+```
+
 ## Standalone counters and waste signals
 
 `headroom_local.py` is independent of the Python SDK. It implements the
