@@ -478,8 +478,15 @@ impl Candidate {
         let wire = if enrolled || self.pool.wire.explicit() {
             // The pre-existing shape, marker and savings gates must pass
             // before changing the sample. Re-bind the actual sent bytes.
-            Wire046::capture(value, original, &bytes, check_annotations)?
-                .resample(value, &mut sent)?;
+            Wire046::capture(value, original, &bytes, check_annotations)?.resample(
+                value,
+                &mut sent,
+                |view| {
+                    let checked = encode(view)?;
+                    Wire046::capture(value, original, &checked, check_annotations)?;
+                    Some(())
+                },
+            )?;
             bytes = encode(&sent)?;
             Some(Box::new(Wire046::capture(
                 value,

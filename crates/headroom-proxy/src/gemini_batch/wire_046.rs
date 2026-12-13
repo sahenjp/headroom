@@ -247,14 +247,20 @@ impl Binding {
     // Only modify which records an already approved target displays.
     // Recheck the old row proof before replacing the sample. Neither a
     // smaller sample nor a shorter marker may confer retrieval permission.
-    pub(crate) fn resample(&self, input: &Value, proposal: &mut Value) -> Option<()> {
+    pub(crate) fn resample(
+        &self,
+        input: &Value,
+        proposal: &mut Value,
+        mut check_envelope: impl FnMut(&Value) -> Option<()>,
+    ) -> Option<()> {
         let before = input["batch"]["input_config"]["requests"]["requests"].as_array()?;
         let after = proposal["batch"]["input_config"]["requests"]["requests"].as_array_mut()?;
         if before.len() != after.len() {
             return None;
         }
         let counter = headroom_core::tokens::EstimatingTokenCounter::default();
-        for (original, row) in before.iter().zip(after) {
+        let mut changes = Vec::new();
+        for (index, (original, row)) in before.iter().zip(after).enumerate() {
             let id = key(original)?;
             if key(row)? != id {
                 return None;
@@ -274,17 +280,45 @@ impl Binding {
                 return None;
             }
             let items: Vec<String> = serde_json::from_str(&approved.compact).ok()?;
-            let mut kept = sample::select(&items)?;
-            let dropped = items.len().checked_sub(kept.len())?;
-            let marker = scalar_sentinel(dropped, &approved.alias, dropped);
-            kept.push(&marker);
-            let candidate = serde_json::to_string(&kept).ok()?;
-            if candidate.len() >= source.len()
-                || counter.count_text(&candidate) >= counter.count_text(&source)
-            {
-                return None;
+            let render = |kept: &[&str]| {
+                let dropped = items.len().checked_sub(kept.len())?;
+                let marker = scalar_sentinel(dropped, &approved.alias, dropped);
+                let mut view = kept.to_vec();
+                view.push(&marker);
+                let candidate = serde_json::to_string(&view).ok()?;
+                (candidate.len() < source.len()
+                    && counter.count_text(&candidate) < counter.count_text(&source))
+                .then_some(candidate)
+            };
+            let sample = sample::plan(&items)?;
+            *wire = render(&sample.prior)?;
+            if let Some(replacement) = sample.alternative.as_deref().and_then(render) {
+                changes.push((index, replacement));
             }
-            *wire = candidate;
+        }
+
+        if !changes.is_empty() {
+            // A smaller release sample must never turn a rejected *batch*
+            // into a retrieval-capable one. Preserve the admitted view when
+            // the replacement would consume its savings or fail rebinding.
+            check_envelope(proposal)?;
+            let mut swap = |batch: &mut Value| {
+                let rows = batch["batch"]["input_config"]["requests"]["requests"].as_array_mut()?;
+                for (i, replacement) in &mut changes {
+                    let Value::String(wire) = rows
+                        .get_mut(*i)?
+                        .pointer_mut("/request/contents/0/parts/0/text")?
+                    else {
+                        return None;
+                    };
+                    std::mem::swap(wire, replacement);
+                }
+                Some(())
+            };
+            swap(proposal)?;
+            if check_envelope(proposal).is_none() {
+                swap(proposal)?;
+            }
         }
         Some(())
     }
@@ -487,6 +521,57 @@ impl Recovery {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_shorter_sample_cannot_admit_a_rejected_batch_or_replace_an_invalid_one() {
+        let rows: Vec<_> = (0..27)
+            .map(|i| {
+                format!(
+                    "Every row {} repeats the same template and has a metric.",
+                    i % 7
+                )
+            })
+            .collect();
+        let source = serde_json::to_string(&rows).unwrap();
+        let label = ccr_hash12(&source);
+        let envelope = |text: &str| {
+            json!({"batch":{"input_config":{"requests":{"requests":[{
+                "metadata":{"key":"target"},
+                "request":{"contents":[{"role":"user","parts":[{"text":text}]}]}
+            }]}}}})
+        };
+        let raw = envelope(&source);
+        let render = |indices: &[usize]| {
+            let dropped = rows.len() - indices.len();
+            let mut chosen: Vec<_> = indices.iter().map(|&i| rows[i].clone()).collect();
+            chosen.push(scalar_sentinel(dropped, &label, dropped));
+            envelope(&serde_json::to_string(&chosen).unwrap())
+        };
+        let prior = render(&[0, 1, 4, 9, 13, 17, 19]);
+        let release = render(&[0, 1, 3, 6, 11, 12]);
+        let binding = Binding::capture(
+            &raw,
+            raw.to_string().as_bytes(),
+            prior.to_string().as_bytes(),
+            false,
+        )
+        .unwrap();
+        let mut view = prior.clone();
+        let mut calls = 0;
+        let result = binding.resample(&raw, &mut view, |v| {
+            calls += 1;
+            (v == &release).then_some(())
+        });
+        assert!(result.is_none());
+        assert_eq!(calls, 1);
+        assert_eq!(view, prior);
+        binding
+            .resample(&raw, &mut view, |v| (v == &prior).then_some(()))
+            .unwrap();
+        assert_eq!(view, prior);
+        binding.resample(&raw, &mut view, |_| Some(())).unwrap();
+        assert_eq!(view, release);
+    }
 
     #[test]
     fn full_digest_and_exactly_one_marker_are_required_even_for_the_same_compact_input() {
