@@ -72,7 +72,7 @@ pub struct ToolDef {
     pub input_schema: Value,
 }
 
-/// The tools the headroom MCP server exposes by default.
+/// Full catalog. The dispatcher filters this before advertising tools.
 pub fn tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -96,7 +96,9 @@ pub fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "headroom_stats",
             description: "Show compression savings statistics (session + lifetime).",
-            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            input_schema: serde_json::json!({
+                "type": "object", "properties": {}, "required": []
+            }),
         },
         ToolDef {
             name: "headroom_read",
@@ -113,8 +115,8 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
-/// Tool list with `headroom_stats` gating (#4954): when stats are disabled
-/// via `HEADROOM_MCP_STATS=off`, the tool is omitted from `tools/list`.
+/// Filter the catalog by stats policy (#4954). The dispatcher separately
+/// hides the read tool when file-read permission is absent.
 pub fn tools_for(stats_enabled: bool) -> Vec<ToolDef> {
     let all = tools();
     if stats_enabled {
@@ -156,7 +158,8 @@ mod tests {
     fn tools_for_omits_stats_when_disabled() {
         let enabled = tools_for(true);
         assert_eq!(enabled.len(), 4);
-        assert!(enabled.iter().any(|t| t.name == "headroom_stats"));
+        let stats = enabled.iter().find(|t| t.name == "headroom_stats").unwrap();
+        assert_eq!(stats.input_schema["required"], serde_json::json!([]));
 
         let disabled = tools_for(false);
         assert_eq!(disabled.len(), 3);

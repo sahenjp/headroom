@@ -12,6 +12,7 @@ from dataclasses import replace
 from importlib.metadata import version
 from types import SimpleNamespace
 
+from headroom_context import ClientContext, ContextBudget
 from headroom_rust_compat import RustCompressor, _decode, _edits
 
 if os.environ.get("HEADROOM_OFFLINE") != "1" or version("headroom-ai") != "0.46.0":
@@ -185,8 +186,17 @@ class RustSDK:
 class RustSession(RustSDK):
     """Opt-in aggregate counters and dry runs. No provider transport or message store."""
 
-    def __init__(self, *, port: int, warm_routes: bool = False):
+    def __init__(self, *, port: int, warm_routes: bool = False, context: ClientContext | None = None,
+                 provider_limit: int | None = None):
+        if context is not None and type(context) is not ClientContext:
+            raise TypeError("expected a local ClientContext")
+        if context is not None and (context.cache_aligner_enabled or not context.smart_crusher_enabled):
+            raise ValueError("context simulation supports only the default transform flags")
+        if provider_limit is not None and (context is None or type(provider_limit) is not int or provider_limit <= 0):
+            raise ValueError("pass an explicit context and positive offline provider limit")
         super().__init__(port=port, warm_routes=warm_routes)
+        self._context = context
+        self._provider_limit = provider_limit
         self._lock = threading.Lock()
         self._stats = dict(requests_total=0, requests_optimized=0, requests_audit=0,
                            tokens_saved_total=0, cache_hits=0)
@@ -211,18 +221,32 @@ class RustSession(RustSDK):
                 "transforms": dict(smart_crusher_enabled=True, cache_aligner_enabled=False),
             }
 
+    def simulation_budget(self, *, model: str,
+                          headroom_output_buffer_tokens: int | None = None) -> ContextBudget:
+        """Read the configured projection without sending a request or recording a saving."""
+        if self._context is None:
+            raise ValueError("pass a ClientContext when creating the session")
+        return self._context.resolve(model, provider_limit=self._provider_limit,
+                                     headroom_output_buffer_tokens=headroom_output_buffer_tokens)
+
     def simulate(self, *, model, messages, headroom_mode="optimize",
                  headroom_output_buffer_tokens=None, headroom_tool_profiles=None,
                  **kwargs) -> SimulationResult:
         """Dry run only. Never count a projection as a realized saving."""
-        if (headroom_mode != "optimize" or headroom_output_buffer_tokens is not None
+        if (headroom_mode != "optimize" or (self._context is None and headroom_output_buffer_tokens is not None)
                 or headroom_tool_profiles is not None or kwargs):
             raise ValueError("only local optimization simulation is supported")
         from headroom_analysis import CacheAligner, compute_prefix_hash
         from headroom_local import Tokenizer
         from headroom_parser import parse_messages
 
-        result = super().compress(messages, model=model, verify_lossless=True)
+        # As in the reference's unpriced estimator path, the output reserve
+        # changes the projected budget, not the message history or a bill.
+        limit = 200_000
+        if self._context is not None:
+            limit = self.simulation_budget(model=model,
+                                           headroom_output_buffer_tokens=headroom_output_buffer_tokens).model_limit
+        result = super().compress(messages, model=model, model_limit=limit, verify_lossless=True)
         if messages and result.lossless is not True:
             raise RuntimeError("could not verify a local simulation")
         tokenizer = Tokenizer(EstimatingTokenCounter(), model)

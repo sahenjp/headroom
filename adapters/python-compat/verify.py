@@ -729,6 +729,58 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(result.messages, baseline.messages)
         self.assertEqual(source, original)
 
+    def test_context_through_client_simulation(self):
+        import headroom
+        from unittest.mock import patch
+        from headroom_context import ClientContext, HeadroomConfig, SmartCrusherConfig
+        from headroom_rust_sdk import RustSession
+        from verify_context import reference_client
+
+        model = "local-estimation-v046"
+        for disabled in (True, False):
+            cfg = HeadroomConfig(smart_crusher=SmartCrusherConfig(enabled=not disabled))
+            cfg.cache_aligner.enabled = not disabled
+            with self.assertRaises(ValueError):
+                RustSession(port=CLIENT.port, context=ClientContext(config=cfg))
+        with self.assertRaises(ValueError):
+            RustSession(port=CLIENT.port).simulation_budget(model=model)
+        with self.assertRaises(ValueError):
+            RustSession(port=CLIENT.port, context=ClientContext()).messages.simulate(model=model, messages=[])
+        for anthropic, prefixes, overrides, reserve in (
+            (False, {"local": 16_000, "local-estimation": 32_000}, {}, 0),
+            (True, {"local": 16_000}, {model: 12_000}, 300),
+            (False, {}, {}, None),
+        ):
+            with self.subTest(overrides=overrides, reserve=reserve), tempfile.TemporaryDirectory() as tmp:
+                context = ClientContext(config=HeadroomConfig(model_context_limits=prefixes, output_buffer_tokens=512),
+                                        model_context_limits=overrides)
+                session = RustSession(port=CLIENT.port, context=context, provider_limit=200_000)
+                budget = session.simulation_budget(model=model, headroom_output_buffer_tokens=reserve)
+                source = messages(anthropic)
+                args = dict(model=model, messages=source, headroom_output_buffer_tokens=reserve)
+                local = session.messages if anthropic else session.chat.completions
+                actual = local.simulate(**args)
+                ref = headroom.HeadroomConfig(model_context_limits=prefixes.copy(), output_buffer_tokens=512,
+                                              discover_pipeline_extensions=False)
+                ref.cache_optimizer.enabled = False
+                with reference_client(tmp, ref, model_context_limits=overrides) as official:
+                    target = official.messages if anthropic else official.chat.completions
+                    # Observe receipt at the real SDK pipeline, not a stub return value.
+                    with patch.object(official._pipeline, "simulate", wraps=official._pipeline.simulate) as observed:
+                        expected = target.simulate(**args)
+                    observed.assert_called_once()
+                    options = observed.call_args.kwargs
+                    self.assertEqual((budget.model_limit, budget.output_buffer),
+                                     (options["model_limit"], options["output_buffer"]))
+                    self.assertGreater(actual.tokens_saved, 0)
+                    for name in ("messages_optimized", "tokens_before", "tokens_after", "tokens_saved",
+                                 "block_breakdown", "stable_prefix_hash", "estimated_savings"):
+                        self.assertEqual(getattr(actual, name), getattr(expected, name), name)
+                    self.assertEqual(budget.remaining(actual.tokens_after),
+                                     options["model_limit"] - options["output_buffer"] - expected.tokens_after)
+                    self.assertEqual(session.get_stats()["session"], official.get_stats()["session"])
+                    self.assertEqual(source, messages(anthropic))
+
     def test_explicit_policy_dispatch_after_sdk_simulation(self):
         from copy import deepcopy
         import headroom
@@ -861,6 +913,7 @@ if __name__ == "__main__":
         from verify_analysis import AnalysisTests, PairedAnalysisTests
         from verify_cache_dispatch import CacheDispatchTests, PairedCacheDispatchTests
         from verify_cache_policy import CachePolicyTests, PairedCachePolicyTests
+        from verify_context import ContextTests, PairedContextTests
         from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
@@ -868,6 +921,7 @@ if __name__ == "__main__":
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CacheDispatchTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CachePolicyTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ContextTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
@@ -882,6 +936,7 @@ if __name__ == "__main__":
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedAnalysisTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedCacheDispatchTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedCachePolicyTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedContextTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHookTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
