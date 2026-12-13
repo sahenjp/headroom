@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == '5ef48a4e6ac08750f71a73c1d90cadae52fe797d' &&
-            github.event.head_commit.message == 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54') }}
+      ${{ !(github.event.before == 'a9a187087c480c4d7175e85ed929d4bca5fa950e' &&
+            github.event.head_commit.message == 'ci: trial phase B 30 rows only 7c4cc479 a9a18708 8f7ae51d') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1353,11 +1353,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  phase-a:
-    name: Rust 1.100.1 / frozen link smoke only (not matrix or parity)
+  phase-b:
+    name: Rust 1.100.1 / frozen 30-row measurement (strict exit; not release)
     if: >-
-      github.event.before == '5ef48a4e6ac08750f71a73c1d90cadae52fe797d' &&
-      github.event.head_commit.message == 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54'
+      github.event.before == 'a9a187087c480c4d7175e85ed929d4bca5fa950e' &&
+      github.event.head_commit.message == 'ci: trial phase B 30 rows only 7c4cc479 a9a18708 8f7ae51d'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1366,7 +1366,7 @@ jobs:
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54'
-          parent=5ef48a4e6ac08750f71a73c1d90cadae52fe797d
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase B 30 rows only 7c4cc479 a9a18708 8f7ae51d'
+          parent=a9a187087c480c4d7175e85ed929d4bca5fa950e
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 3d6b968e846d8b27c9d7da2a5899c5bb0b9cb677
+          test "$(git rev-parse "$parent^{tree}")" = 846ecfae91bac0c041b20438e1d6adf2cd4eca42
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 472a514d969efad5f48cdf4da535f0f90a86a9ba040196016bc69136b6e282c3
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 3a942e449fb4e391e221d8f057f6694373c4e1e5c5ddfb15585d434d441ff7f1
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -1405,7 +1405,7 @@ jobs:
           mkdir -m 0700 "$RUNNER_TEMP/phase-a"
           mkdir -m 0700 "$RUNNER_TEMP/phase-a/home" "$RUNNER_TEMP/phase-a/bootstrap"
           sha256sum "$workflow"
-      - name: Prepare frozen link smoke image.py
+      - name: Prepare measured image closure image.py
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/phase-a/image.py" <<'PY'
@@ -1445,7 +1445,14 @@ jobs:
               return json.dumps(v, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
 
           def add(name, src, origin, executable=False):
-              need(re.fullmatch(r"/[a-zA-Z0-9_+./-]+",name) and ".." not in P(name).parts)
+              # Five literal, tracked paths only. Do not widen the general archive grammar.
+              docs = origin=="release" and name in {
+                  "/official/docs/app/(home)/layout.tsx","/official/docs/app/(home)/page.tsx",
+                  "/official/docs/app/docs/[[...slug]]/page.tsx",
+                  "/official/docs/app/llms.mdx/docs/[[...slug]]/route.ts",
+                  "/official/docs/app/og/docs/[...slug]/route.tsx",
+              }
+              need((docs or re.fullmatch(r"/[a-zA-Z0-9_+./-]+",name)) and ".." not in P(name).parts)
               need(name == str(P(name)) and src == src.resolve(strict=True))
               st = src.stat()
               need(stat.S_ISREG(st.st_mode) and st.st_size <= 512*1024**2 and not st.st_mode & 0o6022)
@@ -1678,7 +1685,7 @@ jobs:
               print("Verified linker edge libjansson4:amd64=2.14-2build2 SHA256",records[jansson][-1],flush=True)
 
           PY
-      - name: Append unchanged Docker lifecycle to the frozen link smoke
+      - name: Append bounded isolated measurement lifecycle
         run: |
           set -euo pipefail
           test -f "$RUNNER_TEMP/phase-a/image.py" && test ! -L "$RUNNER_TEMP/phase-a/image.py" || exit 1
@@ -1699,11 +1706,59 @@ jobs:
                   need(len(r.stdout)<limit and len(r.stderr)<limit)
                   return r
 
-          def create(tmp):
+          def catalog(seed,release,ports):
+              # Derive the exact disjoint plan independently of final archive enumeration.
+              # The immutable pre-extension 1083 seal already authenticated all seed rows.
+              plan = {}
+              def group(n,pairs):
+                  rows = list(pairs)
+                  need(len(rows)==n)
+                  for name,origin in rows:
+                      need(name not in plan and name not in ("/lib","/bin","/inventory.json"))
+                      need(not name.startswith(("/lib/","/bin/")))
+                      plan[name] = origin
+              def seal(paths):
+                  return hashlib.sha256("".join(k+"\n" for k in sorted(paths)).encode("ascii")).hexdigest()
+              group(660,((k,v[1]) for k,v in seed.items() if v[1].startswith(("apt:","rust:"))))
+              group(88,((k,"candidate") for k,v in seed.items() if v[1]=="candidate"))
+              group(273,((k,"oracle") for k,v in seed.items() if v[1]=="oracle"))
+              prior = set(plan)
+              group(2973,(("/official/"+k.decode("ascii"),"release") for k in release))
+              group(57,(("/port/"+k.decode("ascii"),"port") for k in ports))
+              group(1,[("/probe.py","phase-a")])
+              need(len(seed)==1083 and len(plan)==4052 and set(seed)<=set(plan))
+              need(all(k in records and plan[k]==v[1] and tuple(records[k])==v for k,v in seed.items()))
+              group(1,[("/usr/bin/headroom","cli")])
+              group(1,[("/usr/bin/headroom-proxy","stock-proxy")])
+              group(3,(("/candidate/debug/"+n,"candidate") for n in
+                       ("examples/sdk_046","examples/verify_046","sse_contract_046")))
+              group(1,[("/launch.py","phase-b")])
+              table = "/wheels/manifest.tsv"
+              group(1,[(table,"wheel-lock")])
+              raw = members[table].read_bytes()
+              need(hashlib.sha256(raw).hexdigest()=="c157159b6db1587097ff01e2efa580f6eb857eca2554f80848e9d9855f0a5990")
+              for name,n in (("base",79),("extras",2)):
+                  group(n,(("/wheels/"+name+"/"+line.rsplit("/",1)[1],"wheel:"+name)
+                           for line in raw.decode("ascii").splitlines() if line.startswith(name+"\t")))
+              known,extra = set(plan)-prior,set(plan)-set(seed)
+              need(len(known)==3119 and seal(known)=="b05bda36d19ab9137c1b01c2e3db4594aadf6b59dc5a123741e7983935bcb36d")
+              need(len(extra)==3057 and seal(extra)=="9f1535958a62a9d0873ab09dfc7668ea30c7bbdef920ac20fb6f8f55928a0e5e")
+              need(len(plan)==4140 and set(plan)==set(members)==set(records))
+              return sorted(plan.items())
+
+          def create(tmp,plan):
               global stage
               stage = "tar"
               rows = [records[n] for n in sorted(records)]
               host = [row for row in rows if row[1].startswith(("apt:","rust:"))]
+              def exact(candidate):
+                  return [(r[0],r[1]) for r in candidate]==plan
+              denied = ["/wheels/base/not-authorized.whl","wheel:base",0o444,1,"0"*64]
+              need(len(host)==660 and len(rows)==4140 and exact(rows))
+              need(not exact(sorted(rows+[denied])) and not exact(rows+[rows[-1]]))
+              need(not exact(sorted([denied]+rows[1:])) and "/inventory.json" not in records)
+              print("Exact catalog 4140; extra, duplicate and substituted member controls denied",flush=True)
+              need(hashlib.sha256(encode(host)).hexdigest()=="5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
               manifest = tmp/"inventory.json"
               manifest.write_bytes(encode(rows))
               print("host-root",len(host),hashlib.sha256(encode(host)).hexdigest(),
@@ -1711,6 +1766,8 @@ jobs:
               add("/inventory.json",manifest,"inventory")
               items = []
               dirs = {str(d) for name in records for d in P(name).parents if str(d) != "/"}
+              need(not dirs.intersection(records) and not dirs.intersection({"/lib","/bin"}))
+              need(len(records)==4141 and set(records)==set(members))
               for name in sorted(dirs | records.keys() | {"/lib","/bin"}):
                   info = tarfile.TarInfo(name[1:])
                   if name in ("/lib","/bin"):
@@ -1760,10 +1817,10 @@ jobs:
               global stage
               import signal, time, uuid
               stage = "budget"
-              need(tmp.resolve(strict=True)==tmp and time.monotonic()+780 < deadline)
+              need(tmp.resolve(strict=True)==tmp and time.monotonic()+1540 < deadline)
               need(re.fullmatch("sha256:[0-9a-f]{64}",image))
-              nonce = "phase-a-"+uuid.uuid4().hex
-              argv = ["/usr/bin/python3.12","-IBS","/probe.py",seal,core]
+              nonce = "phase-b-"+uuid.uuid4().hex
+              argv = ["/usr/bin/python3.12","-IBS","/launch.py",seal,core]
               variables = ["PATH=/toolchain/bin:/bin:/usr/bin","HOME=/tmp","LANG=C.UTF-8",
                            "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
               opts = "rw,exec,nodev,nosuid,size=3221225472,mode=1777"
@@ -1832,7 +1889,7 @@ jobs:
                   need(encode(got[:len(expected)])==encode(expected))
                   need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
                   stage = "start"
-                  result = docker(tmp,"container","start","-a",cid,seconds=680,limit=262144)
+                  result = docker(tmp,"container","start","-a",cid,seconds=1440,limit=262144)
                   code = result.returncode
               finally:
                   cleaning = True
@@ -1845,7 +1902,7 @@ jobs:
                           stage = "state"
                           state,oom,exitcode = info(cid,"State.Status","State.OOMKilled","State.ExitCode")
                           need(type(oom) is bool and type(exitcode) is int)
-                          print("Probe state: exited",state=="exited","OOM",oom,"exit",exitcode,flush=True)
+                          print("Measurement transport: exited",state=="exited","OOM",oom,"exit",exitcode,flush=True)
                           if code is not None:
                               need(state=="exited" and not oom and code==exitcode)
                           stage = checkpoint
@@ -1859,21 +1916,21 @@ jobs:
                           signal.signal(sig,handler)
                   need(not interrupted)
               stage = "output"
-              lines = result.stdout.decode("ascii").splitlines()
-              expected = ["verified:policy-cache-unicode","verified:venv-without-pip"]
-              if lines[:1] == expected[:1]:
-                  print("Measured: 8891 policy lines, 16384 prefix entries, one Unicode invocation per driver",flush=True)
-              if lines and re.fullmatch(r"stop:(inventory|sandbox|compiler|policy|cache|fixture|(?:reference|product)_(?:link|invoke)|recheck|venv):(command|timeout|missing|invalid)",lines[-1]):
-                  print(lines[-1],flush=True)
-              if result.stderr:
-                  tags = [label for token,label in [(b"collect2","collect2"),(b"ld.lld","lld"),(b"error[E0463]","crate"),
-                          (b"not found","missing"),(b"undefined reference","symbol"),(b"shared libraries","loader"),
-                          (b"Permission denied","permission"),(b"cannot find -l","link-input")] if token in result.stderr]
-                  print("stderr categories",sorted(set(tags)),flush=True)
-              need(code==0 and not result.stderr and lines==expected)
-              print("Phase A only: frozen probe feasibility; no SDK, matrix, HTTP or release gate result.")
+              import base64
+              log = result.stdout
+              if re.fullmatch(rb"stop:(?:inventory|elf-format|elf-policy|elf-soname|elf-needed|member|wheel-plan|wheel-identity|descriptor|scheme|startup|collision|wheel-meta|record|venv|extract|installed|sdk|probes|executables|install|metadata|budget|gate|post):(?:command|timeout|missing|invalid)(?::[0-9a-f]{64}){0,3}\n",log):
+                  print(log.decode("ascii").rstrip(),flush=True)
+              need(code==0 and not result.stderr)
+              match = re.fullmatch(rb"result (-?[0-9]{1,3}) ([0-9]{1,5}) ([0-9]{1,5}) ([A-Za-z0-9+/=]*)\n",log)
+              need(match)
+              status,errors,links = map(int,match.groups()[:3])
+              need(errors<=16384 and 5<links<=40005)
+              raw = base64.b64decode(match[4],validate=True)
+              need(len(raw)<=32768 and base64.b64encode(raw)==match[4])
+              print("Transport authenticated: probes repeated; 79 + 2 offline wheels, ELF checks",links,flush=True)
+              return raw,status,errors
           PY
-      - name: Prepare frozen link smoke probe.py
+      - name: Prepare isolated measurement probe.py
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/phase-a/probe.py" <<'PY'
@@ -1980,7 +2037,7 @@ jobs:
               print("stop:" + stage + ":" + reason, flush=True)
               sys.exit(2)
           PY
-      - name: Prepare frozen link smoke main.py
+      - name: Prepare isolated measurement main.py
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/phase-a/main.py" <<'PY'
@@ -1988,7 +2045,7 @@ jobs:
           import hashlib, json, os, re, runpy, shutil, subprocess, sys, time
           from pathlib import Path as P
 
-          deadline = time.monotonic()+1650
+          deadline = time.monotonic()+2450
           root = P.cwd()
           tmp, tool = map(P,sys.argv[1:3])
           trial = sys.argv[3]
@@ -2008,6 +2065,7 @@ jobs:
           example = "fd55a6eb459eaab52cfdcb05991ae355c6ba9fa8a1d97dba610e397e8297378e"
           core = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
           history = {
+              "a9a187087c480c4d7175e85ed929d4bca5fa950e":"c6d258c3a5f1cc80da9132e9d28f677ff80844d0fb84b1c9a99d9a4ac5997286",
               "a503264dc554fc556438b018ccbafa32d3c7bd7a":"1e3a310e488503ec9163b38b45bb021327debba6d36009a8889dcb3861bdea99",
               "fe8ef74cccd144948a0f9a91e97a974c9c8f89ad":"314dd42498ae4a8f2af87be155b118064842105ce72d6febd159bddaa70f4e39",
           }
@@ -2025,6 +2083,14 @@ jobs:
               ".github/ci/verify_icu046.py": "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
               ".github/ci/verify_icu046_git.py": "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
               ".github/ci/verify_dense_cargo_046.py": "aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43"
+          }
+          modules = {
+              "image.py": "6496068c5283ff38d512e7b786d98646989c8443eee5b22eec35fea1fdd36a41",
+              "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
+              "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
+              "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
+              "launch.py": "8cb0a1fe44a6b610537cbb938a41c551d549f2fa27dab48e3704d70a566ebbff",
+              "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
           }
           stage = "inputs"
           G = 1024**3
@@ -2099,7 +2165,7 @@ jobs:
                   need(lines[0].startswith(binary+" 1.100.1 (") and "commit-hash: "+rev in lines and
                        "host: x86_64-unknown-linux-gnu" in lines)
               product()
-              need(shutil.disk_usage(tmp).free >= 8*G)
+              need(shutil.disk_usage(tmp).free >= 10*G)
               stage = "candidate-fetch"
               work.mkdir(mode=0o700)
               clean(root,work)
@@ -2219,13 +2285,89 @@ jobs:
               else:
                   need(len(found)<=1024 and sum((target/k).stat().st_size for k in found)<=1200*1024**2)
               result = found["debug/libheadroom_core.rlib"]
-              print(label,"abi",len(found),hashlib.sha256(image["encode"](found)).hexdigest(),"core",result,flush=True)
+              identity = hashlib.sha256(image["encode"](found)).hexdigest()
+              print(label,"abi",len(found),identity,"core",result,flush=True)
+              if prod:
+                  need(len(found)==88 and identity=="07c5a8e207604060cf05e74401f9feccc6481f9616512772a57f9ceb86874795")
+              else:
+                  need(len(found)==273 and identity=="30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053")
+                  need(result=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
               return result
+
+          def helper(name):
+              p = scratch/name
+              need(sha(p)==modules[name])
+              return runpy.run_path(str(p))
+
+          def phase_a(image):
+              rows = [image["records"][k] for k in sorted(image["records"])]
+              host = [r for r in rows if r[1].startswith(("apt:","rust:"))]
+              full = hashlib.sha256(image["encode"](rows)).hexdigest()
+              subset = hashlib.sha256(image["encode"](host)).hexdigest()
+              print("Replay subset",len(rows),full,"host",len(host),subset,flush=True)
+              need(len(rows)==1083 and full=="d621e47685d4413e15f88710581f51b31edd47615076543d9085a0a20ec020c7")
+              need(len(host)==660 and subset=="5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
+              need(image["records"]["/usr/lib/x86_64-linux-gnu/libjansson.so.4"][-1]==
+                   "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26")
+
+          def additions(image,files,oracle):
+              global stage
+              seed = {k:tuple(v) for k,v in image["records"].items()}
+              stage = "proxy"
+              binary = helper("proxy.py")["proxy"](tmp,scratch,tools,official)
+              stock = "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3"
+              need(sha(binary)==stock)
+              product()
+              reference()
+              stage = "source"
+              add,records = image["add"],image["records"]
+              source = execute("git","-C",scratch/"reference-objects","ls-files","-z").removesuffix(b"\0").split(b"\0")
+              need(len(source)==2973)
+              for key in source:
+                  rel = key.decode("ascii")
+                  p = official/rel
+                  need(".git" not in P(rel).parts and not P(rel).is_absolute() and ".." not in P(rel).parts)
+                  add("/official/"+rel,p,"release",bool(p.stat().st_mode&0o100))
+              release_keys = [r for r in records.values() if r[1]=="release"]
+              need(len(release_keys)==2973 and sum(r[3] for r in release_keys)==78991509)
+              need(sum(r[2]==0o555 for r in release_keys)==22)
+              scripts = execute("git","ls-tree","-r","-z","--name-only","HEAD","--","scripts/","adapters/python-compat/")
+              for key in scripts.removesuffix(b"\0").split(b"\0"):
+                  rel = key.decode("ascii")
+                  need(rel.startswith(("scripts/","adapters/python-compat/")) and ".." not in P(rel).parts)
+                  add("/port/"+rel,root/rel,"port")
+              drivers = [r for r in records.values() if r[1]=="port"]
+              need(len(drivers)==57 and sum(r[3] for r in drivers)==771995)
+              need(records["/port/scripts/compat_046.py"][-1]==pins["scripts/compat_046.py"])
+              stage = "binaries"
+              add("/usr/bin/headroom",tmp/"headroom-ci/headroom","cli",True)
+              add("/usr/bin/headroom-proxy",binary,"stock-proxy",True)
+              paths = {"candidate":"/usr/bin/headroom","native_proxy":"/usr/bin/headroom-proxy",
+                       "native_core":"/oracle/debug/libheadroom_core.rlib",
+                       "candidate_core":"/candidate/debug/libheadroom_core.rlib","rustc":"/toolchain/bin/rustc"}
+              expect = {"candidate":cli,"native_proxy":stock,"native_core":oracle,"candidate_core":core,
+                        "rustc":sha(tools/"rustc")}
+              for key,rel in {"sdk_example":"debug/examples/sdk_046","codec":"debug/examples/verify_046",
+                              "sse_contract":"debug/sse_contract_046"}.items():
+                  paths[key] = "/candidate/"+rel
+                  expect[key] = files[rel]
+                  add(paths[key],tmp/"strict-inputs"/rel,"candidate",True)
+              verified = {k:records[p][-1] for k,p in paths.items()}
+              need(expect==verified)
+              print("Eight actual input digests",image["encode"](verified).decode("ascii"),flush=True)
+              need(sha(scratch/"launch.py")==modules["launch.py"])
+              add("/launch.py",scratch/"launch.py","phase-b")
+              stage = "wheels"
+              helper("wheels.py")["fetch"](image,scratch,official,root,deadline)
+              product()
+              reference()
+              stage = "catalog"
+              return verified,image["catalog"](seed,source,scripts.removesuffix(b"\0").split(b"\0"))
 
           def package(files):
               global stage
               stage = "abi"
-              image = runpy.run_path(str(scratch/"image.py"))
+              image = helper("image.py")
               need(artifacts(image,"candidate",root,tmp/"strict-core",tmp/"strict-core.jsonl",files)==core)
               oracle = artifacts(image,"oracle",official,scratch/"oracle",scratch/"oracle.jsonl")
               add = image["add"]
@@ -2235,6 +2377,7 @@ jobs:
               for group in ("text_crusher","log_compressor","diff_compressor"):
                   for p in (official/"tests/parity/fixtures"/group).glob("*.json"):
                       add("/official/"+p.relative_to(official).as_posix(),p,"release")
+              need(sha(scratch/"probe.py")==modules["probe.py"])
               add("/probe.py",scratch/"probe.py","phase-a")
               stage = "root"
               try:
@@ -2242,27 +2385,1008 @@ jobs:
                   image["linker"]()
                   image["toolchain"](tool)
                   image["closure"]()
-                  ident, seal = image["create"](scratch)
-                  image["run"](scratch,ident,seal,oracle,deadline)
+              finally:
+                  stage = image["status"]()
+              stage = "phase-a"
+              phase_a(image)
+              verified,plan = additions(image,files,oracle)
+              stage = "reserve"
+              need(time.monotonic()+1590<deadline)
+              try:
+                  ident, seal = image["create"](scratch,plan)
+                  return image["run"](scratch,ident,seal,oracle,deadline),verified
               finally:
                   stage = image["status"]()
 
           try:
               setup()
               files = build()
-              package(files)
+              frame,verified = package(files)
               stage = "post"
               reference()
               product()
+              stage = "receipt"
+              validation = helper("sanitizer.py")
+              try:
+                  receipt = validation["validate"](*frame,verified)
+              except validation["Drift"] as drift:
+                  print("Strict evidence rejected:",json.dumps(drift.receipt,sort_keys=True,separators=(",",":")),flush=True)
+                  raise
+              need(receipt["ok"] is True and receipt["full_compatibility"] is False and receipt["gate_exit"]==1)
+              print("Strict measurement incomplete:",json.dumps(receipt,sort_keys=True,separators=(",",":")),flush=True)
           except BaseException as e:
               reason = "timeout" if isinstance(e,subprocess.TimeoutExpired) else (
                   "command" if isinstance(e,subprocess.CalledProcessError) else
                   "missing" if isinstance(e,(FileNotFoundError,ImportError,KeyError)) else "invalid")
-              print("Phase A stopped:",stage,reason,flush=True)
+              print("Phase B stopped:",stage,reason,flush=True)
+              sys.exit(2)
+          sys.exit(receipt["gate_exit"])
+          PY
+      - name: Prepare isolated measurement wheels.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/wheels.py" <<'PY'
+          """Exact reviewed wheel set only. Never resolve, unpack or import packages here."""
+          import hashlib, http.client, json, os, re, shutil, ssl, time, tomllib
+          from pathlib import Path as P
+
+          TSV = "c157159b6db1587097ff01e2efa580f6eb857eca2554f80848e9d9855f0a5990"
+          WHEELS = "files.pythonhosted.org"
+          LOCKS = {
+              "base": ("adapters/python-compat/requirements-linux-x86_64-cp312.txt",
+                       "e87367c3345c400b459ae432bf395b73f89cc7f958fc3e56f6b1ad2688ca1760", 79, 94836829),
+              "extras": ("scripts/gemini_batch_046_requirements.txt",
+                         "107d4238d5079fd1f400bc8d1a8f557f82156930a8c9bfd073b40edac6f446be", 2, 122784),
+          }
+          SDK = "https://files.pythonhosted.org/packages/d4/c6/099a91c0c8f16c3d9236abf0dd8621176d1994929c25e6fabb3396a5a22c/headroom_ai-0.46.0-cp310-abi3-manylinux_2_28_x86_64.whl"
+          release_path = re.compile(r"/pypi/[a-z0-9-]+/[a-z0-9.]+/json")
+          wheel_path = re.compile(r"/packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/[A-Za-z0-9_.-]+\.whl")
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def plan(official,root):
+              uv = (official/"uv.lock").read_bytes()
+              need(sha(uv) == "362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804")
+              packages = tomllib.loads(uv.decode("utf-8"))["package"]
+              rows, names = [], set()
+              for group,(rel,identity,count,total) in LOCKS.items():
+                  config = (root/rel).read_bytes()
+                  need(sha(config) == identity)
+                  start = len(rows)
+                  for line in config.decode("ascii").splitlines():
+                      if not line or line.startswith("#"):
+                          continue
+                      name,version,h = re.fullmatch(r"([a-z0-9-]+)==([0-9a-z.]+) --hash=sha256:([a-f0-9]{64})",line).groups()
+                      need(name not in names)
+                      names.add(name)
+                      if name == "headroom-ai":
+                          need(group == "base" and version == "0.46.0")
+                          need(h == "1302146234c4f8ba4c533b3d70bcfc200ecbf001d7197563545d77ed443c574c")
+                          url,size = SDK,16141597
+                      else:
+                          item, = (w for p in packages if p["name"]==name and p["version"]==version
+                                   and p["source"]=={"registry":"https://pypi.org/simple/"}
+                                   for w in p.get("wheels",[]) if w["hash"]=="sha256:"+h)
+                          url,size = item["url"],item["size"]
+                      path = url.removeprefix("https://"+WHEELS)
+                      need(url=="https://"+WHEELS+path and wheel_path.fullmatch(path))
+                      need(type(size) is int and 0<size<=23995104)
+                      file = P(path).name
+                      dist,rev,py,abi,plat = file.removesuffix(".whl").split("-")
+                      need(dist == name.replace("-","_") and version==rev)
+                      pure = py in ("py3","py2.py3") and abi=="none" and plat=="any"
+                      linux = all(re.fullmatch(r"manylinux(?:1|2014|_2_(?:5|17|28))_x86_64",p) for p in plat.split("."))
+                      native = (py,abi) in {("cp312","cp312"),("cp38","abi3"),("cp39","abi3"),("cp310","abi3"),("py3","none")}
+                      need(pure or group=="base" and linux and native)
+                      rows.append((group,name,version,h,size,url))
+                  need(len(rows)-start==count and sum(r[4] for r in rows[start:])==total)
+              tsv = "".join("\t".join(map(str,row))+"\n" for row in rows).encode("ascii")
+              need(len(names)==len(rows)==81 and len(tsv)==20192 and sha(tsv)==TSV)
+              return rows,tsv
+
+          def unique(pairs):
+              obj = dict(pairs)
+              need(len(obj)==len(pairs))
+              return obj
+
+          def fetch(image,scratch,official,root,deadline):
+              stage,index = "pins",0
+              try:
+                  rows,tsv = plan(official,root)
+                  add = image["add"]
+                  base = scratch/"wheels"
+                  base.mkdir(mode=0o700)
+                  need(base.resolve(strict=True)==base and shutil.disk_usage(base).free>=5*1024**3)
+                  for group in LOCKS:
+                      (base/group).mkdir(mode=0o700)
+                  (base/"manifest.tsv").write_bytes(tsv)
+                  add("/wheels/manifest.tsv",base/"manifest.tsv","wheel-lock")
+                  print("Authenticated 79+2 wheel plan",TSV,"bytes",94959613,flush=True)
+                  stage = "ssl"
+                  tls = ssl.create_default_context()
+                  need(tls.check_hostname and tls.verify_mode==ssl.CERT_REQUIRED)
+                  finish = min(time.monotonic()+300,deadline-1600)
+                  need(finish-time.monotonic()>90)
+                  def get(host,path,limit):
+                      need((host=="pypi.org" and release_path.fullmatch(path)) or
+                           (host==WHEELS and wheel_path.fullmatch(path)))
+                      need(time.monotonic()<finish)
+                      # One direct TLS GET. No redirects, proxy, cookies or authorization.
+                      conn = http.client.HTTPSConnection(host,timeout=15,context=tls)
+                      try:
+                          conn.request("GET",path,headers={"Accept-Encoding":"identity","Connection":"close"})
+                          with conn.getresponse() as res:
+                              need(res.status==200 and res.getheader("Content-Encoding","identity")=="identity")
+                              count = res.getheader("Content-Length")
+                              if count is not None:
+                                  need(count.isdecimal() and 0<int(count)<=limit and not res.chunked)
+                              parts = bytearray()
+                              while len(parts)<=limit:
+                                  need(time.monotonic()<finish)
+                                  chunk = res.read1(min(65536,limit+1-len(parts)))
+                                  if not chunk:
+                                      break
+                                  parts.extend(chunk)
+                              need(0<len(parts)<=limit and (count is None or int(count)==len(parts)))
+                              return bytes(parts)
+                      finally:
+                          conn.close()
+                  stage = "release"
+                  total = 0
+                  for index,(_,name,version,h,size,url) in enumerate(rows,1):
+                      raw = get("pypi.org","/pypi/"+name+"/"+version+"/json",4*1024**2)
+                      total += len(raw)
+                      need(total<=48*1024**2)
+                      doc = json.loads(raw.decode("utf-8"),object_pairs_hook=unique)
+                      info = doc["info"]
+                      need(re.sub("[-_.]+","-",info["name"].lower())==name and info["version"]==version)
+                      need(info["yanked"] is False)
+                      file = P(url).name
+                      record, = (w for w in doc["urls"] if w["filename"]==file)
+                      need(record["yanked"] is False and record["packagetype"]=="bdist_wheel")
+                      need(record["url"]==url and type(record["size"]) is int and record["size"]==size)
+                      need(record["digests"]["sha256"]==h and
+                           record["digests"]["blake2b_256"]=="".join(url.split("/")[-4:-1]))
+                  stage = "download"
+                  total = 0
+                  for index,(group,_,_,h,size,url) in enumerate(rows,1):
+                      raw = get(WHEELS,url.removeprefix("https://"+WHEELS),size)
+                      need(len(raw)==size and sha(raw)==h and raw[:4]==b"PK\x03\x04")
+                      need(hashlib.blake2b(raw,digest_size=32).hexdigest()=="".join(url.split("/")[-4:-1]))
+                      target = base/group/P(url).name
+                      with target.open("xb") as f:
+                          need(f.write(raw)==size)
+                      os.chmod(target,0o444)
+                      dest = "/wheels/"+group+"/"+target.name
+                      add(dest,target,"wheel:"+group)
+                      need(image["records"][dest][-1]==h)
+                      total += size
+                  need(total==94959613 and time.monotonic()<finish)
+                  print("Verified 81 wheel archives; no host install",total,TSV,flush=True)
+              except Exception:
+                  print("Wheel stop",stage,"index",index,flush=True)
+                  raise
+          PY
+      - name: Prepare isolated measurement proxy.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/proxy.py" <<'PY'
+          """Authenticate the separate upstream proxy. No imports from either release tree."""
+          import hashlib, os, pwd, re, shutil, stat, subprocess, sys, time, tomllib
+          from pathlib import Path as P
+
+          G = 1024**3
+          TREE = "64d70561e911eae65e87b7532b8942c4ae2cc030"
+          LOCK = "a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5"
+          PIN = "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def owned(path, directory=True):
+              st = path.lstat()
+              need(st.st_uid == os.geteuid() and not st.st_mode & 0o022 and path.resolve(strict=True) == path)
+              if directory:
+                  need(stat.S_ISDIR(st.st_mode) and st.st_mode & 0o700 == 0o700)
+              else:
+                  need(stat.S_ISREG(st.st_mode))
+              return st
+
+          def sha(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+
+          def source(root,built=False):
+              # Only the private duplicate may contain the stock target directory.
+              owned(root)
+              count = size = 0
+              def obj(tag,data):
+                  return hashlib.sha1(tag+b" "+str(len(data)).encode()+b"\0"+data).digest()
+              def walk(folder):
+                  nonlocal count,size
+                  out = []
+                  for p in folder.iterdir():
+                      name = os.fsencode(p.name)
+                      st = p.lstat()
+                      if built and folder == root and p.name == "target":
+                          owned(p)
+                          continue
+                      if stat.S_ISDIR(st.st_mode):
+                          mode,key,value = b"40000",name+b"/",walk(p)
+                      else:
+                          need(stat.S_ISREG(st.st_mode))
+                          count += 1
+                          size += st.st_size
+                          need(count <= 2973 and size <= 78991509)
+                          mode = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
+                          key,value = name,obj(b"blob",p.read_bytes())
+                      out.append((key,mode+b" "+name+b"\0"+value))
+                  return obj(b"tree",b"".join(row for _,row in sorted(out)))
+              need(walk(root).hex() == TREE and count == 2973 and size == 78991509)
+              need(sha(root/"Cargo.lock") == LOCK)
+
+          def registry(base,root,expected=None):
+              for p in (base.parent,base,base/"bin"):
+                  owned(p)
+              for p in (base,*(folder/".cargo" for folder in (root,*root.parents))):
+                  need(not p.is_symlink())
+                  for name in ("credentials","credentials.toml","config","config.toml"):
+                      need(not os.path.lexists(p/name))
+              need(not os.path.lexists(base/"git"))
+              reg = base/"registry"
+              if expected is None:
+                  if os.path.lexists(reg):
+                      owned(reg)
+                      need(not any(reg.iterdir()))
+                  return
+              owned(reg)
+              owned(reg/"cache")
+              folder, = (reg/"cache").iterdir()
+              owned(folder)
+              need(re.fullmatch(r"index[.]crates[.]io-[0-9a-f]{16}",folder.name))
+              need(set(expected) == {p.name for p in folder.iterdir()})
+              total = 0
+              for key,pin in expected.items():
+                  p = folder/key
+                  st = owned(p,False)
+                  total += st.st_size
+                  need(st.st_nlink == 1 and 0 < st.st_size <= 64*1024**2 and total <= 512*1024**2)
+                  need(sha(p) == pin)
+              print("Verified upstream proxy archives",len(expected),total,flush=True)
+
+          def proxy(tmp,scratch,tools,official):
+              phase = "identity"
+              try:
+                  end = time.monotonic()+840
+                  uid = os.getuid()
+                  need(uid == os.geteuid() != 0 and __debug__ and sys.flags.isolated and sys.flags.no_site)
+                  need(sys.version_info[:3] == (3,12,3) and sys.dont_write_bytecode)
+                  user = pwd.getpwuid(uid)
+                  home = P(user.pw_dir)
+                  need(user.pw_name == "runner" and home == P("/home")/user.pw_name)
+                  need(tmp == home/"work/_temp" and scratch == tmp/"phase-a" and official == scratch/"official")
+                  need(tools == scratch/"rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/bin")
+                  owned(scratch)
+                  need(shutil.disk_usage(tmp).free >= 8*G)
+                  # Never build in the pristine release or in the core-only ABI target.
+                  work = tmp/("metering."+os.urandom(4).hex())
+                  work.mkdir(mode=0o700)
+                  owned(work)
+                  src,base = work/"reference",home/".cargo"
+                  (work/"home").mkdir(mode=0o700)
+                  env = {"HOME":str(work/"home"),"CARGO_HOME":str(base),"PATH":str(tools)+":/usr/bin:/bin",
+                         "LANG":"C.UTF-8","CARGO_INCREMENTAL":"0","CARGO_PROFILE_DEV_DEBUG":"0",
+                         "CARGO_PROFILE_TEST_DEBUG":"0","CARGO_TERM_COLOR":"never","GIT_TERMINAL_PROMPT":"0",
+                         "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1","AWS_EC2_METADATA_DISABLED":"true"}
+                  phase = "source"
+                  source(official)
+                  shutil.copytree(official,src,symlinks=True,copy_function=shutil.copy)
+                  source(src)
+                  need(not os.path.lexists(src/"target"))
+                  expected = {}
+                  for row in tomllib.loads((src/"Cargo.lock").read_text("utf-8"))["package"]:
+                      if "source" in row:
+                          need(row["source"] == "registry+https://github.com/rust-lang/crates.io-index")
+                          name = row["name"]+"-"+row["version"]+".crate"
+                          need(P(name).name == name and name not in expected and re.fullmatch("[0-9a-f]{64}",row["checksum"]))
+                          expected[name] = row["checksum"]
+                  need(0 < len(expected) <= 2048)
+                  phase = "stock"
+                  registry(base,src)
+                  shim = base/"bin/cargo"
+                  real = shim.resolve(strict=True)
+                  need(shim.lstat().st_uid == uid and real in {shim,base/"bin/rustup"} and os.access(real,os.X_OK))
+                  owned(real,False)
+                  phase = "tool"
+                  for name,rev in (("rustc","20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"),
+                                   ("cargo","3acc79c0c841844675bc53a605922dbfc441e750")):
+                      binary = tools/name
+                      owned(binary,False)
+                      lines = subprocess.run([binary,"-Vv"],env=env,cwd=src,stdin=subprocess.DEVNULL,
+                                             capture_output=True,timeout=10,check=True,text=True).stdout.splitlines()
+                      need(lines[0].startswith(name+" 1.100.1 (") and "commit-hash: "+rev in lines
+                           and "host: x86_64-unknown-linux-gnu" in lines)
+                  def run(limit,*args):
+                      seconds = min(limit,int(end-time.monotonic())-15)
+                      need(seconds>0)
+                      subprocess.run(["/usr/bin/timeout","-k","5s",str(seconds)+"s",tools/"cargo",*args],
+                                     cwd=src,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL,timeout=seconds+10,check=True)
+                  phase = "fetch"
+                  run(300,"fetch","--locked")
+                  phase = "archives"
+                  source(src)
+                  registry(base,src,expected)
+                  need(not os.path.lexists(src/"target"))
+                  phase = "build"
+                  env["CARGO_NET_OFFLINE"] = "true"
+                  run(480,"build","--locked","--offline","-p","headroom-proxy","--bin","headroom-proxy")
+                  phase = "post"
+                  source(src,True)
+                  source(official)
+                  registry(base,src,expected)
+                  binary = src/"target/debug/headroom-proxy"
+                  phase = "identity"
+                  st = owned(binary,False)
+                  need(0 < st.st_size <= 256*1024**2 and os.access(binary,os.X_OK) and not st.st_mode & 0o6000)
+                  digest = sha(binary)
+                  print("Measured official proxy SHA256",digest,flush=True)
+                  need(digest == PIN and shutil.disk_usage(tmp).free >= 5*G and time.monotonic() < end)
+                  return binary
+              except Exception:
+                  print("Upstream proxy stopped:",phase,flush=True)
+                  raise
+          PY
+      - name: Prepare isolated measurement launch.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/launch.py" <<'PY'
+          """Read-only, networkless, nonroot launcher. No credentials; no package bootstrapper."""
+          import base64, hashlib, json, os, selectors, signal, socket, stat, struct
+          import subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          stage = "inventory"
+          allowed = set()
+          links = 0
+          link_detail = ""
+          end = time.monotonic()+1400
+          target = "/usr/bin/python3.12"
+          driver = "/port/scripts/compat_046.py"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(file):
+              with file.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+
+          def inventory():
+              file = Path("/inventory.json")
+              need(sha(file)==sys.argv[1])
+              for name,origin,mode,size,digest in json.loads(file.read_bytes()):
+                  p = Path(name)
+                  st = p.lstat()
+                  need(p.is_absolute() and p.resolve(strict=True)==p and stat.S_ISREG(st.st_mode))
+                  need(st.st_mode & 0o7777==mode and st.st_uid==st.st_gid==0)
+                  need(st.st_size==size and sha(p)==digest)
+                  if origin.startswith("apt:") and p.parent==Path("/usr/lib/x86_64-linux-gnu"):
+                      allowed.add(p.name)
+              need(sha(Path(driver))=="03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d")
+
+          def mark(label,wheel="",member=None,reason=None):
+              global stage,link_detail
+              stage = label
+              detail = [wheel] if wheel else []
+              if member is not None:
+                  detail.append(hashlib.sha256(member.encode("utf-8","surrogatepass")).hexdigest())
+              if reason is not None:
+                  detail.append(hashlib.sha256(reason).hexdigest())
+              link_detail = ":".join(detail)
+
+          def wheel_elf(path,raw=None,wheel=""):
+              # Read-only parser: no dlopen, execution or package extraction.
+              global links
+              if raw is None:
+                  need(path.stat().st_size<=256*1024**2)
+                  raw = path.read_bytes()
+              if not raw.startswith(b"\x7fELF"):
+                  need(not path.name.endswith(".so") and ".so." not in path.name)
+                  return
+              member = str(path)
+              mark("elf-format",wheel,member)
+              need(raw[4:7]==b"\x02\x01\x01" and raw[18:20]==b">\x00")
+              kind, = struct.unpack_from("<H",raw,16)
+              start, = struct.unpack_from("<Q",raw,32)
+              size,count = struct.unpack_from("<HH",raw,54)
+              need(kind in (2,3) and size==56 and 1<=count<=128 and 64<=start<=len(raw)-size*count)
+              loads,dyn = [],[]
+              for i in range(count):
+                  code,_,pos,addr,_,length,_,_ = struct.unpack_from("<IIQQQQQQ",raw,start+i*size)
+                  need(pos+length<=len(raw))
+                  if code==1:
+                      loads.append((pos,addr,length))
+                  elif code==2:
+                      dyn.append((pos,length))
+                  elif code==3:
+                      need(raw[pos:pos+length]==b"/lib64/ld-linux-x86-64.so.2\0")
+              (pos,length), = dyn
+              need(0<length<=32768 and length%16==0)
+              entries = []
+              for tag,index in struct.iter_unpack("<qQ",raw[pos:pos+length]):
+                  if tag==0:
+                      break
+                  # No RPATH, RUNPATH, FILTER, AUXILIARY, AUDIT or DEPAUDIT.
+                  if tag in (15,29,0x7fffffff,0x7ffffffd,0x6ffffefc,0x6ffffefb):
+                      mark("elf-policy",wheel,member,str(tag).encode("ascii"))
+                      raise ValueError()
+                  entries.append((tag,index))
+              else:
+                  raise ValueError()
+              string, = [i for t,i in entries if t==5]
+              length, = [i for t,i in entries if t==10]
+              begin, = [pos+string-addr for pos,addr,n in loads if addr<=string and string+length<=addr+n]
+              table = raw[begin:begin+length]
+              need(sum(t==14 for t,_ in entries)<=1)
+              for tag,index in entries:
+                  if tag==14:
+                      mark("elf-soname",wheel,member)
+                      need(index<length and table[index:table.index(b"\0",index)]==path.name.encode())
+                  if tag==1:
+                      need(index<length)
+                      name = table[index:table.index(b"\0",index)]
+                      mark("elf-needed",wheel,member,name)
+                      so = name.decode("ascii")
+                      need(so in allowed and so in {
+                          "libc.so.6","libm.so.6","libpthread.so.0","libdl.so.2","librt.so.1","libutil.so.1",
+                          "libgcc_s.so.1","libstdc++.so.6","libz.so.1","ld-linux-x86-64.so.2",
+                      })
+              links += 1
+              mark("member",wheel,member)
+
+          def capture(*argv,timeout,out_cap=32768,err_cap=16384):
+              # Pipe caps do not limit the size of temporary linker outputs or SDK files.
+              limit = min(time.monotonic()+timeout,end)
+              need(time.monotonic()<limit)
+              outputs = [bytearray(),bytearray()]
+              with selectors.DefaultSelector() as poll, subprocess.Popen(
+                      argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                      start_new_session=True,close_fds=True) as proc:
+                  try:
+                      poll.register(proc.stdout,selectors.EVENT_READ,(0,out_cap))
+                      poll.register(proc.stderr,selectors.EVENT_READ,(1,err_cap))
+                      while poll.get_map():
+                          remaining = limit-time.monotonic()
+                          if remaining<=0:
+                              raise subprocess.TimeoutExpired("child",timeout)
+                          for key,_ in poll.select(remaining):
+                              i,cap = key.data
+                              chunk = os.read(key.fd,min(16384,cap+1-len(outputs[i])))
+                              if not chunk:
+                                  poll.unregister(key.fd)
+                              else:
+                                  outputs[i].extend(chunk)
+                                  need(len(outputs[i])<=cap)
+                      code = proc.wait(timeout=max(0,limit-time.monotonic()))
+                  except BaseException:
+                      try:
+                          os.killpg(proc.pid,signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      raise
+              return code,bytes(outputs[0]),len(outputs[1])
+
+          def quiet(*args,timeout=120):
+              code,_,errors = capture(*args,timeout=timeout)
+              need(code==0 and errors==0)
+
+          def reserve(layout,parts,directory):
+              # One casefold namespace per target. Shared directories are valid.
+              files,dirs = layout
+              need(1<=len(parts)<=64)
+              name = ""
+              for i,part in enumerate(parts,1):
+                  name += ("/" if i>1 else "")+part.casefold()
+                  need(len(name)<=1024 and name not in files)
+                  if directory or i<len(parts):
+                      dirs.add(name)
+                  else:
+                      need(name not in dirs)
+                      files.add(name)
+                  need(len(files)+len(dirs)<=80000)
+
+          def install():
+              # Sandbox only, immediately after authenticated inventory and before any SDK import.
+              import base64, csv, hashlib, io, json, os, re, stat, sys, zipfile
+              from pathlib import Path as P
+              from email.parser import BytesParser
+              from itertools import product
+              def sha(p):
+                  with p.open("rb") as f:
+                      return hashlib.file_digest(f,"sha256").hexdigest()
+              sdk, extra, root = P("/tmp/sdk"), P("/tmp/extras"), P("/port")
+              py = sdk/"bin/python"
+              ref = root/"adapters/python-compat/headroom_reference.py"
+              need(sha(ref)=="e30699d1227b119050ee66bc85d4fa81a0a46bc97a380fb35bd201119318aa4b")
+              need(os.getuid()==65534 and not any(os.path.lexists(p) for p in (sdk,extra)))
+              groups = [
+                  ("base",sdk/"lib/python3.12/site-packages",79,root/"adapters/python-compat/requirements-linux-x86_64-cp312.txt",
+                   "e87367c3345c400b459ae432bf395b73f89cc7f958fc3e56f6b1ad2688ca1760"),
+                  ("extras",extra,2,root/"scripts/gemini_batch_046_requirements.txt",
+                   "107d4238d5079fd1f400bc8d1a8f557f82156930a8c9bfd073b40edac6f446be")]
+              table = P("/wheels/manifest.tsv")
+              need(table.stat().st_size==20192 and sha(table)=="c157159b6db1587097ff01e2efa580f6eb857eca2554f80848e9d9855f0a5990")
+              plan = {}
+              for row in table.read_text("ascii").splitlines():
+                  label,k,v,h,size,url = row.split("\t")
+                  file = P("/wheels")/label/url.rsplit("/",1)[-1]
+                  need(file not in plan)
+                  plan[file] = ((k,v),h,int(size))
+              need(len(plan)==81)
+              total = packed = count = 0
+              versions, paths, installed, batches = [], set(), {}, []
+              protected = {n.casefold() for n in sys.stdlib_module_names}|{"__hello__","__phello__","scripts"}
+              # All descriptors, member bytes, RECORDs and ELF edges must be admitted
+              # before we create a venv or write any package file to tmpfs.
+              for label, dest, n, lock, pin in groups:
+                  mark("wheel-plan")
+                  layout = (set(),set())
+                  need(sha(lock)==pin)
+                  rows = [re.fullmatch(r"([-a-z0-9]+)==([a-z0-9.]+) --hash=sha256:([0-9a-f]{64})",l).groups()
+                          for l in lock.read_text("ascii").splitlines() if l and not l.startswith("#")]
+                  hashes = {h:(k,v) for k,v,h in rows}
+                  versions.append(sorted((k,v) for k,v,h in rows))
+                  need(len(hashes)==len({k for k,v,h in rows})==len(rows)==n)
+                  wheels = sorted((P("/wheels")/label).iterdir())
+                  need(len(wheels)==n)
+                  for p in wheels:
+                      wheel = plan[p][1]
+                      mark("wheel-identity",wheel)
+                      st = p.lstat()
+                      need(p.suffix==".whl" and p==p.resolve(strict=True) and stat.S_ISREG(st.st_mode))
+                      need(st.st_uid==st.st_gid==0 and st.st_nlink==1 and st.st_mode & 0o7777==0o444)
+                      packed += st.st_size
+                      need(0<st.st_size<=23995104 and packed<=94959613)
+                      kver,h,size = plan.pop(p)
+                      need(size==st.st_size and sha(p)==h and hashes.pop(h)==kver)
+                      norm = lambda n: re.sub("[-_.]+","-",n.lower())
+                      fn = p.name[:-4].split("-")
+                      need(len(fn) in (5,6) and (norm(fn[0]),fn[1])==kver)
+                      dist = fn[0]+"-"+fn[1]+".dist-info"
+                      with zipfile.ZipFile(p) as z:
+                          actual, written, approved = {}, set(), {}
+                          batches.append((p,dest,wheel,approved))
+                          need(len(z.infolist())+count<=40000)
+                          for i in z.infolist():
+                              name = i.filename
+                              mark("descriptor",wheel,name)
+                              need(name not in written)
+                              written.add(name)
+                              parts = name.removesuffix("/").split("/")
+                              mode = i.external_attr >> 16
+                              count += 1
+                              total += i.file_size
+                              need(count<=40000 and total<=768*1024**2 and i.file_size<=96*1024**2)
+                              need(i.orig_filename==name and len(name)<=512 and "\\" not in name and name.isprintable())
+                              need(not i.flag_bits&1 and i.compress_type in (0,8) and not mode&0o6000)
+                              mark("scheme",wheel,name)
+                              need(not any(part.casefold().endswith(".data") for part in parts))
+                              mark("startup",wheel,name)
+                              need(parts[0].casefold().split(".")[0] not in protected)
+                              if parts[0].lower().endswith((".egg-info",".dist-info")):
+                                  need(parts[0]==dist)
+                              for part in parts:
+                                  q = part.casefold()
+                                  need(q not in ("",".","..","__pycache__") and
+                                       q.split(".")[0] not in ("sitecustomize","usercustomize") and
+                                       not q.endswith((".pth","._pth",".egg-link",".pyc",".pyo",".data")))
+                              mark("collision",wheel,name)
+                              reserve(layout,parts,i.is_dir())
+                              if i.is_dir():
+                                  need(i.file_size==0 and stat.S_IFMT(mode) in (0,stat.S_IFDIR))
+                                  approved[name] = None
+                                  continue
+                              need(stat.S_IFMT(mode) in (0,stat.S_IFREG) and name.casefold() not in paths)
+                              paths.add(name.casefold())
+                              out = dest/name
+                              mark("member",wheel,name)
+                              need(out.is_relative_to(dest))
+                              b = z.read(i)
+                              need(len(b)==i.file_size)
+                              if label=="extras":
+                                  need(not b.startswith(b"\x7fELF") and not name.endswith((".so",".pyd",".dll",".dylib")))
+                              wheel_elf(P(name),b,wheel)
+                              approved[name] = 0o555 if mode&0o111 else 0o444
+                              h = hashlib.sha256(b).digest()
+                              installed[out] = h.hex()
+                              actual[name] = ["sha256="+base64.urlsafe_b64encode(h).decode().rstrip("="),str(len(b))]
+                          mark("wheel-meta",wheel)
+                          record, = [k for k in actual if re.fullmatch(r"[^/]+\.dist-info/RECORD",k)]
+                          need(record==dist+"/RECORD")
+                          def meta(name):
+                              key = dist+"/"+name
+                              mark("wheel-meta",wheel,key)
+                              need(key in actual and z.getinfo(key).file_size<=2*1024**2)
+                              return BytesParser().parsebytes(z.read(key),headersonly=True)
+                          def one(m,key):
+                              v, = m.get_all(key,[])
+                              return v
+                          m, w = meta("METADATA"),meta("WHEEL")
+                          need((norm(one(m,"Name")),one(m,"Version"))==kver)
+                          need(one(w,"Wheel-Version")=="1.0")
+                          need(one(w,"Root-Is-Purelib").lower() in (("true",) if label=="extras" else ("true","false")))
+                          tags = {"-".join(t) for t in product(*(v.split(".") for v in fn[-3:]))}
+                          need(w.get_all("Tag") and set(w.get_all("Tag"))<=tags)
+                          need(label!="extras" or tags=={"py3-none-any"})
+                          actual[record] = ["",""]
+                          mark("record",wheel,record)
+                          with io.TextIOWrapper(z.open(record),encoding="utf-8",newline="") as f:
+                              for k,h,size in csv.reader(f,strict=True):
+                                  need(actual.pop(k)==[h,size])
+                          need(not actual)
+                  mark("wheel-plan")
+                  need(not hashes)
+              need(not plan and packed==94959613)
+              need(not set(dict(versions[0])) & set(dict(versions[1])))
+              mark("venv")
+              quiet(sys.executable,"-IB","-m","venv","--without-pip","--copies",sdk)
+              need(py.resolve(strict=True)==py and sha(py)==sha(P("/usr/bin/python3.12")))
+              extra.mkdir(mode=0o700)
+              for _,dest,*_ in groups:
+                  need(dest.resolve(strict=True)==dest and not list(dest.iterdir()))
+              for p,dest,wheel,approved in batches:
+                  mark("extract",wheel)
+                  need(sha(p)==wheel)
+                  with zipfile.ZipFile(p) as z:
+                      need(z.namelist()==list(approved))
+                      for name,mode in approved.items():
+                          mark("extract",wheel,name)
+                          out = dest/name
+                          need(out.resolve(strict=False)==out)
+                          if mode is None:
+                              out.mkdir(parents=True,exist_ok=True)
+                              continue
+                          out.parent.mkdir(parents=True,exist_ok=True)
+                          b = z.read(name)
+                          need(hashlib.sha256(b).hexdigest()==installed[out])
+                          with out.open("xb") as f:
+                              need(f.write(b)==len(b))
+                          out.chmod(mode)
+              mark("installed")
+              for p,h in installed.items():
+                  need(p==p.resolve(strict=True) and p.stat().st_nlink==1 and sha(p)==h)
+              mark("sdk")
+              check = r'''
+          import importlib.metadata as md, importlib.util as iu, json, re, runpy, sys
+          assert __debug__ and sys.prefix=="/tmp/sdk" and sys.prefix!=sys.base_prefix
+          assert "/tmp/extras" not in sys.path and all(iu.find_spec(n) is None for n in ("fastapi","annotated_doc","pip"))
+          def pairs(ds):
+              return sorted([re.sub("[-_.]+","-",d.metadata["Name"].lower()),d.version] for d in ds)
+          a,b = json.loads(sys.argv[1])
+          assert pairs(md.distributions())==a and pairs(md.distributions(path=["/tmp/extras"]))==b
+          assert runpy.run_path(sys.argv[2])["verify_runtime"]()==611
+          '''
+              quiet(py,"-IB","-c",check,json.dumps(versions),ref)
+              return py,extra
+
+          def snapshot():
+              total = 0
+              h = hashlib.sha256()
+              for base in (Path("/tmp/sdk"),Path("/tmp/extras")):
+                  need(base.resolve(strict=True)==base and base.is_dir())
+                  for p in sorted(base.rglob("*")):
+                      st = p.lstat()
+                      need(st.st_uid==65534)
+                      if stat.S_ISDIR(st.st_mode):
+                          digest = "directory"
+                      elif stat.S_ISLNK(st.st_mode):
+                          need(p == Path("/tmp/sdk/lib64") and os.readlink(p)=="lib")
+                          digest = "lib64"
+                      else:
+                          total += st.st_size
+                          need(total<=900*1024**2 and stat.S_ISREG(st.st_mode) and st.st_nlink==1)
+                          digest = sha(p)
+                      h.update(json.dumps([str(p),st.st_mode,digest]).encode()+b"\n")
+              return h.digest()
+
+          def audit(py):
+              code = r'''
+          import importlib.metadata as md, sys
+          from packaging.requirements import Requirement
+          from packaging.specifiers import SpecifierSet
+          from packaging.utils import canonicalize_name as canon
+          assert __debug__ and sys.version_info[:3]==(3,12,3)
+          def validate(ds,versions):
+              for d in ds:
+                  if v:=d.metadata.get("Requires-Python"):
+                      assert "3.12.3" in SpecifierSet(v)
+                  for line in d.requires or []:
+                      r = Requirement(line)
+                      assert not r.url
+                      if not r.marker or r.marker.evaluate(environment={"extra":""}):
+                          assert versions[canon(r.name)] in r.specifier
+          base = list(md.distributions())
+          extras = list(md.distributions(path=["/tmp/extras"]))
+          versions = {canon(d.metadata["Name"]):d.version for d in base}
+          assert len(versions)==79
+          validate(base,versions)
+          versions.update((canon(d.metadata["Name"]),d.version) for d in extras)
+          assert len(versions)==81
+          validate(extras,versions)
+          '''
+              quiet(py,"-IB","-c",code,timeout=30)
+
+          def launch():
+              global stage
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+              need(sys.executable==target and sys.version_info[:3]==(3,12,3))
+              need(os.getuid()==os.getgid()==65534 and os.statvfs("/").f_flag&os.ST_RDONLY)
+              need([s for _,s in socket.if_nameindex()]==["lo"] and Path.cwd()==Path("/tmp"))
+              inventory()
+              stage = "probes"
+              code,out,errors = capture(target,"-IBS","/probe.py",*sys.argv[1:],timeout=220)
+              need(code==errors==0 and out==b"verified:policy-cache-unicode\nverified:venv-without-pip\n")
+              stage = "executables"
+              fixed = [Path(p) for p in (
+                  "/usr/bin/headroom","/usr/bin/headroom-proxy","/candidate/debug/examples/sdk_046",
+                  "/candidate/debug/examples/verify_046","/candidate/debug/sse_contract_046")]
+              for p in fixed:
+                  wheel_elf(p)
+              mark("executables")
+              need(links==5)
+              stage = "install"
+              py,extra = install()
+              need(links>5)
+              stage = "metadata"
+              audit(py)
+              before = snapshot()
+              stage = "budget"
+              space = os.statvfs("/tmp")
+              need(space.f_frsize*space.f_bavail>=2*1024**3 and time.monotonic()+1110<end)
+              stage = "gate"
+              code,out,errors = capture(target,"-IB",driver,
+                  "--candidate",fixed[0],"--upstream","/official","--native-proxy",fixed[1],"--python",py,
+                  "--sdk-example",fixed[2],"--gemini-extras",extra,"--codec",fixed[3],"--sse-contract",fixed[4],
+                  "--native-core","/oracle/debug/libheadroom_core.rlib",
+                  "--candidate-core","/candidate/debug/libheadroom_core.rlib","--rustc","/toolchain/bin/rustc",timeout=1080)
+              stage = "post"
+              inventory()
+              need(snapshot()==before and time.monotonic()<end and 5<links<=40005)
+              # One bounded binary-safe frame for the trusted host validator, not a runner log.
+              print("result",code,errors,links,base64.b64encode(out).decode("ascii"),flush=True)
+
+          try:
+              launch()
+          except BaseException as exc:
+              reason = "timeout" if isinstance(exc,subprocess.TimeoutExpired) else (
+                  "command" if isinstance(exc,subprocess.CalledProcessError) else
+                  "missing" if isinstance(exc,(FileNotFoundError,ImportError,KeyError)) else "invalid")
+              detail = ":"+link_detail if link_detail else ""
+              print("stop:"+stage+":"+reason+detail,flush=True)
               sys.exit(2)
           PY
-      - name: Prepare isolated compiler and locked inputs; test only inside scratch
-        timeout-minutes: 33
+      - name: Prepare isolated measurement sanitizer.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/sanitizer.py" <<'PY'
+          """Closed receipt for one frozen v0.46.0 profile. Read no files; print nothing.
+
+          The caller authenticates the full build, host, artifact set and clean transport
+          before this boundary. A valid receipt is evidence, NOT a successful gate.
+          """
+          import hashlib
+          import json
+          import re
+          import sys
+
+
+          REFERENCE = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+          BASELINE = "70fa0dac6b50b08c62d5e080d8cfebd82414322e707c31ba739d1598223e3a30"
+          GATE = "03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d"
+          PRODUCT = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+          PINS = {
+              "candidate": "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663",
+              "candidate_core": "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203",
+              "native_proxy": "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3",
+              "native_core": "1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac",
+          }
+          KEYS = set(PINS) | {"codec", "sdk_example", "sse_contract", "rustc"}
+          STATES = ("pass", "different", "unverified", "reference_only", "error")
+          # Frozen prior row status and SHA-256 of compact sorted JSON after _fixed().
+          # The seven excluded leaves each have their own check below.
+          ROWS = {
+              "all_transforms": ("different", "cf7dd5fd6a8ae6c7fa38de609c53443e2574551b37b0f9e91cf3bf7d72555355"),
+              "cloud_dispatch": ("unverified", "31dcba49b13f716d088245032f056f878cb45e8189035822f25560cc57e642b1"),
+              "decoder": ("pass", "63ac8e3ce5b65dc2600325309dad66638d6f63a082d34e62e8aabcec90495a9f"),
+              "external_integrations": ("unverified", "9dea7eafc1f8c75b840f69115430852f9c58941a2fd18ca328bfe34bb4fe0592"),
+              "fixed_origin_guards": ("pass", "f5cf554e8d0c0adf6bc0d99e9c0a9a68e28553688b8e4c3a5a813b9cd5d1e9b9"),
+              "gemini_inline_orchestration": ("different", "644ada151980776e244451dff9ce071bcb11f4ca2646380bb09fe4ca89090c7e"),
+              "gemini_restart_and_file_behavior": ("pass", "9a8f91f1b8184c21bef7159409f46cde9f8076bf44f23c93d8165a4f1169fc01"),
+              "local_tls": ("pass", "0cf2cff415ef88eef69b826bfad49abb04c1db9127a50ec4d3489f39feb6ed24"),
+              "lossless_cli": ("pass", "91dd358fefed989c5fd3bdc91ab277e56a4d9caaf2daa395622f9fa10b2881e6"),
+              "native_client_policy": ("pass", "7a0ae96ec0bfcdd6ae772c011cc01bf72323a043621e3d2a2316d0d4ee0a52af"),
+              "native_force_off": ("pass", "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312"),
+              "native_frozen_prefix": ("different", "c8f455914b53b510423174b29f04784287f73d6a867841ad8ef71f47923e40db"),
+              "native_http_sse": ("pass", "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312"),
+              "native_interceptor_off": ("pass", "51e6646baaa817f94bab01fd0261d430ffb92cdc7bb4d6eecfa239259ec2f40f"),
+              "native_listener_controls": ("different", "4c6906d59bc0a6e7994141d338e9d373c99087b814686b15c6ae8abb7557237a"),
+              "native_local_host": ("pass", "11c58497382e027b0d7bf24afbd6a16ef0d527983b02cc7de7d7da22cafc11d9"),
+              "native_opaque_responses": ("pass", "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312"),
+              "native_option_names": ("different", "f1162704fa7acced74ae1bb5bd6502c836489aabeb16ee4a2ef3f4267c98ea25"),
+              "native_rollout": ("unverified", "4cb0cfa9057c21da2cc1a1fb42cf6608041e034681cffc46b72f97fd7741884e"),
+              "native_rollout_matrix": ("pass", "bed2bbea037ffe2449098eb074180cd8072880b5bbd52d1048dcfeffcb266f1a"),
+              "port_binary": ("pass", "117367705c6e7ef5d779dd71de15a95ee62339e1ef635f08246f8e1ec99167e2"),
+              "provider_accounts": ("unverified", "347d2e0565873f9050cd22a858c00c3c7d7edc5d832b356e4b1c06e75ac099dc"),
+              "python_bridge": ("pass", "baf694972dd6be83751a95518faa03e9757e4d887ff7759157a98c27c74a3b7b"),
+              "python_delegated_types": ("reference_only", "955145576f7e23a47e3abb5f71b7ccb4564690571197b890b8a82682ddf79265"),
+              "python_export_contract": ("pass", "3ede303b04ffb6f8f52d821df1b004ad6407a05db2c7df58988e7973f68ee00c"),
+              "python_independent_implementation": ("different", "94643f5817ed80beff058af480542f29cee2094f472e8adf4586673c8aeaff3c"),
+              "python_sse_policy_and_regular_cli": ("pass", "95a40d660ad1bd005c2c4b0f80051ad93940f9bc1397748946a4460cfa980e6e"),
+              "release_source": ("pass", "333f79ab7cc174584d2c8a96ce2ae8935e145aaa606c8232862e8ff6e5fefa6b"),
+              "sse_public_api": ("pass", "edd8ec619fa3103bdbe87d385d0b20b79563c49a3c90d2c76097314e342fc18d"),
+              "upstream_binary": ("pass", "117367705c6e7ef5d779dd71de15a95ee62339e1ef635f08246f8e1ec99167e2"),
+          }
+          SAFETY = ("global_segments_gt_8192", "sparse_segments_gt_8192",
+                    "content_bytes_gt_131072", "query_bytes_gt_1024", "premarked_ccr")
+
+
+          class Drift(ValueError):
+              """Only .receipt may be serialized by the trusted caller."""
+
+              def __init__(self, data, category, rows=()):
+                  super().__init__(category)
+                  self.receipt = dict(data, ok=False, category=category, deviations=sorted(rows))
+
+
+          def _sha(b):
+              return hashlib.sha256(b).hexdigest()
+
+
+          def _digest(obj):
+              return _sha(json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True, allow_nan=False).encode("ascii"))
+
+
+          def _reject(*_):
+              raise ValueError()
+
+
+          def _pairs(items):
+              obj = dict(items)
+              if len(obj) != len(items):
+                  _reject()
+              return obj
+
+
+          def _number(s):
+              if len(s) > 9 or s.startswith("-"):
+                  _reject()
+              return int(s)
+
+
+          def _fixed(name, row, verified):
+              # Drop only checked runtime leaves, on an independent JSON copy.
+              r = json.loads(json.dumps(row))
+              if name == "port_binary":
+                  if r.pop("sha256") != verified["candidate"]:
+                      _reject()
+              elif name == "upstream_binary":
+                  if r.pop("sha256") != verified["native_proxy"]:
+                      _reject()
+              elif name == "python_bridge":
+                  if r["local_examples"].pop("sha256") != verified["sdk_example"]:
+                      _reject()
+              elif name == "all_transforms":
+                  for key in ("native_core", "candidate_core"):
+                      if r.pop(key + "_sha256") != verified[key]:
+                          _reject()
+                  fields = r["cases"]["text_crusher"].pop("fields")
+                  if type(fields) is not int or fields not in (5, 6):
+                      _reject()
+                  # All four other groups must match fully, by the remainder hash.
+                  if r.pop("status") != ("different" if fields == 5 else "unverified"):
+                      _reject()
+              return _digest(r)
+
+
+          def _inspect(raw, gate_exit, stderr_size, verified, data):
+              if type(raw) is not bytes or len(raw) > 32768:
+                  raise Drift(data, "stdout_bound")
+              data["gate_sha256"] = _sha(raw)
+              if type(gate_exit) is not int or gate_exit not in (0, 1, 2):
+                  raise Drift(data, "exit_invalid")
+              data["gate_exit"] = gate_exit
+              if type(stderr_size) is not int or stderr_size != 0:
+                  raise Drift(data, "stderr_invalid")
+              if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 3):
+                  raise Drift(data, "host_version")
+              if (type(verified) is not dict or set(verified) != KEYS
+                      or any(type(k) is not str or type(v) is not str
+                             or not re.fullmatch("[0-9a-f]{64}", v) for k, v in verified.items())
+                      or len(set(verified.values())) != len(KEYS)
+                      or any(verified[k] != h for k, h in PINS.items())):
+                  raise Drift(data, "inputs_invalid")
+              data["inputs_sha256"] = _digest(verified)
+              try:
+                  doc = json.loads(raw.decode("ascii"), object_pairs_hook=_pairs,
+                                   parse_int=_number, parse_float=_reject, parse_constant=_reject)
+                  wire = json.dumps(doc, sort_keys=True, indent=2, allow_nan=False).encode("ascii") + b"\n"
+              except (ValueError, TypeError, OverflowError, RecursionError):
+                  raise Drift(data, "json_invalid") from None
+              if wire != raw:
+                  raise Drift(data, "wire_drift")
+              if (type(doc) is not dict or set(doc) != {"reference", "checks", "full_compatibility"}
+                      or doc["reference"] != REFERENCE or type(doc["full_compatibility"]) is not bool
+                      or type(doc["checks"]) is not dict):
+                  raise Drift(data, "header_drift")
+              checks = doc["checks"]
+              if len(ROWS) != 30 or set(checks) != set(ROWS):
+                  raise Drift(data, "row_set_drift", set(ROWS) - set(checks))
+              bad = [k for k in ROWS if type(checks[k]) is not dict
+                     or checks[k].get("status") not in STATES]
+              if bad:
+                  raise Drift(data, "status_drift", bad)
+              observed = {k: checks[k]["status"] for k in ROWS}
+              counts = {s: sum(x == s for x in observed.values()) for s in STATES}
+              changed = [k for k in ROWS if observed[k] != ROWS[k][0]]
+              data.update(rows=observed, counts=counts, changed_statuses=changed,
+                          status_sha256=_digest(observed))
+              errors = [k for k in ROWS if observed[k] == "error"]
+              if errors:
+                  raise Drift(data, "gate_error" if gate_exit == 2 else "error_exit_drift", errors)
+              if gate_exit != 1 or doc["full_compatibility"] is not False:
+                  raise Drift(data, "exit_drift")
+              missing = [k for k in ROWS if checks[k].get("reason") == "local input not supplied"]
+              if missing:
+                  raise Drift(data, "missing_evidence", missing)
+              drift = []
+              for name, (_, pin) in ROWS.items():
+                  try:
+                      if _fixed(name, checks[name], verified) != pin:
+                          drift.append(name)
+                  except (ValueError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+                      drift.append(name)
+              if drift:
+                  raise Drift(data, "evidence_drift", drift)
+              cases = checks["all_transforms"]["cases"]
+              export = checks["python_export_contract"]
+              data.update(
+                  ok=True, category="measured_incomplete", full_compatibility=False,
+                  product=PRODUCT, comparator_sha256=GATE, reference=REFERENCE,
+                  baseline_sha256=BASELINE, baseline_status_sha256=_digest({k: v[0] for k, v in ROWS.items()}),
+                  expected_runtime={"python": "3.12.3", "rustc": "1.100.1",
+                                    "commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"},
+                  baseline_counts={s: sum(x[0] == s for x in ROWS.values()) for s in STATES},
+                  transforms={k: sum(v[k] for v in cases.values()) for k in ("bodies", "fields", "total")},
+                  text_fields=cases["text_crusher"]["fields"],
+                  sdk={"total": export["total"], "native": export["fully_native"],
+                       "partial": len(export["partial"]), "delegated": len(export["delegated"]),
+                       "unimplemented": len(export["unimplemented"]),
+                       "tests": checks["python_bridge"]["tests"]},
+                  stricter_loopback=checks["native_listener_controls"]["stricter_loopback"],
+                  prior_safety_differences_outside_gate=list(SAFETY),
+              )
+              return data
+
+
+          def validate(raw: bytes, gate_exit: int, stderr_size: int, verified: dict) -> dict:
+              data = {}
+              try:
+                  return _inspect(raw, gate_exit, stderr_size, verified, data)
+              except Drift:
+                  raise
+              except Exception:
+                  raise Drift(data, "validator_error") from None
+          PY
+      - name: Prepare isolated compiler and locked inputs; run strict gate only inside scratch
+        timeout-minutes: 47
         run: |
           set -euo pipefail
           umask 022
@@ -2270,9 +3394,13 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          39bfb24da0ed5b18c291b0b082f8bd3c3e62ecb664588430ca68c4629660bea1  image.py
+          6496068c5283ff38d512e7b786d98646989c8443eee5b22eec35fea1fdd36a41  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
-          8b426331b668c81ffd312154d99e5603f4c8304175c6ec927dc8ffbe6879ef78  main.py
+          db149f4553c1ff84faa6accb6b50214da17771873cdcf03ace7f3b7e52a22161  main.py
+          da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468  wheels.py
+          d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b  proxy.py
+          8cb0a1fe44a6b610537cbb938a41c551d549f2fa27dab48e3704d70a566ebbff  launch.py
+          736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6  sanitizer.py
           SHA
           )
           setup=$(command -v rustup)
@@ -2282,6 +3410,10 @@ jobs:
             /usr/bin/timeout -k 5s 150s "$setup" toolchain install 1.100.1 --profile minimal --no-self-update \
             > /dev/null 2>&1 || { echo "Pinned rustup setup failed"; exit 2; }
           tools="$tmp/rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
-          "${clean[@]}" /usr/bin/timeout -k 70s 1680s /usr/bin/python3.12 -IBS \
-            "$tmp/main.py" "$RUNNER_TEMP" "$tools" "$GITHUB_SHA"
-          git diff --quiet HEAD --
+          rc=0
+          "${clean[@]}" /usr/bin/timeout -k 70s 2500s /usr/bin/python3.12 -IBS \
+            "$tmp/main.py" "$RUNNER_TEMP" "$tools" "$GITHUB_SHA" || rc=$?
+          git diff --quiet HEAD -- || exit 2
+          # A valid measured incomplete receipt retains the comparator exit.
+          if [[ "$rc" == 1 ]]; then exit 1; fi
+          exit 2
