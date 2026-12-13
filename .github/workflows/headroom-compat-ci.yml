@@ -39,6 +39,25 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: Bind trial to the source tree and reviewed CI files
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-tree -r --name-only HEAD -- .github)" = "$(printf '%s\n' \
+            .github/ci/text_crusher_bridge_046.rs \
+            .github/ci/verify_text_crusher_bridge_046.py \
+            .github/workflows/headroom-compat-ci.yml)"
+          source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
+          test "$source_tree" = "d1c309de3ee90d7a353164695a40b08160bd6326"
+          git diff --quiet HEAD --
+          echo "source_tree=$source_tree"
+          sha256sum --check --strict <<'SHA256'
+          75984ba21e88d9cfd5bb0529c80d83707a371f691bde77cc2c75f7b22a54deec  Cargo.lock
+          9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
+          5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
+          99a1bf1efe1f36d6abaca27aec2496028ecaace5dc1afd96a97ba3942fdae525  .github/ci/verify_text_crusher_bridge_046.py
+          SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
           COMPILER: ${{ matrix.compiler }}
@@ -58,7 +77,6 @@ jobs:
       - name: Stage only the two runtime binaries
         id: stage
         run: |
-          test "$(git ls-tree -r --name-only HEAD -- .github)" = .github/workflows/headroom-compat-ci.yml
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
           out="$RUNNER_TEMP/headroom-ci"
           mkdir -m 0700 "$out"
@@ -293,6 +311,143 @@ jobs:
           git diff --exit-code -- adapters/bedrock-native/Cargo.lock Cargo.lock
           python3 -IB "$RUNNER_TEMP/verify_bedrock_trial.py" "$work/products.jsonl" \
             "$work/artifacts" "$RUNNER_TEMP/headroom-ci/headroom"
+      - name: Check isolated TextCrusher CJK bridge (not enabled by default)
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          set -euo pipefail
+          git diff --quiet HEAD --
+          unset ICU4X_DATA_DIR
+          rustc -Vv | grep -Fx "commit-hash: $COMPILER"
+          rustc -Vv | grep -Fx "release: $RUSTUP_TOOLCHAIN"
+          rustc -Vv | grep -Fx "host: x86_64-unknown-linux-gnu"
+          manifest="$PWD/adapters/text-crusher-046/Cargo.toml"
+          work="$(mktemp -d "$RUNNER_TEMP/text-bridge.XXXXXXXX")"
+          cargo fetch --locked --manifest-path "$manifest"
+          cargo build --locked --offline --lib -p headroom-core -p headroom-store \
+            --target-dir "$work/target" --message-format=json-render-diagnostics > "$work/main.jsonl"
+          # Keep transitive symbols distinct where the two lockfiles resolve different graphs.
+          RUSTFLAGS="-Cmetadata=headroom_text_046_ci" \
+            cargo build --locked --offline --lib --manifest-path "$manifest" \
+            --target-dir "$work/target" --message-format=json-render-diagnostics > "$work/text.jsonl"
+          git diff --quiet HEAD --
+          printf '%s  %s\n' '4492270c01009ad0277a19b8dd5460d10ce6c4679ba251fc061b877f1dedb02f' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
+          """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
+          import json
+          import re
+          import runpy
+          import subprocess
+          import sys
+          import tarfile
+          from pathlib import Path as P
+
+          work = P(sys.argv[1])
+          root = P.cwd()
+          target = work / "target"
+          bridge = work / "text-bridge"
+          src = ".github/ci/text_crusher_bridge_046.rs"
+          check = ".github/ci/verify_text_crusher_bridge_046.py"
+          common = runpy.run_path(sys.argv[2])
+          collect, digest, require = (common[k] for k in ("collect", "digest", "require"))
+          env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "LANG": "C"}
+          deps = set()
+          externs = []
+          inputs = {
+              "main": {"headroom_core": "crates/headroom-core",
+                       "headroom_store": "crates/headroom-store"},
+              "text": {"headroom_text_046": "adapters/text-crusher-046"},
+          }
+          for stream, expected in inputs.items():
+              records = [json.loads(s) for s in (work / (stream + ".jsonl")).read_text().splitlines()]
+              require(records[-1].get("reason") == "build-finished" and
+                      records[-1].get("success") is True, "Incomplete Cargo stream")
+              found = set()
+              for item in records:
+                  if item.get("reason") != "compiler-artifact":
+                      continue
+                  spec = item["target"]
+                  name = spec["name"]
+                  libraries = []
+                  for path in map(P, item["filenames"]):
+                      if path.suffix not in (".rlib", ".so"):
+                          continue
+                      require(path.is_relative_to(target) and path.resolve(strict=True) == path
+                              and path.is_file(), "Invalid Cargo artifact")
+                      deps.add(path.parent)
+                      if path.suffix == ".rlib":
+                          libraries.append(path)
+                  if name not in expected:
+                      continue
+                  crate = root / expected[name]
+                  require(name not in found and spec["kind"] == spec["crate_types"] == ["lib"]
+                          and spec["edition"] == "2021" and item["profile"]["test"] is False
+                          and item["executable"] is None and spec["src_path"] == str(crate / "src/lib.rs")
+                          and item["manifest_path"] == str(crate / "Cargo.toml")
+                          and len(libraries) == 1, "Wrong library identity: " + name)
+                  lib, = libraries
+                  require(re.fullmatch(r"lib" + name + r"(?:-[a-f0-9]+)?\.rlib", lib.name),
+                          "Wrong library name")
+                  print(name, digest(lib), flush=True)
+                  externs.extend(["--extern", f"{name}={lib}"])
+                  found.add(name)
+              require(found == set(expected), "Missing library")
+          subprocess.run(["rustc", "--edition=2021", src, "-o", bridge, *externs,
+                          *(f"-Ldependency={p}" for p in sorted(deps))], check=True, timeout=120)
+          print("text-bridge", digest(bridge), flush=True)
+
+          # Include only the system interpreter, stdlib, bridge and tracked proof inputs.
+          files = {}
+          python = P(sys.executable).resolve(strict=True)
+          stdlib = P("/usr/lib") / f"python{sys.version_info.major}.{sys.version_info.minor}"
+          require(python == P("/usr/bin") / stdlib.name, "Unexpected system Python")
+          collect(bridge, "bin/text-bridge", files, env)
+          collect(python, str(python.relative_to("/")), files, env)
+          for path in sorted(stdlib.rglob("*.py")):
+              if path.is_file() and path.resolve(strict=True) == path:
+                  files[str(path.relative_to("/"))] = path
+          for path in sorted((stdlib / "lib-dynload").glob("*.so")):
+              require(path.is_file() and path.resolve(strict=True) == path, "Invalid Python module")
+              dest = str(path.relative_to("/"))
+              dynamic = subprocess.check_output(["/usr/bin/readelf", "-dW", path],
+                                                env=env, text=True, timeout=10)
+              if "(NEEDED)" in dynamic:
+                  collect(path, dest, files, env)
+              else:  # ldd reports "statically linked" for dependency-free extensions.
+                  files[dest] = path
+          tracked = subprocess.check_output(["git", "ls-files", "--", src, check, "Cargo.lock",
+                                             "adapters/text-crusher-046"], text=True).splitlines()
+          for name in tracked:
+              path = root / name
+              require(path.resolve(strict=True) == path and path.is_file(), "Invalid input")
+              files["src/" + name] = path
+          archive = work / "text.tar"
+          with tarfile.open(archive, "w", dereference=True) as tar:
+              scratch = tarfile.TarInfo("tmp")
+              scratch.type = tarfile.DIRTYPE
+              scratch.mode = 0o1777
+              tar.addfile(scratch)
+              for name, path in sorted(files.items()):
+                  info = tar.gettarinfo(str(path), arcname=name)
+                  require(info.isreg(), "Expected regular file")
+                  info.uid = info.gid = info.mtime = 0
+                  info.uname = info.gname = ""
+                  info.mode = 0o555
+                  with path.open("rb") as f:
+                      tar.addfile(info, f)
+          with archive.open("rb") as f:
+              image = subprocess.check_output(["docker", "image", "import", "-"], stdin=f,
+                                              env=env, text=True, timeout=90).strip()
+          require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Invalid image ID")
+          subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none",
+                          "--read-only", "--user=65534:65534", "--cap-drop=ALL",
+                          "--security-opt=no-new-privileges", "--pids-limit=64",
+                          "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777", "-w", "/src",
+                          "-e", "HOME=/tmp", "-e", "LANG=C.UTF-8", image,
+                          python, "-IBS", check, "/bin/text-bridge"],
+                         check=True, env=env, timeout=180)
+          PY
+          git diff --quiet HEAD --
       - name: Check staged files against the build
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
