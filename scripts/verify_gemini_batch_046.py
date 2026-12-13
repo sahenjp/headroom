@@ -8,7 +8,8 @@ and the two wheels in gemini_batch_046_requirements.txt installed separately:
 Real v0.46 handlers and real Rust CLI; only the provider is simulated. Compare
 file-input forwarding, a successful continuation and the two post-restart
 polls. Also compare the complete inline create and continuation JSON for
-the single 200-string and extended native profiles. Not raw HTTP, all inputs, file
+the single 200-string and extended native profiles, including echoed and
+non-echoed row annotations. Not raw HTTP, all inputs, file
 contents, Python middleware or credentials (Python moves keys into queries).
 """
 
@@ -71,6 +72,11 @@ def response(name, model_reply):
     row = {"metadata": {"key": "fixture"}, "response": model_reply}
     return {"name": f"batches/{name}", "metadata": {"state": "SUCCEEDED", "model": MODEL},
             "response": {"responses": [row]}}
+
+
+def stable(obj):
+    # Avoid treating booleans as integers. Preserve whitespace within strings.
+    return json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":"))
 
 
 def exercise_result(name, raw):
@@ -182,7 +188,20 @@ def extended_cases():
         "mixed": [row(), row("two", "Hello.", siblings), row("three", ledger, None)],
         "id": [row()], "signature": [row()], "rounds": [row()],
         "unicode": [row(text=records.replace("Record", "棚卸表"))],
+        "labels": [row(tools=None)],
+        "labels-echo": [row(text=packages), row("two", "Hello.", siblings),
+                        row("three", ledger, [], policy)],
     }
+    # The pinned handler copies the whole metadata map on create, but the
+    # continuation context and lookup use only metadata.key. Exercise both
+    # an upstream that returns only the key and one echoing all annotations.
+    cases["labels"][0]["metadata"].update(test_label="example")
+    for item, annotations in zip(cases["labels-echo"], [
+        dict(label="positive", split="train", fold=0, synthetic=True),
+        dict(label="neutral", split="validation", fold=4, synthetic=False),
+        dict(test_label="control", split="test", fold=9, synthetic=True),
+    ], strict=True):
+        item["metadata"].update(annotations)
     # _gemini_contents_to_messages defaults an omitted role to user.
     for name, index in (("unicode", 0), ("multi", 0), ("mixed", 1)):
         del cases[name][index]["request"]["contents"][0]["role"]
@@ -215,20 +234,28 @@ def native_status(name, *, completed=False):
             if name == "signature":
                 part["thoughtSignature"] = "opaque-fixture"
             reply = {"candidates": [{"content": {"role": "model", "parts": [part]}}]}
-        responses.append({"metadata": {"key": key}, "response": reply})
+        metadata = row["metadata"] if name == "labels-echo" else {"key": key}
+        responses.append({"metadata": metadata, "response": reply})
     return {"name": "batches/" + name, "metadata": {"state": "SUCCEEDED", "model": MODEL},
             "response": {"responses": responses}}
 
 
 async def exercise(call, stage, keys, store=None):
     if stage == "extended":
+        displays = {"unicode": "倉庫 12", "multi": "inventory", "labels": "Report"}
         for name, rows in EXTENDED.items():
             request = {"batch": {"input_config": {"requests": {"requests": rows}}}}
-            if name in ("unicode", "multi"):
-                request["batch"]["display_name"] = "倉庫 12" if name == "unicode" else "inventory"
+            if name in displays:
+                request["batch"]["display_name"] = displays[name]
             raw = await call(CREATE, json.dumps(request, ensure_ascii=False).encode())
             check(exercise_result(name, raw) == {"name": "batches/" + name}, "bad native create")
-            check(exercise_result(name, await call(POLL + name)) == native_status(name, completed=True),
+            if store is not None and name in ("labels", "labels-echo"):
+                ctx = await store.get("batches/" + name)
+                check(ctx is not None and set(ctx.requests) == {r["metadata"]["key"] for r in rows}
+                      and all(not r.extras for r in ctx.requests.values()),
+                      "unexpected release context for annotations")
+            result = exercise_result(name, await call(POLL + name))
+            check(stable(result) == stable(native_status(name, completed=True)),
                   "incorrect native result: " + name)
         return
     if stage == "create":
@@ -322,11 +349,15 @@ class Provider(BaseHTTPRequestHandler):
         if path == CREATE:
             name = list(EXTENDED)[len(server.created)]
             check(not server.pending, "missing native continuations")
+            rows = body["batch"]["input_config"]["requests"]["requests"]
+            check(stable([r["metadata"] for r in rows]) ==
+                  stable([r["metadata"] for r in EXTENDED[name]]), "row annotations changed")
             server.created.append(name)
             server.calls.append("create:" + name)
             server.creates.append(body)
             return json.dumps({"name": "batches/" + name}).encode()
         check(path == GENERATE and server.pending, "unexpected native continuation")
+        check("metadata" not in body, "row metadata leaked into continuation")
         row = server.pending.pop(0)
         name = server.created[-1]
         key = row["metadata"]["key"]
@@ -421,7 +452,8 @@ def rust(args, stage, env, home, keys):
 
     for data in contents():
         check(all(s.encode() not in data for s in (RECORDS, LISTENER, AUTH, "owner=record-94",
-                                                    "owner=account-94", "opaque-fixture")),
+                                                    "owner=account-94", "opaque-fixture",
+                                                    "test_label", "labels-echo")),
               "synthetic context or credentials persisted")
 
 
@@ -450,7 +482,7 @@ def pair(args, python, *, wire=False, extended=False):
                     argv = [sys.executable, "-IB", Path(__file__).resolve(), "--stage", stage,
                             "--upstream", args.upstream, "--extras", args.extras,
                             "--port", str(server.server_port), "--keys", json.dumps(server.keys)]
-                    # The native matrix executes 12 handler pairs, including
+                    # The native matrix executes 14 handler pairs, including
                     # three rounds. Keep its timeout bounded independently of
                     # the much smaller restart probes on shared CI runners.
                     proc = subprocess.run(argv, capture_output=True, cwd=home, env=env,
@@ -501,8 +533,6 @@ def main():
     # metadata, unmodified first user turn, result hash and recovery string.
     # Sorting only object keys still distinguishes booleans, numbers, text
     # (including whitespace inside the records string) and list order.
-    def stable(obj):
-        return json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":"))
     check(len(sent) == 2 and stable(creates) == stable(sent), "inline create JSON differs")
     check(stable(replay) == stable(continuation), "continuation JSON differs")
     contents = continuation["contents"]
@@ -512,10 +542,10 @@ def main():
           "pinned SmartCrusher recovery differs")
     upstream = pair(args, True, extended=True)
     candidate = pair(args, False, extended=True)
-    check(upstream[0] == candidate[0] and len(upstream[0]) == 41, "extended transcript differs")
-    check(len(upstream[3]) == 12 and stable(upstream[3]) == stable(candidate[3]),
+    check(upstream[0] == candidate[0] and len(upstream[0]) == 48, "extended transcript differs")
+    check(len(upstream[3]) == 14 and stable(upstream[3]) == stable(candidate[3]),
           "extended create JSON differs")
-    check(len(upstream[4]) == 17 and stable(upstream[4]) == stable(candidate[4]),
+    check(len(upstream[4]) == 20 and stable(upstream[4]) == stable(candidate[4]),
           "extended continuation JSON differs")
     print(json.dumps({"file_passthrough": True, "post_restart_passthrough": True,
                       "same_process_continuation": True, "post_restart_continuations": 0,

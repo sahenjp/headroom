@@ -68,7 +68,12 @@ def guards(binary, upstream, env, text):
         WIRE["local_status"](port, authorized=False)
         for header in [{"X-Headroom-Bypass": "1"}, {"Content-Digest": "guard"}]:
             passthrough(port, CHAT, payload, header)
+        producer, output, *tail = payload["messages"]
         for data in [
+            {"messages": [output, producer, *tail]},
+            {"messages": [producer, output, output, *tail]},
+            {"messages": [{**producer, "status": "failed"}, output, *tail]},
+            {"messages": [producer, {**output, "error": "failed"}, *tail]},
             {"messages": payload["messages"][1:]},  # producer unknown
             {"messages": payload["messages"][:-1]},  # recent
             {"messages": [chat(text, name="Read")["messages"][0], *payload["messages"]]},
@@ -79,6 +84,10 @@ def guards(binary, upstream, env, text):
         ]:
             passthrough(port, CHAT, data)
         failure = anthropic(text)
+        producer, output, *tail = failure["messages"]
+        for items in ([output, producer, *tail], [producer, output, output, *tail],
+                      [{**producer, "error": "failed"}, output, *tail]):
+            passthrough(port, "/v1/messages", {"messages": items})
         failure["messages"][1]["content"][0]["is_error"] = True
         passthrough(port, "/v1/messages", failure)
         denied = chat(text)
@@ -156,6 +165,18 @@ def compare(binary, upstream, env, oracle, pinned, worker):
             passthrough(port, "/v1/responses", unknown)
             raw = json.dumps(unknown).encode()
             assert WIRE["websocket"](port, raw) == raw
+            producer, output, *tail = request["input"]
+            for items in (
+                [output, producer, *tail], [producer, output, output, *tail],
+                [{**producer, "status": "failed"}, output, *tail],
+                [producer, {**output, "is_error": "true"}, *tail],
+                [producer, {**output, "output": [
+                    {"type": "output_text", "text": large, "is_error": True}]}, *tail],
+            ):
+                raw = json.dumps({"input": items}, indent=1).encode()
+                assert post(port, "/v1/responses", raw) == raw
+                assert WIRE["websocket"](port, raw) == raw
+            assert WIRE["local_status"](port, "/v1/retrieve/stats")["entries"] == 0
             result = json.loads(post(port, "/v1/responses", request))
             expected = WIRE["responses"](verify_saved(port, db, large, short))
             assert result == expected

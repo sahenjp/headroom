@@ -261,10 +261,9 @@ no provider call. The no-hook path is unchanged.
   JSON codec. Vetoes work with both tool messages and tool-result blocks.
 - `on_pipeline_event` sees `input_received`, `input_routed` and
   `input_compressed`. Hook-mode markers and diagnostics describe the
-  cold JSON route **before** agent value factoring. Final counts and
-  `post_compress` observe the factored output. A warm SDK cache can
-  change marker order. Non-JSON routing, cache hits and SDK type identity
-  are not reproduced.
+  JSON route **before** agent value factoring. Final counts and
+  `post_compress` observe the factored output. Repeated calls have
+  cold marker order by default.
 - This bridge does not adopt hook rewrites. A detected message edit,
   invalid veto or failed compression hook leaves the original input
   with zero savings and `lossless=None`. Pipeline observer exceptions
@@ -274,8 +273,34 @@ no provider call. The no-hook path is unchanged.
   dependency. It never loads installed entry points, even with
   `discover=True`. It is not connected to provider request/response I/O.
 
+For the v0.46 warm marker order, reuse a **single** explicit client:
+
+```python
+sdk = RustSDK(port=8787, warm_routes=True)
+hooks = CompressionHooks()
+first = sdk.densify(messages, hooks=hooks)
+again = sdk.densify(messages, hooks=hooks)
+```
+
+With `warm_routes=True` on `RustSDK` or `RustSession`, a repeated
+verified JSON string route emits its marker in message order, alongside
+block and veto decisions. New string routes still come last. The two
+modes keep separate histories. The lookup uses the original tool text,
+effective bias, model policy and query, including relevant tool arguments
+for blocks. The pinned SDK supplies query extraction and tool profiles.
+Only hook calls participate. Use a separate client per trust boundary.
+
+The client stores digests, sizes and idle timestamps, **not** prompts
+or replies. It charges the pre-factoring result size plus 256 bytes to
+each mode's 64 MiB LRU budget. Entries expire after 75 idle minutes.
+Every call still needs a fresh, verified loopback response. This feature
+does not increment `cache_hits`, simulate billed savings or change the
+proxy. It does not reproduce non-JSON routes, rejected-result caches,
+custom SDK cache settings, cross-client state or SDK type identity.
+
 Contracts adapted from [hooks.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/hooks.py)
-and [pipeline.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/pipeline.py),
+[pipeline.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/pipeline.py)
+and [content_router.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/transforms/content_router.py),
 © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
 ### Session and dry run
@@ -454,6 +479,7 @@ top-level SDK, not every CLI, extension, nested method or provider.
 The second command includes `--frameworks` coverage plus the manifest,
 reference-worker and recent-tool tests. It compares results against
 actual local SDK calls. For hooks it compares all events and results
-on fresh OpenAI and Anthropic JSON histories with and without a veto,
-through both `compress` and `densify`. It never sends prompts to a model or uses a
-real provider account.
+on fresh and repeated JSON histories through `compress` and `densify`.
+This covers OpenAI and Anthropic shapes, mixed cache hits and misses,
+vetoes, callback failures and policy changes. It never sends prompts to
+a model or uses a real provider account.

@@ -78,7 +78,10 @@ with the preview fields above; replies contain only a one-based `sequence`
 and the selected `compressed` text. An invalid frame closes the process.
 Both directions are capped at 1 MiB per frame including LF. The HTTP request
 limit on this path is 16 MiB, with one in-flight exchange and a shared
-three-second worker I/O deadline per request.
+three-second worker I/O deadline per request. The request that starts
+the worker can spend up to seven extra seconds verifying the local binary
+and launching it. That allowance is neither renewed per tool output nor
+available to a stalled worker.
 
 Recent or frozen blocks, protected tools, error results and structured
 records stay out of the worker. Tags and bracketed text are conservatively

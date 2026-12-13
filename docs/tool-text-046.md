@@ -51,8 +51,11 @@ against mistakes, not a malicious process running as the same OS user.
 
 ## Contract and verification
 
-Only the single tool slots accepted by tables-046 are considered on
-/v1/messages, /v1/chat/completions and /v1/responses. The rules admit
+Only a single tool slot is considered on /v1/messages, /v1/chat/completions
+and /v1/responses. Beyond tables-046's shapes, this can be a matched
+invocation and output pair, or one Responses local shell or apply-patch
+output. Explicit retrieval calls, mismatched IDs, parallel calls and
+unrecognized envelope fields are skipped. The rules admit
 512–131072 bytes, 50–4096 lines and at most 4096 bytes per line. The
 body cap for this transform is 192 KiB. Recognized logs use severity
 prefixes (optionally after a space-separated timestamp), selecting
@@ -71,3 +74,10 @@ proxy, its clean source tree and this port's headroom executable:
 
     python3 scripts/verify_tool_text_046.py --candidate /path/to/headroom \
       --native-proxy /path/to/headroom-proxy --upstream /path/to/v0.46.0
+
+The check compares 95 labelled request bodies (83 changed, 12 inert) and
+pins their SHA-256 golden, including ten paired or alternate-output cases.
+It also verifies forwarded credential fields, private files and recovery
+after shutdown with synthetic data. Local archival is a safety addition
+of this port, not an upstream retrieval or authentication protocol.
+The native long-diff retrieval hint is a separate, deliberate difference.

@@ -462,3 +462,114 @@ async fn extended_preflights_all_aliases_before_sending_and_replays_reversed_row
     .await;
     server.abort();
 }
+
+#[tokio::test]
+async fn extended_annotations_are_bounded_and_cannot_authorize_retrieval() {
+    let _settings = SETTINGS.lock().await;
+    let (mut row, text, compact) = fixture();
+    let alias = ccr_hash12(&compact);
+    let mut success = status(&alias);
+    row["metadata"] = json!({"key":"fixture","test_label":"example","split":"test",
+        "synthetic":true,"fold":9});
+    success["response"]["responses"][0]["metadata"] = row["metadata"].clone();
+    let wire = success.to_string();
+    let body = create(json!([row]));
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    std::env::set_var(WIRE, "1");
+    let strict = Proxy::start(false, false, None).await;
+    assert_eq!(strict.create(&body).await, ACCEPTED);
+    assert_eq!(take(&provider)[0].data.as_ref(), body.as_bytes());
+    verify_passthrough(strict.poll(), &wire, &provider).await;
+
+    std::env::set_var(WIRE, "extended");
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    let mut malformed = vec![
+        body.replace(r#""fold":9"#, r#""fold":1,"\u0066old":9"#),
+        body.replace(
+            r#""key":"fixture""#,
+            r#""key":"other","\u006bey":"fixture""#,
+        ),
+        body.replace(r#""key":"fixture","#, ""),
+    ];
+    for attrs in [
+        json!({"api_key":"synthetic-private"}),
+        json!({"unknown":true}),
+        json!({"label":"control","test_label":"control"}),
+        json!({"label":alias}),
+        json!({"label":"unrestricted"}),
+        json!({"test_label":{"key":"fixture"}}),
+        json!({"test_label":["example"]}),
+        json!({"split":"TEST"}),
+        json!({"fold":true}),
+        json!({"fold":-1}),
+        json!({"fold":10}),
+        json!({"fold":1.5}),
+        json!({"synthetic":1}),
+    ] {
+        let mut invalid = row.clone();
+        invalid["metadata"] = attrs;
+        invalid["metadata"]["key"] = json!("other");
+        invalid["request"]["contents"][0]["parts"][0]["text"] =
+            json!(text.replace("Example", "Report"));
+        malformed.push(create(json!([row, invalid])));
+    }
+    for invalid in malformed {
+        assert_ne!(invalid, body);
+        assert_eq!(app.create(&invalid).await, ACCEPTED);
+        let calls = take(&provider);
+        assert!(calls.len() == 1 && calls[0].data.as_ref() == invalid.as_bytes());
+        verify_passthrough(app.poll(), &wire, &provider).await;
+    }
+
+    assert_eq!(app.create(&body).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    let sent = &sent["batch"]["input_config"]["requests"]["requests"][0];
+    assert_eq!(sent["metadata"], row["metadata"]);
+    assert!(sent["request"].to_string().contains(&alias));
+    for denied in [
+        app.request(Method::GET, POLL)
+            .header("x-goog-api-key", "other"),
+        app.request(Method::GET, &POLL.replace("run-1", "run-2"))
+            .header("x-goog-api-key", KEY),
+    ] {
+        verify_passthrough(denied, &wire, &provider).await;
+    }
+    let secret = wire.replace("test_label", "api_key");
+    for bad in [
+        secret.clone(),
+        wire.replace("fixture", "other"),
+        wire.replace("fixture", "example"),
+        wire.replace(&alias, "example"),
+        wire.replace(r#""fold":9"#, r#""fold":9,"fold":9"#),
+        wire.replace(r#""fold":9"#, r#""fold":99"#),
+    ] {
+        assert_ne!(bad, wire);
+        provider.lock().unwrap().result = bad.clone();
+        verify_passthrough(app.poll(), &bad, &provider).await;
+    }
+    provider.lock().unwrap().result = wire.clone();
+    let answer: Value = serde_json::from_str(FINAL).unwrap();
+    success["response"]["responses"][0]["response"] = answer.clone();
+    let result: Value = serde_json::from_str(&start_poll(&app).await.unwrap()).unwrap();
+    assert_eq!(result, success);
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 2);
+    let replay: Value = serde_json::from_slice(&calls[1].data).unwrap();
+    assert!(replay.get("metadata").is_none());
+    assert!(!replay.to_string().contains("test_label"));
+    assert_eq!(replay["contents"][0]["parts"][0]["text"], text);
+    // Never authorize a cached substitution with an unsupported map. A
+    // subsequent key-only reply must preserve the new provider envelope.
+    provider.lock().unwrap().result = secret.clone();
+    verify_passthrough(app.poll(), &secret, &provider).await;
+    let mut missing = status(&alias);
+    provider.lock().unwrap().result = missing.to_string();
+    missing["response"]["responses"][0]["response"] = answer;
+    let cached: Value = serde_json::from_str(&start_poll(&app).await.unwrap()).unwrap();
+    assert_eq!(cached, missing);
+    assert_eq!(take(&provider).len(), 1);
+    server.abort();
+}

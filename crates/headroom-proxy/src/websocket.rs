@@ -537,7 +537,7 @@ struct Session {
 
 impl Session {
     fn remember(&mut self, call: &Value) {
-        if self.exhausted {
+        if self.exhausted || self.native.pending_text_producer(call) {
             return;
         }
         let expected = match call["type"].as_str() {
@@ -558,7 +558,9 @@ impl Session {
             && call["name"]
                 .as_str()
                 .is_none_or(|name| name.trim().is_empty());
-        let protected = unnamed || crate::responses::is_protected_call(call, &self.state.config);
+        let protected = unnamed
+            || self.native.invalid_text_producer(call)
+            || crate::responses::is_protected_call(call, &self.state.config);
         let output = (!protected).then_some(expected);
         self.calls
             .entry(id.to_string())
@@ -689,6 +691,12 @@ impl Session {
             .unwrap_or_default();
         for call in history {
             self.remember(call);
+        }
+        if worker
+            .as_ref()
+            .is_some_and(|w| w.invalid_text_history(original))
+        {
+            return None;
         }
         // A continuation may omit the original call. If a prior frame
         // identified it as protected (or never identified it), leave its

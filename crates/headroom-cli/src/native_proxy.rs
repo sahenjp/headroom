@@ -113,7 +113,15 @@ pub struct Options {
         value_enum,
         default_value = "enabled"
     )]
-    beta_header_sticky: Sticky,
+    beta_header_sticky: Toggle,
+    /// Select per-client compression policy. Never disables authorization or cache-key guards.
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_AUTH_MODE_POLICY_ENFORCEMENT",
+        value_enum,
+        default_value = "enabled"
+    )]
+    auth_mode_policy_enforcement: Toggle,
     /// Maximum graceful shutdown drain time.
     #[arg(long, default_value = "30s", value_parser = duration)]
     graceful_shutdown_timeout: Duration,
@@ -129,7 +137,7 @@ enum CompressionMode {
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
-enum Sticky {
+enum Toggle {
     Enabled,
     Disabled,
 }
@@ -159,7 +167,7 @@ impl Options {
             CompressionMode::Off | CompressionMode::Tables046 | CompressionMode::ToolText046 => {
                 Interceptor::Off {
                     max_body_bytes: self.compression_max_body_bytes,
-                    beta_header_sticky: matches!(self.beta_header_sticky, Sticky::Enabled),
+                    beta_header_sticky: matches!(self.beta_header_sticky, Toggle::Enabled),
                 }
             }
         })
@@ -201,7 +209,8 @@ impl Options {
             connect_timeout: self.upstream_connect_timeout,
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
-        let mut profile = FixedProfile::new(rollout, interceptor);
+        let mut profile = FixedProfile::new(rollout, interceptor)
+            .with_auth_mode_policy(matches!(self.auth_mode_policy_enforcement, Toggle::Enabled));
         if self.no_rewrite_host || !self.rewrite_host {
             profile = profile.preserve_local_host();
         }

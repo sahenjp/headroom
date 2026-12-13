@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Child;
@@ -24,6 +24,9 @@ use tokio::sync::{watch, Mutex};
 use tokio::time::{timeout_at, Instant};
 
 const REQUEST_BUDGET: Duration = Duration::from_secs(20);
+// Only the single cold pin check and process start can consume this.
+// It never renews the 3 s shared request I/O budget or changes Kompress.
+const TEXT_BOOT_ALLOWANCE: Duration = Duration::from_secs(7);
 #[cfg(target_os = "linux")]
 const MAX_EXECUTABLE: u64 = 128 * 1024 * 1024;
 const STRATEGY: &str = "kompress_compressor";
@@ -341,6 +344,7 @@ impl Native {
             sources: None, // Responses already validates the producer on HTTP and WS.
             worker: self.worker.clone()?,
             deadline: Instant::now() + self.engine.budget(),
+            verified_deadline: OnceLock::new(),
         })
     }
 
@@ -373,6 +377,7 @@ impl Native {
                     .then(|| text_046::Sources::new(&parsed, format, &config)),
                 worker,
                 deadline,
+                verified_deadline: OnceLock::new(),
             };
             compress_request_with_native(
                 &parsed,
@@ -394,9 +399,29 @@ pub(crate) struct Attempt {
     sources: Option<text_046::Sources>,
     worker: Arc<Mutex<Option<State>>>,
     deadline: Instant,
+    verified_deadline: OnceLock<Instant>,
 }
 
 impl Attempt {
+    fn io_deadline(&self) -> Instant {
+        self.verified_deadline
+            .get()
+            .copied()
+            .unwrap_or(self.deadline)
+    }
+
+    fn start(&self, launch: Launch) -> Option<Process> {
+        if self.engine != Engine::Text046 {
+            return launch.start(self.deadline);
+        }
+        let began = Instant::now();
+        let worker = launch.start(self.deadline + TEXT_BOOT_ALLOWANCE)?;
+        self.verified_deadline
+            .set(self.deadline + began.elapsed().min(TEXT_BOOT_ALLOWANCE))
+            .ok()?;
+        (Instant::now() < self.io_deadline()).then_some(worker)
+    }
+
     pub(crate) fn protects(&self, result: &Value, id: Option<&str>, name: Option<&str>) -> bool {
         self.sources
             .as_ref()
@@ -404,13 +429,13 @@ impl Attempt {
     }
 
     fn post<T>(&self, body: &[u8], accept: impl FnOnce(Vec<u8>, u64) -> Option<T>) -> Option<T> {
-        if body.len() >= MAX_REPLY_BYTES || Instant::now() >= self.deadline {
+        if body.len() >= MAX_REPLY_BYTES || Instant::now() >= self.io_deadline() {
             return None;
         }
         // At most one in-flight request, no queue of copies of tool results.
         let mut slot = self.worker.try_lock().ok()?;
         let mut process = match slot.take()? {
-            State::Launch(launch) => launch.start(self.deadline)?,
+            State::Launch(launch) => self.start(launch)?,
             State::Ready(process) => process,
             #[cfg(test)]
             State::Mock(reply) => {
@@ -421,7 +446,7 @@ impl Attempt {
         let line = tokio::runtime::Handle::current()
             .block_on(async {
                 timeout_at(
-                    self.deadline,
+                    self.io_deadline(),
                     exchange(&mut process.input, &mut process.output, body),
                 )
                 .await

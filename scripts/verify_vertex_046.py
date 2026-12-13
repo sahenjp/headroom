@@ -7,7 +7,8 @@ All three executables must be trusted, locally built binaries. This does
 not check ADC, live credentials, real provider calls, or live-zone output.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from uuid import UUID
 
 BASE = runpy.run_path(str(Path(__file__).with_name("compat_046.py")))
 HOST, CONTROL = BASE["HOST"], BASE["CONTROL"]
@@ -59,6 +61,10 @@ class Capture(BaseHTTPRequestHandler):
         else:
             check(0 < n <= 8192, "invalid mock body length")
             payload = self.rfile.read(n)
+        self.server.fields = tuple(tuple(self.headers.get_all(name, [])) for name in (
+            "Accept", "Cache-Control", "Pragma", "X-Request-Id"))
+        self.server.private_metadata = any(name in self.headers for name in (
+            "Last-Event-ID", "Cookie", "X-Private-Metadata"))
         self.server.seen.append((
             self.path, payload, self.headers.get_all("Authorization") == [TOKEN],
             self.headers.get("Content-Type"), self.headers.get("X-Request-Id"),
@@ -70,6 +76,7 @@ class Capture(BaseHTTPRequestHandler):
         mime = "text/event-stream; charset=utf-8" if sse and status == 200 else "application/json"
         self.send_response(status)
         self.send_header("Content-Type", mime)
+        self.send_header("X-Request-Id", "upstream-must-not-override")
         if status == 307:
             self.send_header("Location", "/never-follow")
         self.send_header("Content-Length", str(len(data)))
@@ -182,6 +189,74 @@ def accepted(port, server, oracle=False):
     return facts
 
 
+def header_cases(port, server, *, oracle=False, guards=False):
+    """Exercise real HTTP/1 repeated fields; never serialize IDs into the result."""
+    caller = ("X-Request-Id", "request-046")
+    event = ("Accept", "text/event-stream")
+    cache = ("Cache-Control", "no-cache")
+    pragma = ("Pragma", "no-cache")
+    cases = [
+        (RAW, []),
+        (STREAM, []),
+        (STREAM, [event, cache, pragma]),
+        (STREAM, [event, ("Accept", "application/json;q=0.7"),
+                  ("Cache-Control", "no-store, no-cache")]),
+        (STREAM, [caller, event, ("Accept", "application/json")]),
+        (STREAM, [caller, ("Connection", "pragma, cache-control"), pragma, cache]),
+        (STREAM + "?alt=sse", [("Accept", "text/event-stream, application/json;q=0.2"),
+                               ("Accept", "*/*;q=0.01"), cache,
+                               ("Cache-Control", "max-age=0"), pragma, pragma]),
+    ]
+    if guards:
+        # These are deliberately stricter than the upstream's general relay.
+        cases = [
+            (STREAM, [caller, ("X-Request-Id", "second"), ("Cookie", "private"),
+                      ("X-Private-Metadata", "private"), ("Last-Event-ID", "private")]),
+            (STREAM, [caller, ("Connection", "X-Request-Id, Accept"), event]),
+            (STREAM, [("X-Request-Id", "not safe"), event, ("Accept", "application/custom"),
+                      cache, ("Cache-Control", "no-store, private"), ("Pragma", "unexpected")]),
+            (STREAM, [event] * 5 + [cache] * 5 + [pragma] * 5),
+            (RAW, [event, ("Accept", "application/json"), pragma, cache]),
+        ]
+    facts = []
+    generated = set()
+    server.reply, server.sse = 200, SSE
+    for path, fields in cases:
+        server.seen.clear()
+        with closing(HTTPConnection(HOST, port, timeout=8)) as conn:
+            conn.putrequest("POST", path, skip_accept_encoding=True)
+            for name, value in HEADERS.items():
+                if name != "X-Request-Id":
+                    if oracle and name == "Authorization":
+                        value = "Bearer ignored.synthetic"
+                    conn.putheader(name, value)
+            for name, value in fields:
+                conn.putheader(name, value)
+            conn.putheader("Content-Length", str(len(BODY)))
+            conn.endheaders(BODY)
+            response = conn.getresponse()
+            check(response.status == 200 and response.read() == (RESPONSE if path == RAW else SSE),
+                  "wrong Vertex header fixture status or body")
+            accept, control, legacy, ids = server.fields
+            check(len(ids) == 1 and response.headers.get_all("X-Request-Id") == list(ids),
+                  "missing or inconsistent Vertex request ID")
+            check(server.seen == [(path, BODY, True, "application/json", ids[0], True)],
+                  "wrong Vertex header fixture path, body or credentials")
+            supplied = caller in fields and not guards
+            if supplied:
+                check(ids[0] == caller[1], "caller ID was not honored")
+            else:
+                uid = UUID(ids[0])
+                check(uid.version == 4 and str(uid) == ids[0] and uid not in generated,
+                      "expected a fresh canonical UUIDv4")
+                generated.add(uid)
+            if guards:
+                check((accept, control, legacy) == (("*/*",), (), ()) and not server.private_metadata,
+                      "unsupported metadata forwarded")
+            facts.append((accept, control, legacy, supplied))
+    return facts
+
+
 def totals(port):
     # Upstream finishes its usage tee asynchronously.
     for _ in range(120):
@@ -281,18 +356,23 @@ def main():
                 positive = accepted(port, server, oracle=True)
                 check(denials(port, server) == negative, "stock and library differ")
                 ledger = totals(port)
+                metadata = header_cases(port, server, oracle=True)
             with launch(stock, "transparent", server) as port:
                 check(accepted(port, server) == positive, "stock transparent wire mismatch")
+                check(header_cases(port, server) == metadata, "stock transparent header mismatch")
             with launch(candidate, "candidate", server) as port:
                 check(accepted(port, server) == positive, "wire mismatch")
                 check(denials(port, server) == negative, "admission mismatch")
                 check(totals(port) == ledger, "ledger mismatch")
+                check(header_cases(port, server) == metadata, "Vertex header mismatch")
+                header_guards = header_cases(port, server, guards=True)
                 guards = protected(port, server)
         finally:
             server.shutdown()
             worker.join(timeout=3)
     print(json.dumps({"release": BASE["RELEASE"], "stock_denials": len(negative),
                       "stock_passthrough": len(positive), "static_source_wire_cases": len(positive),
+                      "header_cases": len(metadata), "header_guards": len(header_guards),
                       "usage": ledger,
                       "local_guards": guards, "startup_guards": startup(candidate),
                       "sha256": {k: BASE["sha256"](v) for k, v in [

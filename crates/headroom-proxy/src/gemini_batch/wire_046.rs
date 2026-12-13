@@ -88,6 +88,31 @@ fn native_tools(tools: &Value) -> Option<()> {
 impl Binding {
     pub(crate) const TOOL_DESCRIPTION: &'static str = DESCRIPTION;
 
+    // af9f752c handlers/batch.py forwards the row metadata, but only its
+    // key enters the continuation context. The full original and sent
+    // envelopes live in memory until resolution; do not admit arbitrary
+    // strings, credentials, routing fields or nested data here. This is
+    // a shape check only: key(), never an annotation, identifies a row.
+    pub(crate) fn valid_annotations(metadata: &Value) -> bool {
+        let Some(fields) = metadata.as_object() else {
+            return false;
+        };
+        if fields.contains_key("label") && fields.contains_key("test_label") {
+            return false;
+        }
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "key" => true, // validated separately for every submitted and returned row
+            "label" | "test_label" => matches!(
+                value.as_str(),
+                Some("example" | "control" | "treatment" | "positive" | "neutral" | "negative")
+            ),
+            "split" => matches!(value.as_str(), Some("train" | "validation" | "test")),
+            "fold" => matches!(value.as_u64(), Some(0..=9)),
+            "synthetic" => value.is_boolean(),
+            _ => false,
+        })
+    }
+
     // Mirrors the release's _gemini_contents_to_messages and inverse for
     // plain text only. Non-text parts (including signatures) never get
     // dropped. A short plain sibling may receive the default role only,
@@ -178,7 +203,10 @@ impl Binding {
         let mut decoded = Vec::new();
         for row in rows {
             let request = row.get("request")?;
-            if row.as_object()?.len() != 2 || row["metadata"].as_object()?.len() != 1 {
+            if row.as_object()?.len() != 2
+                || (!extended && row["metadata"].as_object()?.len() != 1)
+                || (extended && !Self::valid_annotations(&row["metadata"]))
+            {
                 return None;
             }
             let [turn] = request["contents"].as_array()?.as_slice() else {

@@ -574,6 +574,20 @@ def native_options(candidate, native):
                 additional=sorted(offered - expected), scope="names only; not behavior")
 
 
+def client_policy(candidate, native, source, actual, oracle, compiler):
+    out, _ = command([sys.executable, "-IB", ROOT / "scripts/verify_auth_mode_046.py",
+                      "--candidate", candidate, "--native-proxy", native,
+                      "--upstream", source, "--candidate-core", actual,
+                      "--native-core", oracle, "--rustc", compiler], timeout=420)
+    data = json.loads(out)
+    check(data["account_checks"] is False and data["body_pairs"] == data["policy_events"] == 72
+          and data["invalid_configs"] == 2 and data["quiet_defaults"] == 18
+          and data["rust"]["counts"] == {"class": 780, "mode": 3, "ttl": 8, "gain": 8100}
+          and re.fullmatch("[0-9a-f]{64}", data["rust"]["sha256"]),
+          "missing or incomplete client mode comparison")
+    return {**data, "scope": "local client hints, policy selection and cache keys; no account access"}
+
+
 def fixed_stats(exe, profile):
     with tempfile.TemporaryDirectory() as home, peer() as mock:
         ledger = Path(home) / "synthetic-stats.json"
@@ -806,7 +820,7 @@ def sdk_loopback(python, candidate, source, *, example=None):
     _, err = command([python, "-E", "-s", "-B", ROOT / "adapters/python-compat/verify.py",
                       candidate, "--reference"], timeout=300)
     result = re.search(r"Ran (\d+) tests?", err)
-    check(result and int(result.group(1)) >= 54 and re.search(r"^OK$", err, re.M),
+    check(result and int(result.group(1)) >= 59 and re.search(r"^OK$", err, re.M),
           "SDK loopback tests absent, skipped or incomplete")
     local_report = {"status": "unverified"}
     if example:
@@ -859,7 +873,7 @@ def gemini_restart_and_file(python, candidate, source, extras):
     check(all(wire[k] is True for k in ("create_row_equal", "continuation_equal", "same_markers",
                                          "post_restart_passthrough"))
           and wire["recovered_records"] == 200, "selected inline comparison incomplete")
-    check(wire["extended"] == {"creates": 12, "polls": 12, "continuations": 17},
+    check(wire["extended"] == {"creates": 14, "polls": 14, "continuations": 20},
           "extended inline differential missing or incomplete")
     # The lifecycle can match independently of marker identity or formatting.
     return {"file_passthrough": True, "post_restart_passthrough": True,
@@ -948,6 +962,8 @@ def main():
     gate.run("native_rollout_matrix", rollout_matrix, exe, native, source)
     gate.run("native_local_host", native_host, exe, native)
     gate.run("native_interceptor_off", native_interceptor, exe, native)
+    gate.run("native_client_policy", client_policy, exe, native, source, paths["candidate_core"],
+             paths["native_core"], paths["rustc"])
     gate.run("all_transforms", compare_core, source, paths["native_core"],
              paths["candidate_core"], paths["rustc"])
     gate.run("python_sse_policy_and_regular_cli", python_policy, exe, source)

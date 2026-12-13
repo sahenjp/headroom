@@ -6,12 +6,28 @@ use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_store::ccr::CompressionStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::time::Instant;
 
 const STRATEGY: &str = "text_crusher_046";
 const MAX_CONTENT: usize = 128 * 1024;
 const MAX_CONTEXT: usize = 1024;
+
+// Treat a malformed status as uncertain too. Never infer success from
+// the text of an error object or expose it to this optional worker.
+fn successful(v: &Value) -> bool {
+    v.is_object()
+        && v.get("is_error").is_none_or(|flag| flag == false)
+        && v.get("error").is_none_or(Value::is_null)
+        && v.get("status").is_none_or(|s| s == "completed")
+}
+
+fn valid_args(args: &Value) -> bool {
+    args.is_object()
+        || args.as_str().is_some_and(|s| {
+            s.trim_start().starts_with('{') && headroom_core::compaction::parses_faithfully(s)
+        })
+}
 
 // Chat and Messages lack the Responses session's producer tracker. Restrict
 // this new worker to unique, explicit calls in this request. A later call
@@ -40,8 +56,9 @@ impl Sources {
                 return sources;
             }
         }
+        let mut outputs = HashSet::new();
         for message in messages {
-            let assistant = message["role"] == "assistant";
+            let assistant = message["role"] == "assistant" && successful(message);
             let parts = message["content"].as_array().into_iter().flatten();
             match format {
                 WireFormat::Anthropic => {
@@ -50,11 +67,17 @@ impl Sources {
                     {
                         return Self::default();
                     }
+                    for result in parts.clone().filter(|p| p["type"] == "tool_result") {
+                        sources.output(&mut outputs, &result["tool_use_id"], successful(message));
+                    }
                     for call in parts.filter(|p| p["type"] == "tool_use") {
                         sources.add(call, assistant, &call["name"], &call["input"], config);
                     }
                 }
                 WireFormat::OpenAi => {
+                    if message["role"] == "tool" {
+                        sources.output(&mut outputs, &message["tool_call_id"], successful(message));
+                    }
                     // Alternate embedded tool_call blocks cannot authorize a
                     // function result or override an earlier tool's name.
                     for call in parts.filter(|p| p["type"] == "tool_call") {
@@ -64,7 +87,7 @@ impl Sources {
                         let function = &call["function"];
                         sources.add(
                             call,
-                            assistant && call["type"] == "function",
+                            assistant && call["type"] == "function" && successful(function),
                             &function["name"],
                             &function["arguments"],
                             config,
@@ -76,6 +99,15 @@ impl Sources {
         sources
     }
 
+    fn output<'a>(&mut self, seen: &mut HashSet<&'a str>, id: &'a Value, valid: bool) {
+        if let Some(id) = id.as_str() {
+            // An orphan must remain denied even if a later call reuses its id.
+            if !valid || !seen.insert(id) || !self.0.contains_key(id) {
+                self.0.insert(id.to_owned(), None);
+            }
+        }
+    }
+
     fn add(
         &mut self,
         call: &Value,
@@ -84,20 +116,19 @@ impl Sources {
         args: &Value,
         cfg: &RequestCompressConfig,
     ) {
-        let Some(id) = call["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+        let Some(id) = call["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s)
+        else {
             return;
         };
-        if self.0.insert(id.to_owned(), None).is_some() || !valid {
+        if self.0.insert(id.to_owned(), None).is_some() || !valid || !successful(call) {
             return;
         }
         let Some(name) = name.as_str().filter(|s| !s.is_empty() && s.trim() == *s) else {
             return;
         };
-        if !args.is_object()
-            && !args.as_str().is_some_and(|s| {
-                s.trim_start().starts_with('{') && headroom_core::compaction::parses_faithfully(s)
-            })
-        {
+        if !valid_args(args) {
             return;
         }
         // Reuse the same MCP alias, nested command and file-read gates as Responses.
@@ -111,17 +142,84 @@ impl Sources {
         let Some(expected) = id.and_then(|id| self.0.get(id)).and_then(Option::as_deref) else {
             return false;
         };
-        let successful = |v: &Value| {
-            v.get("is_error").is_none_or(|flag| flag == false)
-                && v.get("status").is_none_or(|s| s == "completed")
-                && v.get("name").is_none_or(|s| s == expected)
-        };
+        let valid = |v: &Value| successful(v) && v.get("name").is_none_or(|s| s == expected);
         name == Some(expected)
-            && successful(result)
+            && valid(result)
             && result["content"]
                 .as_array()
-                .is_none_or(|parts| parts.iter().all(successful))
+                .is_none_or(|parts| parts.iter().all(valid))
     }
+}
+
+fn valid_call(item: &Value) -> bool {
+    successful(item)
+        && item
+            .get("name")
+            .is_none_or(|s| s.as_str().is_some_and(|v| !v.is_empty() && v.trim() == v))
+        && (item["type"] != "function_call" || valid_args(&item["arguments"]))
+}
+
+impl super::Native {
+    // A partial provider event is not an authorization. Until the final
+    // call arrives we may not even have its full arguments.
+    pub(crate) fn pending_text_producer(&self, call: &Value) -> bool {
+        self.engine == super::Engine::Text046 && self.responses && call["status"] == "in_progress"
+    }
+
+    pub(crate) fn invalid_text_producer(&self, call: &Value) -> bool {
+        self.engine == super::Engine::Text046 && self.responses && !valid_call(call)
+    }
+}
+
+impl Attempt {
+    pub(crate) fn invalid_text_history(&self, request: &Value) -> bool {
+        if self.engine != super::Engine::Text046 {
+            return false;
+        }
+        request
+            .get("input")
+            .or_else(|| request.get("messages"))
+            .and_then(Value::as_array)
+            .is_none_or(|items| !valid_history(items))
+    }
+}
+
+// This is in addition to the shared HTTP/WS producer checks. A known ID
+// from an earlier WebSocket frame need not have its call repeated here.
+fn valid_history(items: &[Value]) -> bool {
+    let mut outputs = HashSet::new();
+    let mut calls = HashSet::new();
+    for item in items {
+        let Some(kind) = item["type"].as_str() else {
+            continue;
+        };
+        let producer = kind.strip_suffix("_output").unwrap_or(kind);
+        if !matches!(
+            producer,
+            "function_call" | "custom_tool_call" | "local_shell_call" | "apply_patch_call"
+        ) {
+            continue;
+        }
+        let Some(id) = item["call_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s)
+        else {
+            return false;
+        };
+        if producer == kind {
+            if outputs.contains(id) || !calls.insert(id) || !valid_call(item) {
+                return false;
+            }
+        } else if !outputs.insert(id)
+            || !successful(item)
+            || item["output"]
+                .as_array()
+                .is_some_and(|parts| !parts.iter().all(successful))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -183,7 +281,8 @@ pub(super) fn compress(
     let counter = EstimatingTokenCounter::default();
     let before = counter.count_text(original);
     let after = counter.count_text(&marked);
-    if marked.len() >= original.len() || after >= before || Instant::now() >= attempt.deadline {
+    if marked.len() >= original.len() || after >= before || Instant::now() >= attempt.io_deadline()
+    {
         return None;
     }
     let saved = store
@@ -211,6 +310,60 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn incomplete_failed_and_ambiguous_producers_never_grant_text_access() {
+        let call = json!({"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"});
+        let result = json!({"type":"function_call_output","call_id":"a","output":"ok"});
+        let native = Native {
+            engine: Engine::Text046,
+            responses: true,
+            ..Default::default()
+        };
+        assert!(valid_history(&[call.clone(), result.clone()]));
+        // A continuation's known ID is checked separately by Session.
+        assert!(valid_history(std::slice::from_ref(&result)));
+        assert!(!valid_history(&[result.clone(), call.clone()]));
+        assert!(!valid_history(&[
+            call.clone(),
+            result.clone(),
+            result.clone()
+        ]));
+        assert!(!valid_history(&[
+            call.clone(),
+            call.clone(),
+            result.clone()
+        ]));
+        for (key, value) in [
+            ("status", json!("in_progress")),
+            ("status", json!("failed")),
+            ("name", json!(" Read ")),
+            ("error", json!({"message":"interrupted"})),
+            ("arguments", json!(r#"{"cmd":"cat file","cmd":"lookup"}"#)),
+        ] {
+            let mut producer = call.clone();
+            producer[key] = value;
+            assert_eq!(
+                native.pending_text_producer(&producer),
+                producer["status"] == "in_progress"
+            );
+            assert!(native.invalid_text_producer(&producer));
+            assert!(!Native::default().invalid_text_producer(&producer));
+            assert!(!valid_history(&[producer, result.clone()]));
+        }
+        for (key, value) in [
+            ("status", json!(0)),
+            ("is_error", json!("true")),
+            (
+                "output",
+                json!([{"type":"output_text","text":"failed","error":"failed"}]),
+            ),
+        ] {
+            let mut output = result.clone();
+            output[key] = value;
+            assert!(!valid_history(&[call.clone(), output]));
+        }
+    }
 
     #[test]
     fn invalid_frames_including_stale_or_invented_text_are_not_accepted() {

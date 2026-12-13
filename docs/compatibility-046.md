@@ -92,6 +92,51 @@ For the same profile in a standalone executable, explicitly build
 The resulting `target/debug/examples/headroom-proxy` is **not** the
 upstream binary used as the oracle below.
 
+### Client-mode compression policy
+
+The fixed listener applies the v0.46.0 policy selector on three
+message endpoints. `--auth-mode-policy-enforcement enabled` is the
+default; the CLI overrides `HEADROOM_PROXY_AUTH_MODE_POLICY_ENFORCEMENT`.
+With `disabled` the selected tuning values are the PAYG defaults for all
+clients. **This does not disable listener authorization or turn protected
+requests into PAYG requests.** In particular, even in this mode the
+OpenAI cache-key injector still skips OAuth and subscription traffic.
+The raw classifier is a hint, not proof of identity. Unknown and signed
+credentials stay subject to the stricter listener guards.
+
+Use `--log-level headroom_proxy::proxy=debug` to inspect the local
+`policy_selected` event for POSTs to `/v1/messages`, `/v1/chat/completions`
+and `/v1/responses` on that listener. It includes a coarse client class
+and policy values, never the raw headers, account, request ID, URL or
+body. It is absent at normal verbosity. Selecting a policy does not
+install a cache aligner or learning engine. The public
+`headroom_core::compression_policy` helpers estimate net edit gain
+in input-token units, not money or real-time prices.
+
+After preparing the two trusted builds below, compare the policy events,
+bodies and arithmetic on synthetic inputs. For the optional arithmetic
+probe each profile directory needs the top-level `libheadroom_core.rlib`,
+a single matching `http` rlib and its built dependencies. Supply the same
+real compiler used for both builds, not a toolchain shim. Omit the final
+three options for a CLI-only comparison.
+
+```sh
+python3 -IB scripts/verify_auth_mode_046.py \
+  --candidate "$port_target/debug/headroom" \
+  --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
+  --upstream "$PINNED_SOURCE" \
+  --candidate-core "$port_target/debug/libheadroom_core.rlib" \
+  --native-core "$ORACLE_TARGET/debug/libheadroom_core.rlib" \
+  --rustc "$RUSTC_BIN"
+```
+
+The full gate includes this check as `native_client_policy`.
+It compares 72 policy events and request bodies across three
+routes and CLI/environment precedence. They also exercise default quiet
+logging and invalid values. The separate Rust probe compares 780 header
+combinations, three policy selections, eight TTL boundaries and 8,100
+cost/decision vectors byte for byte. It never prints header values.
+
 ### Dedicated Vertex caller profile
 
 For Anthropic on Vertex, `--vertex-caller-project PROJECT` and
@@ -108,8 +153,19 @@ limit and an explicit `--compression-max-body-bytes` if set.
 Send your **own** provider bearer separately from the listener token.
 This is not ADC: `--enable-vertex-native true` is rejected. No custom
 trust roots, Host preservation, compression, upgrade, redirect following,
-fallback, remote health probe or account discovery. Only a valid bounded
-caller-supplied request ID is echoed. Real provider calls may be billed.
+fallback, remote health probe or account discovery. Real provider calls
+may be billed.
+
+The listener sends and returns one request ID: a single safe caller ID
+(up to 128 ASCII letters, digits, dots, underscores or hyphens), otherwise
+a fresh UUIDv4. The provider cannot override it. Both verbs accept one
+`Accept` field. For streaming, repeated `Accept` fields support
+`text/event-stream`, `application/json` and `*/*` with optional weights.
+Streaming also passes `Cache-Control` directives `no-cache`, `no-store`
+and `max-age=0`, and `Pragma: no-cache`. These extra fields are limited
+to four values per name, each up to 256 bytes. Invalid groups and
+fields nominated by `Connection` are dropped.
+
 The fixture-only option `--vertex-loopback-fixture` instead requires
 `http://127.0.0.1:PORT` or `http://[::1]:PORT` and permits only synthetic
 `fixture-only.*` bearer values. This prefix is rejected at real origins.
@@ -298,9 +354,29 @@ group. Short plain siblings (up to 256 bytes, no system text) are not
 retrieval targets. At least one array must qualify. Ambiguous aliases,
 unknown profiles and unsafe shapes pass through. One recognized
 retrieval per row per round is allowed, up to the existing opt-in limit
-of three rounds. Each additional generation can be billable. The
-extended probe compares 12 creates, 12 reverse-order final polls and 17
-continuation requests with the release on a synthetic peer.
+of three rounds. Each additional generation can be billable.
+
+Only the extended profile admits these optional fields alongside the
+required row `metadata.key`:
+
+- Either `label` or `test_label`: `example`, `control`, `treatment`,
+  `positive`, `neutral` or `negative`.
+- `split`: `train`, `validation` or `test`.
+- `fold`: an integer from 0 to 9. `synthetic`: a JSON boolean.
+
+These are a local allowlist, not a Google schema. The original and
+forwarded submissions, including annotations, stay in memory while
+pending. Never put secrets in metadata. The upstream may return just
+the key or echo the annotations. Only the key identifies the row, and
+none of this metadata is copied into a continuation. Unknown fields,
+free-form annotation values, both label spellings, duplicate JSON
+keys or duplicate row keys leave the whole create or poll unmodified.
+
+On a synthetic peer, the original 12 creates, 12 reverse-order final
+polls and 17 continuation requests are still compared with the release.
+A key-only reply to a labeled row and an echoed, reordered three-row
+batch add two creates, two polls and three continuations, bringing
+the totals to 14, 14 and 20.
 
 The optional Gemini probe compares selected file and restart paths, plus
 a same-process positive control with 200 recovered records. Matching

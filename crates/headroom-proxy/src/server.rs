@@ -1013,7 +1013,10 @@ async fn handle_responses_request(
         && (body.len() > 16 * 1024 * 1024
             || parsed.get("response").is_some()
             || (parsed.get("input").is_some() && parsed.get("messages").is_some())
-            || !crate::responses::known_http_producers(&parsed))
+            || !crate::responses::known_http_producers(&parsed)
+            || worker
+                .as_ref()
+                .is_some_and(|w| w.invalid_text_history(&parsed)))
     {
         // Without the producer, a continuation's output might be a protected
         // read. No model can process it, including the default text fallback.

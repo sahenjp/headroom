@@ -50,3 +50,8 @@ from crates/headroom-core/src/transforms/{live_zone,log_compressor,
 diff_compressor}.rs at the same revision (Apache-2.0). Unknown shapes
 and native MD5 hints pass through. The local archive and restoration are
 separate from upstream's CCR protocol.
+
+src/fixed_observability.rs, src/fixed_origin.rs and src/fixed_compression.rs
+adapt the policy selection in the same revision's crates/headroom-proxy/
+src/{proxy,config}.rs (Apache-2.0). Trace records omit request identifiers
+and paths. Metadata edits still require separate listener admission.

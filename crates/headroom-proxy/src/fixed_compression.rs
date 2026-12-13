@@ -201,6 +201,7 @@ impl Policy {
         incoming: &HeaderMap,
         outgoing: &mut HeaderMap,
         original: Bytes,
+        mode: headroom_core::auth_mode::AuthMode,
     ) -> (Bytes, Option<super::fixed_observability::RequestModel>) {
         // Admission above and parsing are deliberately different limits.
         // Don't multiply the global ceiling by the cost of constructing a
@@ -226,7 +227,7 @@ impl Policy {
         {
             return (original, None);
         }
-        let Some(payg) = payg(incoming) else {
+        let Some(payg) = payg(incoming, mode) else {
             return (original, None);
         };
         let Some(mut body) = super::super::parse_provider_body(&original).filter(Value::is_object)
@@ -315,27 +316,13 @@ fn one<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// Some(false) for recognized non-PAYG clients; None rejects all metadata
 /// edits for ambiguous, opaque or signed authorization. Never log a value.
-fn payg(headers: &HeaderMap) -> Option<bool> {
+fn payg(headers: &HeaderMap, mode: headroom_core::auth_mode::AuthMode) -> Option<bool> {
     if headers.contains_key("x-api-key") && headers.contains_key("authorization") {
         return None;
     }
-    let ua = if headers.contains_key("user-agent") {
-        one(headers, "user-agent")?.to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    let subscription = [
-        "claude-cli/",
-        "claude-code/",
-        "codex-cli/",
-        "cursor/",
-        "claude-vscode/",
-        "github-copilot/",
-        "anthropic-cli/",
-        "antigravity/",
-    ]
-    .iter()
-    .any(|p| ua.contains(p));
+    if headers.contains_key("user-agent") {
+        one(headers, "user-agent")?;
+    }
     if headers.contains_key("authorization") {
         let auth = one(headers, "authorization")?;
         let (scheme, token) = auth.split_once(' ')?;
@@ -355,7 +342,9 @@ fn payg(headers: &HeaderMap) -> Option<bool> {
     } else if headers.contains_key("x-api-key") {
         one(headers, "x-api-key").filter(|v| !v.trim().is_empty())?;
     }
-    Some(!subscription)
+    // The v0.46 prompt-key gate uses the raw classification, *not*
+    // the compression-policy override. Unknown credentials stay opaque.
+    Some(mode == headroom_core::auth_mode::AuthMode::Payg)
 }
 
 fn cache_key(lane: Lane, body: &Value) -> String {
@@ -414,7 +403,13 @@ mod tests {
     }
     fn apply(p: &Policy, lane: Lane, h: &HeaderMap, body: &[u8]) -> (Bytes, HeaderMap) {
         let mut out = super::super::filtered(h);
-        let (wire, _) = p.apply(lane, h, &mut out, Bytes::copy_from_slice(body));
+        let (wire, _) = p.apply(
+            lane,
+            h,
+            &mut out,
+            Bytes::copy_from_slice(body),
+            headroom_core::auth_mode::classify(h),
+        );
         (wire, out)
     }
     #[test]

@@ -15,6 +15,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::{stream, StreamExt};
+use headroom_core::{
+    auth_mode::{classify, AuthMode},
+    compression_policy::CompressionPolicy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,6 +47,7 @@ pub(super) struct Observability {
     conversations: bool,
     info: bool,
     conversation_info: bool,
+    policy_debug: bool,
     warn: bool,
 }
 
@@ -93,6 +98,7 @@ impl Observability {
             stats,
             conversations,
             info: level_for("headroom_proxy") >= 3,
+            policy_debug: level_for("headroom_proxy::proxy") >= 4,
             warn: level_for("headroom_proxy") >= 2,
             conversation_info: level_for("headroom_proxy::handlers::conversations") >= 3,
         })
@@ -170,7 +176,60 @@ fn conversation(path: &str, method: &Method) -> Option<&'static str> {
     Some(route)
 }
 
-async fn observe(State(obs): State<Observability>, req: Request, next: Next) -> Response {
+/// The selected policy and the classified mode are intentionally
+/// independent. Neither carries a credential or a user identifier.
+#[derive(Clone, Copy)]
+pub(super) struct ModeDecision {
+    pub(super) auth: AuthMode,
+    pub(super) policy: CompressionPolicy,
+}
+
+impl ModeDecision {
+    pub(super) fn new(headers: &super::HeaderMap, enforce: bool) -> Self {
+        let auth = classify(headers);
+        let policy = CompressionPolicy::for_mode(if enforce { auth } else { AuthMode::Payg });
+        Self { auth, policy }
+    }
+
+    fn trace(self, enforce: bool) {
+        // Use only a bounded vocabulary. No paths, account hints other
+        // than the coarse class, headers, request IDs or text.
+        eprintln!(
+            "{}",
+            json!({"level":"DEBUG","fields":{
+                "event":"policy_selected",
+                "auth_mode":self.auth.as_str(),
+                "enforcement":if enforce {"enabled"} else {"disabled"},
+                "live_zone_only":self.policy.live_zone_only,
+                "cache_aligner_enabled":self.policy.cache_aligner_enabled,
+                "volatile_token_threshold":self.policy.volatile_token_threshold,
+                "max_lossy_ratio":self.policy.max_lossy_ratio as f64,
+                "toin_read_only":self.policy.toin_read_only,
+            }})
+        );
+    }
+}
+
+async fn observe(State(obs): State<Observability>, mut req: Request, next: Next) -> Response {
+    if req.method() == Method::POST
+        && matches!(
+            req.uri().path(),
+            "/v1/chat/completions" | "/v1/responses" | "/v1/messages"
+        )
+    {
+        if let Some(target) = req
+            .extensions()
+            .get::<super::Target>()
+            .filter(|t| t.vertex.is_none())
+        {
+            let enforce = target.enforce_auth_mode_policy;
+            let mode = ModeDecision::new(req.headers(), enforce);
+            if obs.policy_debug {
+                mode.trace(enforce);
+            }
+            req.extensions_mut().insert(mode);
+        }
+    }
     let path = req.uri().path();
     if obs.conversations && obs.conversation_info {
         if let Some(route) = conversation(path, req.method()) {

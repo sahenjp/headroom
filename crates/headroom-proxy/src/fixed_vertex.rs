@@ -9,6 +9,9 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use std::sync::Arc;
 
+#[path = "fixed_vertex_headers.rs"]
+mod metadata;
+
 /// Configuration for a dedicated, uncompressed Vertex listener.
 /// Remote traffic requires the exact regional Google HTTPS origin.
 /// A local fixture is explicit and accepts synthetic bearers only.
@@ -238,23 +241,19 @@ impl Scope {
         }
         let mut auth = auth.clone();
         auth.set_sensitive(true);
-        let mut outbound = target
+        let Some(request_id) = metadata::request_id(&filtered) else {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Vertex request ID unavailable",
+            );
+        };
+        let outbound = target
             .client
             .post(url)
             .header(header::AUTHORIZATION, auth)
-            .header(header::CONTENT_TYPE, content_type);
-        let request_id = one(&filtered, "x-request-id").filter(|v| {
-            (1..=128).contains(&v.len())
-                && v.as_bytes()
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
-        });
-        if let Some(id) = request_id {
-            outbound = outbound.header("x-request-id", id);
-        }
-        if let Some(accept) = one(&filtered, "accept") {
-            outbound = outbound.header(header::ACCEPT, accept);
-        }
+            .header(header::CONTENT_TYPE, content_type)
+            .header("x-request-id", &request_id)
+            .headers(metadata::negotiation(&filtered, verb == "streamRawPredict"));
         let Ok(reply) = outbound.body(bytes).send().await else {
             return error(StatusCode::BAD_GATEWAY, "vertex upstream error");
         };
@@ -277,9 +276,7 @@ impl Scope {
                 out.headers_mut().append(name.clone(), value.clone());
             }
         }
-        if let Some(id) = request_id {
-            out.headers_mut().insert("x-request-id", id.clone());
-        }
+        out.headers_mut().insert("x-request-id", request_id);
         out.extensions_mut().insert(RequestModel::new(model));
         out
     }

@@ -633,6 +633,7 @@ dependencies = [
  "calamine",
  "headroom-store",
  "hex",
+ "http",
  "md-5",
  "regex",
  "serde",

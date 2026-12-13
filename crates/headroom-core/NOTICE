@@ -54,3 +54,8 @@ tool-output inputs, differing wire bytes from lossless_reformats, and
 new cases run through the pinned Python dispatcher. Unchanged fields
 and data already in path_heading_046.json are omitted. Upstream fixtures
 are Apache-2.0, at the v0.46.0 revision above.
+
+src/auth_mode.rs and src/compression_policy.rs adapt the same revision's
+crates/headroom-core/src/{auth_mode,compression_policy}.rs (Apache-2.0).
+The classifier has no logging or account operations. The cost arithmetic
+and thresholds are compatibility estimates, not live billing data.

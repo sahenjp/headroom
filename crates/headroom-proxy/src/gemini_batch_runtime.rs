@@ -798,7 +798,11 @@ impl Transaction {
         let mut observed = HashSet::new();
         let mut needs_review = false;
         for row in rows {
+            // Providers may omit or echo optional annotations. Reject an
+            // unsupported map before a new call *or* a cached substitution.
             if !key(row).is_some_and(|k| sub.keys.contains(k) && observed.insert(k))
+                || (self.request.pool.wire == WireProfile::Extended
+                    && !Wire046::valid_annotations(&row["metadata"]))
                 || ![row, &row["metadata"], &row["response"]]
                     .iter()
                     .all(|v| model_matches(v, &sub.model))

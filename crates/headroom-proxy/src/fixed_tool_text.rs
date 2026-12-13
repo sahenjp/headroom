@@ -6,6 +6,9 @@
 #[cfg(any(target_os = "linux", test))]
 #[path = "fixed_tool_text/rules.rs"]
 mod rules;
+#[cfg(any(target_os = "linux", test))]
+#[path = "fixed_tool_text/slots.rs"]
+mod slots;
 #[cfg(target_os = "linux")]
 #[path = "fixed_tool_text/archive.rs"]
 mod storage;
@@ -94,7 +97,7 @@ struct Change {
 fn plan(lane: Lane, raw: &[u8], arms: rules::Arms) -> Option<Change> {
     // parse_provider_body rejects duplicate and serde-reserved keys.
     let mut body = super::super::super::parse_provider_body(raw)?;
-    let field = slot(lane, &mut body)?;
+    let field = slots::tool(lane, &mut body)?;
     let original = field.as_str()?;
     let preview = rules::preview(original, arms)?;
     // Edit the single JSON string, not the whole document. Verify the

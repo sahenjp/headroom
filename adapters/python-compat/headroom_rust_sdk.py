@@ -75,8 +75,15 @@ def _verify_message(original, candidate, cfg, counter):
 class RustSDK:
     """A lossless-only subset of the v0.46.0 compress/densify call shapes."""
 
-    def __init__(self, *, port: int):
+    def __init__(self, *, port: int, warm_routes: bool = False):
+        if type(warm_routes) is not bool:
+            raise TypeError("expected a boolean warm_routes option")
         self._client = RustCompressor(port=port)
+        self._routes = None
+        if warm_routes:
+            from headroom_rust_hooks import RouteHistory
+
+            self._routes = RouteHistory()
 
     def densify(self, messages, model=_MODEL, model_limit=200000, **kwargs) -> CompressResult:
         kwargs["mode"] = "agent"
@@ -145,8 +152,9 @@ class RustSDK:
         before, after = counter.count_messages(messages), counter.count_messages(output)
         changed = bool(transforms)
         if run:
-            transforms = route_trace(messages, output, actions, counter, cfg, diagnostics)
             try:
+                transforms = route_trace(messages, output, actions, counter, cfg, diagnostics,
+                                         history=self._routes, biases=run.biases)
                 run.routed(output, before, after, transforms)
             except Exception:
                 return CompressResult(messages=messages)
@@ -175,10 +183,10 @@ class RustSDK:
 
 
 class RustSession(RustSDK):
-    """Opt-in aggregate counters and dry runs. No provider transport or history store."""
+    """Opt-in aggregate counters and dry runs. No provider transport or message store."""
 
-    def __init__(self, *, port: int):
-        super().__init__(port=port)
+    def __init__(self, *, port: int, warm_routes: bool = False):
+        super().__init__(port=port, warm_routes=warm_routes)
         self._lock = threading.Lock()
         self._stats = dict(requests_total=0, requests_optimized=0, requests_audit=0,
                            tokens_saved_total=0, cache_hits=0)

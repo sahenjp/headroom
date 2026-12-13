@@ -52,6 +52,7 @@ pub struct FixedProfile {
     tools: Option<std::path::PathBuf>,
     vertex: Option<VertexCaller>,
     preserve_host: bool,
+    enforce_auth_mode_policy: bool,
 }
 
 impl FixedProfile {
@@ -63,6 +64,7 @@ impl FixedProfile {
             tools: None,
             vertex: None,
             preserve_host: false,
+            enforce_auth_mode_policy: true,
         }
     }
 
@@ -74,6 +76,13 @@ impl FixedProfile {
     /// Local only. Persist selected originals to a fresh, private archive.
     pub fn with_archived_tools(mut self, directory: std::path::PathBuf) -> Self {
         self.tools = Some(directory);
+        self
+    }
+
+    /// Change only the selected compression policy, never identity checks,
+    /// metadata eligibility or the listener's protected-input handling.
+    pub fn with_auth_mode_policy(mut self, enabled: bool) -> Self {
+        self.enforce_auth_mode_policy = enabled;
         self
     }
 
@@ -99,6 +108,7 @@ struct Target {
     tool_archive: Option<Archive>,
     vertex: Option<fixed_vertex::Scope>,
     preserve_host: bool,
+    enforce_auth_mode_policy: bool,
     listen: SocketAddr,
     metrics_require_loopback: bool,
     enable_responses_streaming: bool,
@@ -183,6 +193,7 @@ impl FixedOrigin {
             tools,
             vertex,
             preserve_host,
+            enforce_auth_mode_policy,
         } = profile;
         if rollout.responses_enabled() != self.enable_responses_streaming {
             return Err(invalid("listener and rollout streaming decisions differ"));
@@ -300,6 +311,7 @@ impl FixedOrigin {
             tool_archive: tools.map(Archive::create).transpose()?,
             vertex,
             preserve_host,
+            enforce_auth_mode_policy,
             metrics_require_loopback: self.metrics_require_loopback,
             enable_responses_streaming: self.enable_responses_streaming,
             listen,
@@ -561,10 +573,22 @@ async fn forward(
     }
     let responses = path == "/v1/responses";
     let selected = t.interceptor.as_ref().and_then(|policy| {
-        Policy::select(req.method(), path, req.headers()).map(|lane| (policy, lane))
+        Policy::select(req.method(), path, req.headers()).map(|lane| {
+            let mode = req
+                .extensions()
+                .get::<fixed_observability::ModeDecision>()
+                .copied()
+                .unwrap_or_else(|| {
+                    fixed_observability::ModeDecision::new(
+                        req.headers(),
+                        t.enforce_auth_mode_policy,
+                    )
+                });
+            (policy, lane, mode)
+        })
     });
     let (parts, body) = req.into_parts();
-    let max = selected.map_or(t.max_body, |(policy, _)| policy.max);
+    let max = selected.map_or(t.max_body, |(policy, _, _)| policy.max);
     let reject = || {
         use axum::response::IntoResponse;
         if selected.is_some() {
@@ -598,12 +622,13 @@ async fn forward(
         );
     }
     let (bytes, model) = match selected {
-        Some((policy, lane)) if !fixed_compression::protected_query(parts.uri.query()) => {
-            let (wire, model) = policy.apply(lane, &parts.headers, &mut outgoing, bytes);
+        Some((policy, lane, mode)) if !fixed_compression::protected_query(parts.uri.query()) => {
+            let (wire, model) = policy.apply(lane, &parts.headers, &mut outgoing, bytes, mode.auth);
             // No model on rejected, signed, bypassed or ambiguous bodies.
             // Never give the archive headers, query strings or browser traffic.
             let wire = if let Some(archive) = t.tool_archive.as_ref().filter(|_| {
                 model.is_some()
+                    && mode.policy.live_zone_compression_enabled()
                     && parts.uri.query().is_none()
                     && !parts.headers.keys().any(|h| {
                         matches!(

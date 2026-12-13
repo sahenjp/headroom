@@ -1,4 +1,14 @@
-"""Private, lossless-only hook driver for RustSDK, never a provider or plug-in host."""
+"""Private, lossless-only hook driver for RustSDK, never a provider or plug-in host.
+
+Routing order adapted from headroom/transforms/content_router.py v0.46.0,
+© 2025 Headroom Contributors, Apache-2.0. No compressed replies are reused.
+"""
+
+from collections import OrderedDict
+from hashlib import blake2b
+import sys
+import threading
+import time
 
 from headroom_hooks import (
     CompressContext, CompressEvent, PipelineExtensionManager, PipelineStage, collect_protected,
@@ -10,6 +20,121 @@ def _check_view(original, view):
     # Equality alone would accept e.g. True -> 1, -0.0 -> 0 or reordered keys.
     if next(_edits(original, view), None) is not None:
         raise ValueError("hook changed message content")
+
+
+class RouteHistory:
+    """Per-client marker ordering, never a prompt or compression result store.
+
+    v0.46 has separate router caches for default and agent mode. Charge the
+    size of the *pre-factoring* result against the default 64 MiB LRU budget,
+    but keep only its key digest, timestamp and cost. Idle hits refresh expiry.
+    """
+
+    _BUDGET = 64 * 1024 * 1024
+    _TTL = 75 * 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = {None: OrderedDict(), "agent": OrderedDict()}
+        self._usage = {None: 0, "agent": 0}
+
+    def immediate(self, mode, edits):
+        """Return string slots routed in pass one, before deferred cache misses."""
+        hits, pending = set(), []
+        with self._lock:
+            table = self._entries[mode]
+            used = self._usage[mode]
+            now = time.monotonic()
+
+            def put(key, cost):
+                nonlocal used
+                if key in table:
+                    used -= table.pop(key)[1]
+                table[key] = (now, cost)
+                used += cost
+                while used > self._BUDGET and len(table) > 1:
+                    used -= table.popitem(last=False)[1][1]
+
+            for index, key, cost, block in edits:
+                # Content blocks can warm later strings in the same history;
+                # two identical cold strings both wait for the merge pass.
+                if key in table and now - table[key][0] < self._TTL:
+                    if not block:
+                        hits.add(index)
+                    table.move_to_end(key)
+                    table[key] = (now, table[key][1])
+                elif block:
+                    put(key, cost)
+                else:
+                    pending.append((key, cost))
+            for key, cost in pending:
+                put(key, cost)
+            self._usage[mode] = used
+        return hits
+
+
+def _verified_routes(messages, output, cfg, biases):
+    """Fingerprint only independently verified JSON edits, not vetoed slots."""
+    from headroom.config import DEFAULT_TOOL_PROFILES, unwrap_tool_call
+    from headroom.utils import extract_user_query
+
+    names, args = {}, {}
+
+    def remember(key, name, raw):
+        if not key or not name:
+            return
+        name, raw = unwrap_tool_call(name, raw)
+        names[key] = name
+        if isinstance(raw, dict):
+            raw = " ".join(str(v) for v in raw.values() if isinstance(v, (str, int, float)))
+        if isinstance(raw, str) and (text := " ".join(raw.split())[:300]):
+            args[key] = text
+
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or ():
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict):
+                remember(call.get("id"), fn.get("name"), fn.get("arguments"))
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "tool_use":
+                    remember(part.get("id"), part.get("name"), part.get("input"))
+
+    # Avoid re-hashing a large repeated user query for every tool result.
+    query = extract_user_query(messages)
+    context = blake2b(query.encode(), digest_size=32)
+    model = "disabled" if cfg.mode == "agent" else cfg.kompress_model
+    for i, (old, new) in enumerate(zip(messages, output, strict=True)):
+        if old is new:
+            continue
+        for path, raw, rendered in _edits(old, new):
+            block = old.get("role") == "user"
+            if block:
+                part = old["content"][path[1]]
+                text = part.get("content")
+                if isinstance(text, list) and len(text) != 1:
+                    continue  # not one independently comparable SDK block
+                key = part.get("tool_use_id")
+            elif path == ("content",):
+                key = old.get("tool_call_id")
+            else:
+                continue  # no string-router verdict for a list of chat parts
+            name = names.get(key, "")
+            profile = DEFAULT_TOOL_PROFILES.get(name)
+            bias = profile.bias if profile else 1.0
+            ctx = context.copy()
+            if block and key in args:
+                # Block routing enriches the query with the triggering call.
+                call = " ".join(filter(None, (name.strip(), args[key])))
+                ctx.update((("\n" if query else "") + call).encode())
+            if not block and biases and i in biases:
+                bias *= biases[i]
+            digest = blake2b(ctx.digest() + _encode([model, bias]), digest_size=32)
+            digest.update(raw.encode())
+            yield i, digest.digest(), sys.getsizeof(rendered) + 256, block
 
 
 class HookRun:
@@ -39,7 +164,7 @@ class HookRun:
         view = self.hooks.pre_compress(_decode(encoded)["messages"], ctx)
         _check_view(messages, view)
         # This deterministic JSON-only path has no soft pruning to tune.
-        self.hooks.compute_biases(view, ctx)
+        self.biases = self.hooks.compute_biases(view, ctx)
         veto = collect_protected(self.hooks, view, ctx) or set()
         _check_view(messages, view)
         self._emit(PipelineStage.INPUT_RECEIVED, messages)
@@ -100,8 +225,8 @@ class HookRun:
             ))
 
 
-def route_trace(messages, output, actions, counter, cfg, diagnostics):
-    """Translate verified edits to v0.46 cold-route events, before value factoring.
+def route_trace(messages, output, actions, counter, cfg, diagnostics, *, history=None, biases=None):
+    """Translate verified edits to v0.46 route events, before value factoring.
 
     Only the caller's lossless JSON profile is represented. No extra compression,
     classifier, or shared response cache is invoked just to produce labels.
@@ -113,6 +238,11 @@ def route_trace(messages, output, actions, counter, cfg, diagnostics):
         if isinstance(content, list):
             return count_content_blocks(content, counter.count_text)
         return counter.count_text(str(content))
+
+    warm = set()
+    if history is not None:
+        edits = list(_verified_routes(messages, output, cfg, biases))
+        warm = history.immediate(cfg.mode, edits)
 
     immediate, tables = [], []
     for i, (old, new, reason) in enumerate(zip(messages, output, actions, strict=True)):
@@ -142,8 +272,10 @@ def route_trace(messages, output, actions, counter, cfg, diagnostics):
         elif new is not old:
             ratio = cost(new["content"]) / max(1, cost(content))
             action = f"compressed:smart_crusher:{ratio:.2f}"
-            # The cold router merges string jobs after synchronous block/veto decisions.
-            tables.append(f"router:smart_crusher:{ratio:.2f}")
+            # Warm strings join synchronous block/veto decisions; only
+            # cache misses wait until after all other messages are routed.
+            target = immediate if i in warm else tables
+            target.append(f"router:smart_crusher:{ratio:.2f}")
         elif not content or cost(content) < cfg.min_tokens_to_compress:
             action = "passthrough:small"
         if diagnostics is not None:
