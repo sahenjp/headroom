@@ -415,3 +415,160 @@ async fn default_and_binary_responses_capture_usage_and_stop_authenticated() {
     assert_eq!(usage["last_stop_reason"], "end_turn");
     server.abort();
 }
+
+fn adapter_args(values: &[&str]) -> Vec<std::ffi::OsString> {
+    values
+        .iter()
+        .copied()
+        .map(std::ffi::OsString::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn startup_controls_bind_the_regional_origin_and_signature() {
+    let args = adapter_args(&[
+        "--bedrock-endpoint=https://bedrock-runtime.us-west-2.amazonaws.com",
+        "--bedrock-region",
+        "us-west-2",
+        "--bedrock-validate-eventstream-crc=true",
+    ]);
+    let signer = startup::load(args, |k| fixture(k).map(Into::into))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(signer.region, "us-west-2");
+    let url = signer.destination(MODEL, "invoke", None).unwrap();
+    assert_eq!(
+        url.host_str(),
+        Some("bedrock-runtime.us-west-2.amazonaws.com")
+    );
+    let signed = signer
+        .signed(
+            Method::POST,
+            url,
+            HeaderMap::new(),
+            Bytes::from_static(PAYLOAD),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        )
+        .await
+        .unwrap();
+    assert!(signed.headers()["authorization"]
+        .to_str()
+        .unwrap()
+        .contains("/20231114/us-west-2/bedrock/aws4_request,"));
+    assert!(signer.destination("different", "invoke", None).is_err());
+}
+
+#[tokio::test]
+async fn startup_controls_keep_explicit_opt_in_and_crc() {
+    let env = |k: &str| match k {
+        "HEADROOM_PROXY_BEDROCK_ENDPOINT" => {
+            Some("https://bedrock-runtime.us-east-1.amazonaws.com/".into())
+        }
+        "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC" => Some("true".into()),
+        _ => fixture(k).map(Into::into),
+    };
+    let signer = startup::load([], env).await.unwrap().unwrap();
+    assert_eq!(signer.endpoint, runtime_url("us-east-1").unwrap());
+    let args = adapter_args(&[
+        "--bedrock-region=us-east-1",
+        "--bedrock-validate-eventstream-crc",
+        "true",
+    ]);
+    let without_region = |k: &str| {
+        if k == "HEADROOM_PROXY_BEDROCK_REGION" {
+            None
+        } else {
+            env(k)
+        }
+    };
+    assert!(startup::load([], without_region).await.is_err());
+    assert!(startup::load(args.clone(), without_region)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(startup::load(args, |_| None).await.is_err());
+    assert!(startup::load([], |k| {
+        if k == "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC" {
+            Some("false".into())
+        } else {
+            env(k)
+        }
+    })
+    .await
+    .is_err());
+    // The pinned east endpoint cannot silently follow a west region override.
+    assert!(
+        startup::load(adapter_args(&["--bedrock-region=us-west-2"]), env)
+            .await
+            .is_err()
+    );
+    for arg in ["-h", "--help"] {
+        assert!(startup::load(adapter_args(&[arg]), |_| panic!(
+            "help read the environment"
+        ))
+        .await
+        .unwrap()
+        .is_none());
+    }
+}
+
+#[tokio::test]
+async fn startup_controls_refuse_untrusted_destinations_and_unknown_flags() {
+    let env = |k: &str| fixture(k).map(Into::into);
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = || OsString::from_vec(vec![0xff]);
+        assert!(
+            startup::load([OsString::from("--bedrock-region"), invalid()], env)
+                .await
+                .is_err()
+        );
+        for name in [
+            "HEADROOM_PROXY_BEDROCK_REGION",
+            "HEADROOM_PROXY_BEDROCK_ENDPOINT",
+            "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC",
+        ] {
+            assert!(
+                startup::load([], |k| if k == name { Some(invalid()) } else { env(k) })
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    for value in [
+        "https://bedrock-runtime.us-east-1.amazonaws.com:443",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/.",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/?q=synthetic",
+        "https://bedrock-runtime.us-east-1.amazonaws.com/#synthetic",
+        "https://synthetic@bedrock-runtime.us-east-1.amazonaws.com",
+        "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "https://bedrock-runtime.us-east-1.amazonaws.com.invalid",
+        "http://127.0.0.1:8789",
+    ] {
+        let err = startup::load(adapter_args(&["--bedrock-endpoint", value]), env)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "expected the fixed regional Bedrock endpoint");
+    }
+    for args in [
+        &["--bedrock-validate-eventstream-crc=false"][..],
+        &["--bedrock-validate-eventstream-crc", "1"],
+        &["--bedrock-region="],
+        &["--bedrock-region"],
+        &[
+            "--bedrock-region=us-east-1",
+            "--bedrock-region",
+            "us-east-1",
+        ],
+        &["--bedrock-region", "--help"],
+        &["--aws-profile", "synthetic"],
+        &["--enable-bedrock-native=true"],
+        &["--help", "--bedrock-region", "us-east-1"],
+    ] {
+        assert!(startup::load(adapter_args(args), env).await.is_err());
+    }
+}

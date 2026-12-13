@@ -15,6 +15,7 @@ mod credentials;
 mod eventstream;
 mod messages;
 mod metadata;
+mod startup;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -92,11 +93,7 @@ async fn configure(read: impl Fn(&str) -> Option<String>) -> Result<Signer, ErrM
     if read("HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE").as_deref() != Some("true") {
         return Err("native Bedrock is off; explicit opt-in is required");
     }
-    let region = read("HEADROOM_PROXY_BEDROCK_REGION").ok_or("set the Bedrock region")?;
-    let endpoint = runtime_url(&region)?;
-    if read("HEADROOM_PROXY_BEDROCK_ENDPOINT").is_some() {
-        return Err("custom AWS endpoints are not supported by this signer");
-    }
+    let (region, endpoint) = startup::runtime(&read)?;
     let models = read("HEADROOM_BEDROCK_NATIVE_MODELS").ok_or("set a model allowlist")?;
     let allowed: BTreeSet<String> = models.split(',').map(|m| m.trim().to_owned()).collect();
     if allowed.is_empty() || !allowed.iter().all(|m| valid_model(m)) {
@@ -361,7 +358,12 @@ fn router(signer: Signer) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<(), ErrMsg> {
-    let signer = configure(|name| std::env::var(name).ok()).await?;
+    let Some(signer) =
+        startup::load(std::env::args_os().skip(1), |name| std::env::var_os(name)).await?
+    else {
+        println!("{}", startup::HELP);
+        return Ok(());
+    };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 8789))
         .await
         .map_err(|_| "could not bind 127.0.0.1:8789")?;

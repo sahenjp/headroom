@@ -32,11 +32,12 @@ def inventory():
     import headroom_local as standalone
     import headroom_relevance as ranking
     import headroom_rust_sdk as bridge
+    import headroom_semantic_cache as semantic
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
 
-    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser, policy, google, dispatch, context)
-                   for name in module.__all__}
+    modules = (standalone, ranking, hooks, analysis, parser, policy, google, dispatch, context, semantic)
+    independent = {name: module for module in modules for name in module.__all__}
     entries = []
     for name in sorted(headroom.__all__):
         upstream = getattr(headroom, name)
@@ -92,6 +93,8 @@ def inventory():
                        "HeadroomConfig": ("get_context_limit",),
                        "CacheOptimizerRegistry": ("get", "list_all", "list_providers", "is_registered"),
                        "CacheAligner": ("should_apply", "apply", "get_alignment_score"),
+                       "SemanticCache": ("get", "put", "invalidate", "clear", "get_stats"),
+                       "SemanticCacheLayer": ("process", "store_response", "get_stats"),
                        "RelevanceScorer": ("score", "score_batch", "is_available"),
                        "BM25Scorer": ("score", "score_batch", "is_available"),
                        "HybridScorer": ("score", "score_batch", "is_available", "has_embedding_support")}

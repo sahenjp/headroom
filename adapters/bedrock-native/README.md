@@ -51,7 +51,7 @@ line, or reuse a proxy or AWS secret as the gateway token.
 | Variable | Required value |
 | --- | --- |
 | `HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE` | Exactly `true`; otherwise startup is refused. |
-| `HEADROOM_PROXY_BEDROCK_REGION` | Explicit AWS region, e.g. `us-east-1`. |
+| `HEADROOM_PROXY_BEDROCK_REGION` | Explicit AWS region, e.g. `us-east-1`, unless supplied by flag. |
 | `HEADROOM_BEDROCK_NATIVE_MODELS` | Comma-separated exact model or profile IDs, not wildcards. |
 | `HEADROOM_BEDROCK_NATIVE_GATEWAY_TOKEN` | A separate, random, high-entropy token of at least 32 printable non-space ASCII characters. |
 | `HEADROOM_BEDROCK_NATIVE_ACCESS_KEY_ID` | Explicit AWS key ID. |
@@ -63,6 +63,26 @@ configuration. It listens on **127.0.0.1:8789**. No AWS request is made at
 startup. The only production destinations are fixed regional AWS HTTPS
 hosts. The adapter does not use ambient HTTP proxies, follow redirects or
 accept endpoint overrides. VPC and FIPS host overrides are unsupported.
+
+### Signer startup options
+
+The standalone `headroom-bedrock-native` executable accepts a restricted
+subset of the [v0.46.0 proxy flags](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/crates/headroom-proxy/src/config.rs#L533-L584).
+These options do **not** enable Bedrock on the fixed-origin proxy.
+Use `--help` without credentials. A flag overrides the matching environment
+variable. Unknown or repeated flags now fail startup rather than being ignored.
+
+* `--bedrock-region` selects the signing region instead of
+  `HEADROOM_PROXY_BEDROCK_REGION`. One of the two is required. No default
+  region, profile or ambient AWS credential source is inferred.
+* `--bedrock-endpoint` or `HEADROOM_PROXY_BEDROCK_ENDPOINT` can **assert**
+  the exact HTTPS origin derived from the region, with or without a trailing
+  slash. For example, `https://bedrock-runtime.us-east-1.amazonaws.com`
+  matches `us-east-1`. The assertion never changes the destination.
+* `--bedrock-validate-eventstream-crc` or
+  `HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC` accepts only `true`.
+  An explicit `false` now fails startup. Decoded streams still validate
+  both CRCs; binary passthrough still preserves the original bytes.
 
 ### Optional AssumeRole
 
