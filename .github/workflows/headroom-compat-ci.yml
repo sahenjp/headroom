@@ -1,4 +1,4 @@
-name: Headroom workspace checks and native inputs (no release comparison)
+name: Headroom workspace checks and metering build calibration (no release comparison)
 
 on:
   push:
@@ -52,13 +52,13 @@ jobs:
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "73aba447b573bcaf44725278bc65d61f9f4e8178"
+          test "$source_tree" = "9df65108e1d2cc93328747d15ec927c45e8e480c"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
           4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
-          8d5559b275f5388617112e6448f05674fc956bf909df941e569ea1f48fd72d0d  .github/ci/strict_native_046.py
+          14ce53a62148920f0984e93a2364b1cc0ea03dfc73d1c0c05981e30bdfb958d4  .github/ci/strict_native_046.py
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
           c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
@@ -118,7 +118,7 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "73aba447b573bcaf44725278bc65d61f9f4e8178"
+          test "$source_tree" = "9df65108e1d2cc93328747d15ec927c45e8e480c"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
@@ -766,7 +766,7 @@ jobs:
         run: |
           {
             printf 'Rust %s on %s\n\n' "$RUSTUP_TOOLCHAIN" "$GITHUB_SHA"
-            echo 'Workspace checks and comparison inputs only. The native gate was not rerun.'
+            echo 'Build calibration and workspace checks only. No metering or release comparison was run.'
             echo '[Previous native comparison](https://github.com/sahenjp/headroom/actions/runs/49133076301) exited 2: three checks errored. This run does not establish compatibility.'
             if [[ -s "$RUNNER_TEMP/headroom-tests.log" ]]; then
               awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
