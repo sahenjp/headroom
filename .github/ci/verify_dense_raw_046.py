@@ -177,7 +177,8 @@ def isolated(work, env, image, args, payload, timeout, limit):
                 check(removed.returncode==0 or not inspect(cid))
 
 LIBS = ("libc.so.6","libgcc_s.so.1","libm.so.6","ld-linux-x86-64.so.2")
-KNOWN = {*LIBS,"libstdc++.so.6","libpthread.so.0","libdl.so.2","librt.so.1",
+CXX = "libstdc++.so.6"
+KNOWN = {*LIBS,CXX,"libpthread.so.0","libdl.so.2","librt.so.1",
          "libz.so.1","libcrypto.so.3","libssl.so.3","libsqlite3.so.0","libonnxruntime.so"}
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 
@@ -197,6 +198,13 @@ def elf(path, contents, label, env, driver):
     print("ELF:",label,"size:",len(contents),"interpreter valid:",ok,"special paths:",paths,
           "needed:",sorted(set(names)&KNOWN),"unknown:",len(set(names)-KNOWN),
           "absent:",len(missing),flush=True)
+    if driver:
+        expected = set(LIBS)|({CXX} if label=="oracle" else set())
+        return ok and not paths and set(names)==expected
+    if label==CXX:
+        soname = re.findall(r"\(SONAME\)\s+Library soname: \[([^]]+)\]",data)
+        check(not interpreter and soname==[CXX] and data.count("(SONAME)")==1)
+        check({"libc.so.6","libm.so.6","libgcc_s.so.1"}<=set(names))
     return ok and not paths and not missing
 
 def diagnosis(code, stdout, stderr, cap):
@@ -324,12 +332,45 @@ def smoke_check(records,payload):
     check(len(expected)==325 and helper.digest(expected)=="a73cb99881e43fd8bf436551a557ca59adb1c4ef3085859d147e9830ce8e6e24")
     return request,expected
 
+def cpp_runtime(env):
+    # Only the official driver requires this SONAME. The runner supplies the
+    # installed package; never fetch, execute or search for another library.
+    base = Path("/usr/lib/x86_64-linux-gnu")
+    for parent in (base,base.parent,base.parent.parent):
+        check(parent.resolve(strict=True)==parent and parent.is_dir())
+        check(parent.stat().st_uid==0 and not parent.stat().st_mode & 0o022)
+    link = base/CXX
+    check(link.is_symlink() and link.lstat().st_uid==0)
+    version = link.readlink()
+    check(re.fullmatch(r"libstdc\+\+\.so\.6\.0\.[0-9]{1,3}",str(version)))
+    real = base/version
+    check(link.resolve(strict=True)==real and real.resolve(strict=True)==real and real.is_file())
+    check(real.stat().st_uid==0 and not real.stat().st_mode & 0o022)
+    package = "libstdc++6:amd64"
+    def query(*args):
+        status = subprocess.run(["/usr/bin/dpkg-query",*args],env=env,stdin=subprocess.DEVNULL,
+                                capture_output=True,timeout=8,check=True)
+        check(not status.stderr and len(status.stdout)<128*1024)
+        return status.stdout.decode("ascii")
+    check(query("-W","-f=${Status} ${Architecture}",package)=="install ok installed amd64")
+    owned = query("--listfiles",package).splitlines()
+    check(owned.count(str(link))==owned.count(str(real))==1)
+    checksums = query("--control-show",package,"md5sums").splitlines()
+    checksum, = [s.split("  ",1)[0] for s in checksums if s.endswith("  "+str(real.relative_to("/")))]
+    data = helper.read(real,8*1024**2)
+    check(hashlib.md5(data,usedforsecurity=False).hexdigest()==checksum)
+    check(elf(real,data,CXX,env,False))
+    check(link.resolve(strict=True)==real and link.lstat().st_uid==0)
+    print("Closed oracle dependency:",CXX,"package:",package,"SHA256:",helper.digest(data),flush=True)
+    return data
+
 def runtime(work, binaries, payload, records):
     global phase
     phase = "smoke_fixture"
     smoke,expected = smoke_check(records,payload)
     env = {"HOME":str(work/"home"),"PATH":"/usr/bin:/bin","LANG":"C"}
     phase = "elf_drivers"
+    check(set(binaries)=={"oracle","product"})
     approved = [elf(work/name,data,name,env,True) for name,data in binaries.items()]
     files = {"bin/"+name:binary for name,binary in binaries.items()}
     for name in LIBS:
@@ -341,6 +382,8 @@ def runtime(work, binaries, payload, records):
         approved.append(elf(host,files[dest+name],name,env,False))
     phase = "elf_closure"
     check(len(approved)==6 and all(approved))
+    phase = "oracle_cpp_runtime"
+    files["lib/x86_64-linux-gnu/"+CXX] = cpp_runtime(env)
     phase = "capsule"
     tarpath = work/"raw.tar"
     with tarfile.open(tarpath,"x") as tar:

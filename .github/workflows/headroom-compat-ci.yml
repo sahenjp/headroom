@@ -97,7 +97,7 @@ jobs:
           98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce  .github/ci/verify_icu046_git.py
           049c54afec9bacf9947fea7d99c9d3601488dc35eb47531653fdcaee65de8e25  .github/ci/dense_046.rs
           aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43  .github/ci/verify_dense_cargo_046.py
-          7e3835df47c53b9d2b304c0260a5c9f86031c6603dc02bcca59c9edb478ed0db  .github/ci/verify_dense_raw_046.py
+          58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c  .github/ci/verify_dense_raw_046.py
           a911c1fe7958678d6f6341b29d45c4f9eed8beb936a534f09e69b711f93315d9  .github/ci/verify_dense_routes_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
