@@ -55,6 +55,25 @@ jobs:
           cargo build --locked --offline -p headroom-cli --bin headroom --example headroom-proxy
           cargo build --locked --offline -p headroom-core --lib --example verify_046 --example sdk_046
           sha256sum Cargo.lock target/debug/headroom target/debug/examples/{headroom-proxy,verify_046,sdk_046}
+      - name: Stage only the two runtime binaries
+        id: stage
+        run: |
+          test "$(git ls-tree -r --name-only HEAD -- .github)" = .github/workflows/headroom-compat-ci.yml
+          source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
+          out="$RUNNER_TEMP/headroom-ci"
+          mkdir -m 0700 "$out"
+          for bin in target/debug/headroom target/debug/examples/headroom-proxy; do
+            test -f "$bin" && test -x "$bin" && test ! -L "$bin" || exit 1
+            install -m 0755 "$bin" "$out/"
+          done
+          {
+            printf 'commit=%s\nsource_tree=%s\n' "$GITHUB_SHA" "$source_tree"
+            printf 'rust=%s\ncompiler=%s\n' "$RUSTUP_TOOLCHAIN" "$(rustc -Vv | sed -n 's/^commit-hash: //p')"
+            printf 'lock_sha256=%s\n' "$(sha256sum Cargo.lock | cut -d' ' -f1)"
+            (cd "$out" && sha256sum headroom headroom-proxy)
+          } > "$out/fingerprint.txt"
+          cat "$out/fingerprint.txt"
+          printf 'sha256=%s\n' "$(sha256sum "$out/fingerprint.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Test locked workspace
         env:
           AWS_EC2_METADATA_DISABLED: "true"
@@ -63,6 +82,27 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --offline --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/headroom-tests.log"
+      - name: Check staged files against the build
+        env:
+          FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
+        run: |
+          test ! -L "$RUNNER_TEMP/headroom-ci"
+          cd "$RUNNER_TEMP/headroom-ci"
+          for file in fingerprint.txt headroom headroom-proxy; do
+            test -f "$file" && test ! -L "$file" || exit 1
+          done
+          printf '%s  fingerprint.txt\n' "$FINGERPRINT" | sha256sum --check --strict
+          tail -n 2 fingerprint.txt | sha256sum --check --strict
+      - name: Publish verified runtime pair for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headroom-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/headroom-ci/headroom
+            ${{ runner.temp }}/headroom-ci/headroom-proxy
+            ${{ runner.temp }}/headroom-ci/fingerprint.txt
       - name: Record workspace evidence
         if: always()
         run: |

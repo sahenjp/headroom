@@ -25,6 +25,7 @@ def inventory():
     import headroom_analysis as analysis
     import headroom_cache_dispatch as dispatch
     import headroom_cache_policy as policy
+    import headroom_context as context
     import headroom_google_cache as google
     import headroom_hooks as hooks
     import headroom_parser as parser
@@ -34,7 +35,7 @@ def inventory():
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
 
-    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser, policy, google, dispatch)
+    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser, policy, google, dispatch, context)
                    for name in module.__all__}
     entries = []
     for name in sorted(headroom.__all__):
@@ -88,6 +89,7 @@ def inventory():
                                             "post_compress", "on_pipeline_event"),
                        "PipelineExtensionManager": ("enabled", "add", "emit"),
                        "TransformResult": ("transforms_summary",),
+                       "HeadroomConfig": ("get_context_limit",),
                        "CacheOptimizerRegistry": ("get", "list_all", "list_providers", "is_registered"),
                        "CacheAligner": ("should_apply", "apply", "get_alignment_score"),
                        "RelevanceScorer": ("score", "score_batch", "is_available"),

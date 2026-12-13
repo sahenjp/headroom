@@ -377,9 +377,91 @@ mod tests {
         (status, parsed)
     }
 
+    // Call only while holding env_guard. Keep the opt-in in a fresh empty
+    // workspace and restore the caller's environment even after a panic.
+    struct RegistryFixture {
+        previous: [(&'static str, Option<std::ffi::OsString>); 3],
+        root: std::path::PathBuf,
+    }
+
+    impl RegistryFixture {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("headroom-registry-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&root).expect("new empty MCP workspace");
+            let previous = [
+                "HEADROOM_MCP_READ",
+                "HEADROOM_MCP_STATS",
+                "HEADROOM_WORKSPACE_ROOT",
+            ]
+            .map(|name| (name, std::env::var_os(name)));
+            let fixture = Self { previous, root };
+            std::env::remove_var("HEADROOM_MCP_READ");
+            std::env::remove_var("HEADROOM_MCP_STATS");
+            std::env::set_var("HEADROOM_WORKSPACE_ROOT", &fixture.root);
+            fixture
+        }
+    }
+
+    impl Drop for RegistryFixture {
+        fn drop(&mut self) {
+            for (name, value) in &self.previous {
+                match value {
+                    Some(old) => std::env::set_var(name, old),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let _ = std::fs::remove_dir(&self.root);
+        }
+    }
+
+    async fn assert_registry(client: &reqwest::Client, base: &str, id: u64, names: &[&str]) {
+        let (status, tools) = rpc(
+            client,
+            base,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(tools["id"], id);
+        let actual: Vec<_> = tools["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(actual, names);
+    }
+
+    async fn assert_hidden(client: &reqwest::Client, base: &str, id: u64, tool: &str) {
+        let (status, denied) = rpc(
+            client,
+            base,
+            json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":tool,"arguments":{}}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let text = format!(r#"{{"error": "Unknown tool: {tool}"}}"#);
+        assert_eq!(
+            denied,
+            json!({
+                "jsonrpc":"2.0","id":id,
+                "result":{"content":[{"type":"text","text":text}],"isError":false}
+            })
+        );
+    }
+
     #[tokio::test]
     async fn streamable_http_mcp_round_trip() {
         let _env = env_guard();
+        let _fixture = RegistryFixture::new();
         let addr = start_server().await;
         let base = format!("http://{addr}");
         let client = reqwest::Client::new();
@@ -403,20 +485,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(initialize["result"]["serverInfo"]["name"], "headroom");
 
-        let (status, tools) = rpc(
+        assert_registry(
             &client,
             &base,
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            2,
+            &["headroom_compress", "headroom_retrieve", "headroom_stats"],
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            tools["result"]["tools"]
-                .as_array()
-                .expect("tools array")
-                .len(),
-            4
-        );
+        assert_hidden(&client, &base, 5, "headroom_read").await;
 
         let notification = client
             .post(format!("{base}/mcp"))
@@ -484,6 +560,40 @@ mod tests {
             retrieved["original_content"].as_str(),
             Some(original.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn streamable_http_registry_respects_read_opt_in_and_disabled_stats() {
+        let _env = env_guard();
+        let fixture = RegistryFixture::new();
+        let _read = EnvVarGuard::set("HEADROOM_MCP_READ", "on");
+        let addr = start_server().await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Opt-in changes discovery only in this test. Never issue an enabled read.
+        assert_registry(
+            &client,
+            &base,
+            1,
+            &[
+                "headroom_compress",
+                "headroom_retrieve",
+                "headroom_stats",
+                "headroom_read",
+            ],
+        )
+        .await;
+        let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", "disabled");
+        assert_registry(
+            &client,
+            &base,
+            2,
+            &["headroom_compress", "headroom_retrieve", "headroom_read"],
+        )
+        .await;
+        assert_hidden(&client, &base, 3, "headroom_stats").await;
+        assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
     }
 
     #[tokio::test]

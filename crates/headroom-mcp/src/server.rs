@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::protocol::{
-    tools_for, RpcRequest, RpcResponse, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    tools_for, RpcRequest, RpcResponse, ToolDef, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
 };
 
 /// Dependencies the tools need (store + ledger), injected by the CLI.
@@ -105,10 +105,27 @@ fn stats_disabled() -> bool {
         .map(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
+                "off" | "0" | "false" | "no" | "disabled"
             )
         })
         .unwrap_or(false)
+}
+
+// Keep the port's explicit opt-in. A label used for another boolean
+// setting (e.g. "yes") must never silently grant file access.
+fn read_enabled() -> bool {
+    matches!(
+        std::env::var("HEADROOM_MCP_READ").as_deref(),
+        Ok("on" | "1")
+    )
+}
+
+fn listed_tools() -> Vec<ToolDef> {
+    let mut listed = tools_for(!stats_disabled());
+    if !read_enabled() {
+        listed.retain(|tool| tool.name != "headroom_read");
+    }
+    listed
 }
 
 /// Dispatch one already-decoded JSON-RPC request. Notifications return None.
@@ -191,16 +208,11 @@ fn dispatch(ctx: &McpContext, req: &RpcRequest) -> RpcResponse {
             }),
         ),
         "ping" => RpcResponse::ok(id, json!({})),
-        "tools/list" => RpcResponse::ok(id, json!({"tools": tools_for(!stats_disabled())})),
+        "tools/list" => RpcResponse::ok(id, json!({"tools": listed_tools()})),
         "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
-            let result = call_tool(ctx, &name, &args);
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = req.params.get("arguments").unwrap_or(&Value::Null);
+            let result = call_tool(ctx, name, args);
             match result {
                 Ok(text) => RpcResponse::ok(
                     id,
@@ -244,14 +256,15 @@ fn call_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<String, anyho
                 .ok_or_else(|| anyhow::anyhow!("missing required argument: hash"))?;
             Ok(retrieve_tool(ctx, hash))
         }
-        "headroom_stats" => {
-            if stats_disabled() {
-                Err(anyhow::anyhow!(
-                    "headroom_stats is disabled by HEADROOM_MCP_STATS"
-                ))
-            } else {
-                Ok(stats_tool(ctx))
-            }
+        // v0.46.0's callback returns an "Unknown tool" text result for
+        // hidden tools, without setting is_error. Deny before interpreting
+        // any arguments, reading a path or consulting the savings ledger.
+        "headroom_stats" if stats_disabled() => {
+            Ok(r#"{"error": "Unknown tool: headroom_stats"}"#.to_owned())
+        }
+        "headroom_stats" => Ok(stats_tool(ctx)),
+        "headroom_read" if !read_enabled() => {
+            Ok(r#"{"error": "Unknown tool: headroom_read"}"#.to_owned())
         }
         "headroom_read" => {
             let file_path = args
@@ -498,10 +511,7 @@ fn read_file_confined(
 /// (#4525). Unchanged re-reads return a light cache marker; fresh=true
 /// bypasses the cache.
 fn read_tool(ctx: &McpContext, file_path: &str, fresh: bool) -> String {
-    let enabled = std::env::var("HEADROOM_MCP_READ")
-        .map(|v| v == "on" || v == "1")
-        .unwrap_or(false);
-    if !enabled {
+    if !read_enabled() {
         return json!({
             "error": "headroom_read is disabled (set HEADROOM_MCP_READ=on to enable)",
         })
@@ -793,13 +803,55 @@ mod tests {
     #[test]
     fn dispatch_initialize_and_list() {
         let _env = env_guard();
+        let _read = EnvVarGuard::set("HEADROOM_MCP_READ", "off");
+        let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", "on");
         let ctx = test_context();
         let resp = dispatch(&ctx, &request(1, "initialize", json!({})));
         assert!(resp.result.is_some());
 
         let resp = dispatch(&ctx, &request(2, "tools/list", json!({})));
         let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 3);
+        assert!(tools.iter().all(|tool| tool["name"] != "headroom_read"));
+    }
+
+    #[test]
+    fn hidden_read_is_denied_before_argument_validation() {
+        let _env = env_guard();
+        let ctx = test_context();
+        for value in [
+            "off", "0", "false", "disabled", "yes", "true", "ON", " on ", "",
+        ] {
+            let _read = EnvVarGuard::set("HEADROOM_MCP_READ", value);
+            assert!(!listed_tools().iter().any(|t| t.name == "headroom_read"));
+            for args in [json!({}), json!({"file_path": ""}), json!(null)] {
+                let req = request(
+                    3,
+                    "tools/call",
+                    json!({"name": "headroom_read", "arguments": args}),
+                );
+                let result = dispatch(&ctx, &req).result.unwrap();
+                assert_eq!(result["isError"], false);
+                assert_eq!(
+                    result["content"][0]["text"],
+                    r#"{"error": "Unknown tool: headroom_read"}"#
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_read_opt_in_is_independent_of_stats() {
+        let _env = env_guard();
+        for value in ["on", "1"] {
+            let _read = EnvVarGuard::set("HEADROOM_MCP_READ", value);
+            for (stats, show) in [("on", true), ("off", false), ("disabled", false)] {
+                let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", stats);
+                let tools = listed_tools();
+                assert_eq!(tools.last().unwrap().name, "headroom_read");
+                assert_eq!(tools.iter().any(|t| t.name == "headroom_stats"), show);
+            }
+        }
     }
 
     #[test]
@@ -823,7 +875,18 @@ mod tests {
     #[test]
     fn stats_disabled_truth_table() {
         let _env = env_guard();
-        for value in ["off", "OFF", "Off", "0", "false", "FALSE", "no", "No"] {
+        for value in [
+            "off",
+            "OFF",
+            "Off",
+            "0",
+            "false",
+            "FALSE",
+            "no",
+            "No",
+            "disabled",
+            " DiSaBlEd ",
+        ] {
             let _guard = EnvVarGuard::set("HEADROOM_MCP_STATS", value);
             assert!(stats_disabled(), "value={value}");
         }
@@ -837,41 +900,45 @@ mod tests {
     #[test]
     fn stats_off_hides_and_blocks_headroom_stats() {
         let _env = env_guard();
-        let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", "off");
-        let ctx = test_context();
+        for value in ["off", "disabled", " DiSaBlEd "] {
+            let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", value);
+            let _read = EnvVarGuard::set("HEADROOM_MCP_READ", "off");
+            let ctx = test_context();
 
-        // Hidden from tools/list.
-        let resp = dispatch(&ctx, &request(10, "tools/list", json!({})));
-        let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 3);
-        assert!(tools.iter().all(|t| t["name"] != "headroom_stats"));
+            // Hidden from tools/list.
+            let resp = dispatch(&ctx, &request(10, "tools/list", json!({})));
+            let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
+            assert_eq!(tools.len(), 2);
+            assert!(tools.iter().all(|t| t["name"] != "headroom_stats"));
 
-        // Rejected on tools/call.
-        let resp = dispatch(
-            &ctx,
-            &request(
-                11,
-                "tools/call",
-                json!({"name": "headroom_stats", "arguments": {}}),
-            ),
-        );
-        let result = resp.result.unwrap();
-        assert_eq!(result["isError"], true);
-        let text = result["content"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("disabled by HEADROOM_MCP_STATS"),
-            "got: {text}"
-        );
+            // Rejected on tools/call.
+            let resp = dispatch(
+                &ctx,
+                &request(
+                    11,
+                    "tools/call",
+                    json!({"name": "headroom_stats", "arguments": {}}),
+                ),
+            );
+            let result = resp.result.unwrap();
+            assert_eq!(result["isError"], false);
+            assert_eq!(
+                result["content"][0]["text"],
+                r#"{"error": "Unknown tool: headroom_stats"}"#
+            );
+        }
     }
 
     #[test]
     fn stats_on_still_lists_and_calls_headroom_stats() {
         let _env = env_guard();
+        let _read = EnvVarGuard::set("HEADROOM_MCP_READ", "off");
         let _stats = EnvVarGuard::set("HEADROOM_MCP_STATS", "on");
         let ctx = test_context();
         let resp = dispatch(&ctx, &request(12, "tools/list", json!({})));
         let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 3);
+        assert!(tools.iter().any(|t| t["name"] == "headroom_stats"));
 
         let resp = dispatch(
             &ctx,
@@ -883,6 +950,9 @@ mod tests {
         );
         let result = resp.result.unwrap();
         assert_eq!(result["isError"], false);
+        let body = parse(result["content"][0]["text"].as_str().unwrap());
+        assert!(body["lifetime"].is_object());
+        assert!(body.get("error").is_none());
     }
 
     // ---- headroom_read workspace confinement (#4525) ----

@@ -228,6 +228,52 @@ Rust JSON results. Adapted from the pinned
 and [dynamic detection](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/dynamic_detector.py)
 modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
+### Resolve a dry-run budget without contacting a provider
+
+`headroom_context.py` supplies local `HeadroomConfig` and
+`SmartCrusherConfig` records. `ClientContext` takes a private, immutable
+snapshot of **only** the default mode, transform flags, model limits and
+output reserve. It does not start a pipeline, open storage or load plugins.
+
+```python
+from headroom_context import ClientContext, HeadroomConfig
+from headroom_rust_sdk import RustSession
+
+config = HeadroomConfig(model_context_limits={"local": 16384}, output_buffer_tokens=512)
+policy = ClientContext(config=config, model_context_limits={"local-v2": 32768})
+session = RustSession(port=port, context=policy, provider_limit=200000)
+args = dict(model="local-v2-2026", headroom_output_buffer_tokens=300)
+budget = session.simulation_budget(**args)
+preview = session.chat.completions.simulate(messages=messages, **args)
+print(budget.remaining(preview.tokens_after))  # signed estimate; does not truncate
+```
+
+- For the same key a constructor override wins without mutating the config.
+  Exact matches precede the longest case-sensitive prefix. Unknown models
+  need a caller-supplied positive `provider_limit`, not a live lookup.
+  A per-request zero uses the configured reserve. A negative remaining
+  balance flags a shortfall, never an instruction to drop history.
+- Unconfigured sessions still reject output overrides. Configured sessions
+  accept the normal local transform flags only (crusher on, aligner off).
+  This projection neither configures crusher internals nor changes the
+  actual compression, audit counters, token estimator or price reporting.
+  Its model limit is passed to the lossless bridge; it is **not** a
+  server-side cap. Dry runs are not live provider requests.
+- Only plain mappings (at most 4,096 keys, names up to 256 characters),
+  positive projected limits and nonnegative reserves are supported.
+  The local config resolves the stable empty-environment rollout only;
+  an interceptor request remains blocked. URLs are inert data. Extension
+  lists are rejected at projection, and ambient discovery is never run.
+  Use fresh configs for independent mutable records.
+- `python -IB adapters/python-compat/verify_context.py` checks the local
+  setup against the pinned SDK. The full `--reference` suite also observes
+  actual SDK pipeline inputs and compares two dry-run message formats
+  with Rust loopback. Adapted from the pinned
+  [config](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py),
+  [client](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/client.py)
+  and [rollout](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/rollout.py)
+  modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ### Select a built-in policy for one client
 
 `headroom_cache_dispatch.py` selects only the three local planners. Pass
@@ -603,9 +649,10 @@ cache-detector and cache-policy methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-42 have partial support (including five counter/waste APIs, six local
+44 have partial support (including five counter/waste APIs, six local
 scoring interfaces, seven hook/lifecycle exports, nine parser, cache
-and diagnostic interfaces, and eleven cache-policy exports), and 40 are absent.
+and diagnostic interfaces, two configuration records and eleven
+cache-policy exports), and 38 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.
