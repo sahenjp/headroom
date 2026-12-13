@@ -329,6 +329,57 @@ not invoke a provider's `create`. Adapted from the pinned
 and [configuration](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/config.py)
 modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
+### Replay exact responses from redacted fixtures
+
+`headroom_semantic_cache.py` implements the **non-embedding** path of
+[SemanticCache and SemanticCacheLayer](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/semantic.py)
+with the standard library. It is separate from every client and proxy.
+Use a new layer for each trust boundary. Never pass credentials, live
+conversations or real provider responses. No redaction is performed.
+
+```python
+from headroom_cache_policy import AnthropicCacheOptimizer, OptimizationContext
+from headroom_semantic_cache import SemanticCacheLayer
+
+layer = SemanticCacheLayer(AnthropicCacheOptimizer(), max_entries=32, ttl_seconds=60)
+context = OptimizationContext(provider="anthropic", model="offline-v1",
+                              metadata={"tenant_id": 1, "authorization_scope_id": 7})
+history = [{"role": "user", "content": "What is 2+2?"}]
+assert not layer.process(history, context).semantic_cache_hit
+key = layer.store_response(history, {"text": "4"}, context)
+assert layer.process(history, context).cached_response == {"text": "4"}
+assert layer.cache.invalidate(key)
+```
+
+- A miss runs only the built-in local OpenAI, Anthropic or Google plan,
+  never a provider. Only explicit writes store a response. Prefix hints
+  are partitioned too, with at most eight local planners. Only their
+  settings are copied, never the caller's planner history or Google IDs.
+- Supply matching provider, model and non-secret positive integer labels
+  (up to 18 digits) for tenant and authorization scope. Change the scope
+  ID when permissions change. Use an optional numeric `variant_id` for
+  settings that affect the answer. These labels are **not authentication**.
+  Unlike upstream, unscoped, extra metadata and prefix overrides raise
+  errors. Request IDs, timestamps and extracted queries do not affect hits.
+- Pass 1–512 plain role/content messages with at most 128 KiB of UTF-8
+  text total, as strings or lists of 1–32 text blocks. Responses are strings
+  or single-field text dictionaries, at most 16 KiB of UTF-8 text each.
+  The response store holds detached replies and digests, not prompts.
+  The short SDK handle is for invalidation only. Hits check a full SHA-256
+  identity including **all** messages. No query-only or similarity hits,
+  embeddings or callback support. The threshold does not affect exact hits.
+- Direct `SemanticCache.put/get` require a complete request SHA-256
+  (lowercase hex), a namespace like `"1:7"` (tenant:authorization scope)
+  and the same query. They cannot read the layer's entries. Settings are
+  immutable. Capacity is 1–1,000 entries, TTL 1–86,400 seconds from
+  insertion (monotonic clock, expired entries pruned on lookup/write).
+  Invalidation and clearing do not reset hit/miss counters.
+- Run `python -IBS adapters/python-compat/verify_semantic_cache.py` for
+  standalone checks, or `python -IB adapters/python-compat/verify_semantic_cache.py --reference`
+  in the pinned SDK environment for paired public-method checks. Both
+  disallow sockets and child processes during tests. Adapted from the
+  linked source, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ## Independent relevance scoring (Python only)
 
 `headroom_relevance.py` is a standard-library implementation of the
@@ -680,14 +731,14 @@ every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c8
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
 compression, simulation, metric queries, shared-context, counter, scoring, hook,
-cache-detector and cache-policy methods.
+cache-detector, cache-policy and exact response replay methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-44 have partial support (including five counter/waste APIs, six local
+46 have partial support (including five counter/waste APIs, six local
 scoring interfaces, seven hook/lifecycle exports, nine parser, cache
-and diagnostic interfaces, two configuration records and eleven
-cache-policy exports), and 38 are absent.
+and diagnostic interfaces, two configuration records, eleven cache-policy
+exports and two exact response replay interfaces), and 36 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

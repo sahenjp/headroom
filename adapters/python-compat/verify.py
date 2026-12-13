@@ -920,6 +920,10 @@ class ReferenceTests(unittest.TestCase):
         client = next(e for e in report["exports"] if e["name"] == "HeadroomClient")
         self.assertEqual(client["status"], "partial")
         self.assertTrue({"get_stats", "get_metrics", "get_summary"} <= client["methods"].keys())
+        for name, count in (("SemanticCache", 5), ("SemanticCacheLayer", 3)):
+            entry = next(e for e in report["exports"] if e["name"] == name)
+            self.assertEqual(entry["status"], "partial")
+            self.assertEqual(len(entry["methods"]), count)
 
     def test_recent_tools_require_explicit_python_reference(self):
         import headroom
@@ -1014,6 +1018,7 @@ if __name__ == "__main__":
         from verify_local import LocalTests, PairedTests
         from verify_metric_history import HistoryTests, PairedHistoryTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
+        from verify_semantic_cache import PairedSemanticTests, SemanticTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CacheDispatchTests))
@@ -1023,6 +1028,7 @@ if __name__ == "__main__":
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HistoryTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(SemanticTests))
         if len(sys.argv) == 3:
             for name, pin in [("headroom-ai", "0.46.0"), ("langchain-core", "1.6.1"),
                               ("litellm", "1.101.3"), ("starlette", "1.3.1"), ("httpx", "0.28.1")]:
@@ -1040,6 +1046,7 @@ if __name__ == "__main__":
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHistoryTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedRelevanceTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedSemanticTests))
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

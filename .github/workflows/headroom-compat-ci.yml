@@ -46,10 +46,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-tree -r --name-only HEAD -- .github)" = "$(printf '%s\n' \
             .github/ci/text_crusher_bridge_046.rs \
+            .github/ci/verify_bedrock_startup.py \
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "67fe67b8d307c7b55e5c9147bc69dec278aea385"
+          test "$source_tree" = "e1459176e4261e7627f3092dab97bd923b2dca75"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
@@ -57,6 +58,7 @@ jobs:
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
           bb9f6fc3a7d0f51691c4f6259aa826a87efe5ce25d8887e02d01b95e93e14ec0  .github/ci/verify_text_crusher_bridge_046.py
+          3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -100,7 +102,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --offline --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/headroom-tests.log"
-      - name: Test signed Bedrock JSON Invoke on isolated loopback
+      - name: Test Bedrock, signer startup and standard SDK on isolated loopback
         env:
           FINGERPRINT: ${{ steps.stage.outputs.sha256 }}
         run: |
@@ -112,11 +114,11 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "67fe67b8d307c7b55e5c9147bc69dec278aea385"
+          test "$source_tree" = "e1459176e4261e7627f3092dab97bd923b2dca75"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
-          """Offline loopback-only verification for the isolated Bedrock CI trial."""
+          """Isolated Bedrock harness, process startup and standard-library SDK checks."""
           import base64
           import binascii
           import hashlib
@@ -196,11 +198,90 @@ jobs:
                       "Unexpected fixture payload")
 
 
+          def artifact(project, target, stream, is_test):
+              adapter = project / "adapters/bedrock-native"
+              name = "headroom-bedrock-native"
+              items = [json.loads(line) for line in stream.read_text(encoding="utf-8").splitlines()]
+              require(items and items[-1] == {"reason": "build-finished", "success": True},
+                      "Incomplete Cargo stream")
+              paths = []
+              for item in items:
+                  if item.get("reason") != "compiler-artifact" or item["target"]["name"] != name:
+                      continue
+                  kind = item["target"]
+                  require(item["profile"]["test"] is is_test and kind["kind"] == kind["crate_types"] == ["bin"]
+                          and kind["edition"] == "2021" and item["features"] == [], "Unexpected adapter profile")
+                  require(kind["src_path"] == str(adapter / "src/main.rs")
+                          and item["manifest_path"] == str(adapter / "Cargo.toml"), "Unexpected adapter source")
+                  require(item["executable"] and item["executable"] in item["filenames"],
+                          "Unlisted adapter executable")
+                  paths.append(P(item["executable"]))
+              require(len(paths) == 1 and regular(paths[0], target), "Expected one adapter executable")
+              path = paths[0]
+              # Test layout differs between Cargo releases. Only the normal build has a fixed path.
+              require(is_test or path == target / "debug" / name, "Unexpected binary path")
+              with path.open("rb") as f:
+                  require(f.read(4) == b"\x7fELF", "Unexpected adapter executable format")
+              return path
+
+
+          def python_inputs(project, files, env):
+              python = P(sys.executable).resolve(strict=True)
+              stdlib = P("/usr/lib") / f"python{sys.version_info.major}.{sys.version_info.minor}"
+              require(python == P("/usr/bin") / stdlib.name, "Unexpected system Python")
+              collect(python, str(python.relative_to("/")), files, env)
+              for path in sorted(stdlib.rglob("*.py")):
+                  if path.is_file() and path.resolve(strict=True) == path:
+                      files[str(path.relative_to("/"))] = path
+              for path in sorted((stdlib / "lib-dynload").glob("*.so")):
+                  require(path.is_file() and path.resolve(strict=True) == path, "Invalid Python module")
+                  dest = str(path.relative_to("/"))
+                  dynamic = subprocess.check_output(["/usr/bin/readelf", "-dW", path],
+                                                    env=env, text=True, timeout=10)
+                  if "(NEEDED)" in dynamic:
+                      collect(path, dest, files, env)
+                  else:  # ldd reports "statically linked" for dependency-free extensions.
+                      files[dest] = path
+              script = project / ".github/ci/verify_bedrock_startup.py"
+              require(script.resolve(strict=True) == script and digest(script) ==
+                      "3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca",
+                      "Unexpected startup harness")
+              files["checks/startup.py"] = script
+              names = subprocess.check_output(["git", "ls-files", "--", "adapters/python-compat/*.py"],
+                                              text=True).splitlines()
+              for name in names:
+                  path = project / name
+                  require(path.parent == project / "adapters/python-compat"
+                          and path.resolve(strict=True) == path and path.is_file(), "Invalid SDK input")
+                  files["sdk/" + path.name] = path
+              return python
+
+
+          def verify_adapters(prefix, python, env):
+              # Each process group gets an empty, independent scratch filesystem.
+              smoke = subprocess.run([*prefix, python, "-IBS", "/checks/startup.py",
+                                      "/bin/headroom-bedrock-native"], env=env, text=True,
+                                     capture_output=True, timeout=100)
+              require(smoke.returncode == 0 and not smoke.stderr and smoke.stdout ==
+                      "Verified 14 offline startup checks; no serving or provider calls tested.\n",
+                      "Bedrock startup checks failed")
+              print(smoke.stdout, end="")
+              sdk = subprocess.run([*prefix, python, "-EsBS", "/sdk/verify.py", "/bin/headroom"],
+                                   env=env, text=True, capture_output=True, timeout=120)
+              names = re.findall(r"^test_\w+ \(([\w.]+)\) \.\.\. ", sdk.stderr, re.M)
+              sha = hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("ascii")).hexdigest()
+              print("Python SDK standard tests:", len(names), "name digest:", sha)
+              require(sdk.returncode == 0 and len(names) == len(set(names)) == 41
+                      and re.search(r"^Ran 41 tests in [0-9.]+s\n\nOK\n\Z", sdk.stderr, re.M)
+                      and sha == "2700323ffaf6a05bdc25de2a8b3d84f4ee97d7d03c5a5c4c0c464e8fde9b96fc",
+                      "Missing or failed standard SDK tests")
+
+
           def main():
-              require(len(sys.argv) == 4, "expected cargo stream, target and CLI")
+              require(len(sys.argv) == 5, "expected build and test streams, target and CLI")
               project = P.cwd().resolve()
               check_wire(project)
-              stream, target, cli = map(P, sys.argv[1:])
+              build, stream, target, cli = map(P, sys.argv[1:])
               require(digest(project / "adapters/bedrock-native/Cargo.lock") == LOCK,
                       "Unreviewed adapter lock")
               require(digest(project / "Cargo.lock") == WORKSPACE_LOCK,
@@ -211,34 +292,19 @@ jobs:
               require(digest(cli) + "  headroom" in metadata, "Unapproved CLI digest")
               require(target.resolve(strict=True) == target and target.is_dir(),
                       "Invalid test target")
-              candidates = []
-              for line in stream.read_text(encoding="utf-8").splitlines():
-                  item = json.loads(line)
-                  if (item.get("reason") == "compiler-artifact"
-                          and item["target"]["name"] == "headroom-bedrock-native"
-                          and item["profile"]["test"] is True and item.get("executable")):
-                      adapter = project / "adapters/bedrock-native"
-                      require(item["target"]["kind"] == ["bin"], "Unexpected test target kind")
-                      require(item["target"]["src_path"] == str(adapter / "src/main.rs"),
-                              "Unexpected adapter test source")
-                      require(item.get("manifest_path") == str(adapter / "Cargo.toml"),
-                              "Unexpected adapter manifest")
-                      require(item["executable"] in item["filenames"], "Unlisted test executable")
-                      candidates.append(P(item["executable"]))
-              require(len(candidates) == 1, "Expected one adapter test executable")
-              test = candidates[0]
-              # Cargo 1.100 changed its internal layout. Trust the exact compiler
-              # artifact identity above, confined to this fresh, private target only.
-              require(regular(test, target), "Invalid adapter test file")
-              with test.open("rb") as f:
-                  require(f.read(4) == b"\x7fELF", "Unexpected adapter executable format")
-              print("Verified exact adapter test target from Cargo JSON")
-              hashes = {"headroom": digest(cli), "adapter_tests": digest(test)}
+              binary = artifact(project, target, build, False)
+              test = artifact(project, target, stream, True)
+              require(binary != test, "Expected distinct executable profiles")
+              print("Verified exact adapter test and runtime targets from Cargo JSON")
+              binaries = {"headroom": cli, "adapter_tests": test, "bedrock": binary}
+              hashes = {name: digest(path) for name, path in binaries.items()}
               with tempfile.TemporaryDirectory() as tmp:
                   env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "LANG": "C"}
                   files = {}
                   collect(cli, "bin/headroom", files, env)
                   collect(test, "bin/run-tests", files, env)
+                  collect(binary, "bin/headroom-bedrock-native", files, env)
+                  python = python_inputs(project, files, env)
                   rootfs = P(tmp) / "runtime.tar"
                   with tarfile.open(rootfs, "w", dereference=True) as tf:
                       scratch = tarfile.TarInfo("tmp")
@@ -253,21 +319,24 @@ jobs:
                           meta.mode = 0o555
                           with source.open("rb") as f:
                               tf.addfile(meta, f)
-                  require(hashes == {"headroom": digest(cli), "adapter_tests": digest(test)},
+                  require(hashes == {name: digest(path) for name, path in binaries.items()},
                           "Artifact changed while staging")
                   with rootfs.open("rb") as f:
                       image = subprocess.check_output(
                           ["docker", "image", "import", "-"], stdin=f,
                           env=env, text=True, timeout=90).strip()
                   require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Invalid image ID")
-                  command = [
+                  prefix = [
                       "docker", "run", "--rm", "--pull=never", "--network=none",
                       "--read-only", "--user=65534:65534", "--cap-drop=ALL",
                       "--security-opt=no-new-privileges", "--pids-limit=256",
                       "--tmpfs=/tmp:rw,nosuid,nodev,noexec,mode=1777", "-w", "/tmp",
                       "-e", "HOME=/tmp", "-e", "AWS_EC2_METADATA_DISABLED=true",
                       "-e", "HEADROOM_OFFLINE=1", "-e", "HF_HUB_OFFLINE=1",
-                      "-e", "HEADROOM_TEST_PROXY_BINARY=/bin/headroom",
+                      "-e", "LANG=C.UTF-8",
+                  ]
+                  command = [
+                      *prefix, "-e", "HEADROOM_TEST_PROXY_BINARY=/bin/headroom",
                       image, "/bin/run-tests", "--include-ignored", "--test-threads=1",
                       "--color=never",
                   ]
@@ -285,16 +354,26 @@ jobs:
                                     "test_names_sha256": names_sha,
                                     "passed": len(passed), "failed": sorted(failed),
                                     "missing": sorted(REQUIRED - passed)}, sort_keys=True))
+                  # Preserve the prior test matrix and check the three new names separately.
+                  added = {
+                      "tests::startup_controls_bind_the_regional_origin_and_signature",
+                      "tests::startup_controls_keep_explicit_opt_in_and_crc",
+                      "tests::startup_controls_refuse_untrusted_destinations_and_unknown_flags",
+                  }
+                  prior = passed - added
+                  prior_sha = hashlib.sha256("\n".join(sorted(prior)).encode("ascii")).hexdigest()
                   require(run.returncode == 0 and summary and int(summary.group(1)) == len(passed)
-                          and not failed and REQUIRED <= passed and len(passed) == 34
-                          and names_sha == "0125152726f42caae54803e57850e1255a8e897dd0a0668a9f101b68bd99a58e",
+                          and not failed and REQUIRED <= prior and len(prior) == 34 and added <= passed
+                          and prior_sha == "0125152726f42caae54803e57850e1255a8e897dd0a0668a9f101b68bd99a58e"
+                          and names_sha == "5ac7def2f61deab293f068806531a42c6127cdcccdc97f692bbd4ecd619e9195",
                           "Missing or failed expected tests")
+                  verify_adapters([*prefix, image], python, env)
 
 
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' 'c41deb34c68ed93b04c2be0d9e712ab740a365238c5bc0830cf709b7d5d8e487' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '88e81eafd2cda36406355edd17ce7521a1a6ec897562816a413204bad7b56307' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
@@ -303,13 +382,16 @@ jobs:
           rustc +1.100.1 -Vv | grep -Fx "release: 1.100.1"
           cargo +1.100.1 fetch --locked --manifest-path "$manifest"
           cargo +1.100.1 build --locked --offline --manifest-path "$manifest" \
-            --target-dir "$work/artifacts" --bin headroom-bedrock-native
+            --target-dir "$work/artifacts" --bin headroom-bedrock-native \
+            --message-format=json-render-diagnostics > "$work/build.jsonl"
           sha256sum "$work/artifacts/debug/headroom-bedrock-native"
           cargo +1.100.1 test --locked --offline --manifest-path "$manifest" \
             --target-dir "$work/artifacts" --no-run --message-format=json-render-diagnostics \
             > "$work/products.jsonl"
           git diff --exit-code -- adapters/bedrock-native/Cargo.lock Cargo.lock
-          python3 -IB "$RUNNER_TEMP/verify_bedrock_trial.py" "$work/products.jsonl" \
+          git diff --quiet HEAD --
+          /usr/bin/python3 -IBS "$RUNNER_TEMP/verify_bedrock_trial.py" \
+            "$work/build.jsonl" "$work/products.jsonl" \
             "$work/artifacts" "$RUNNER_TEMP/headroom-ci/headroom"
       - name: Check isolated TextCrusher native and Unicode 18 worker profiles
         env:
@@ -348,7 +430,7 @@ jobs:
           done
           git diff --quiet HEAD --
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
-          printf '%s  %s\n' 'c41deb34c68ed93b04c2be0d9e712ab740a365238c5bc0830cf709b7d5d8e487' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '88e81eafd2cda36406355edd17ce7521a1a6ec897562816a413204bad7b56307' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" "$RUSTUP_TOOLCHAIN" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json
