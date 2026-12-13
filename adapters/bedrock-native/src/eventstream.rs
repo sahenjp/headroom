@@ -8,7 +8,7 @@ use super::messages::MessageStream;
 use aws_smithy_eventstream::frame::read_message_from;
 use aws_smithy_types::event_stream::Message;
 use axum::body::{Body, Bytes};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::{Buf, BytesMut};
 use futures_util::{stream, Stream, StreamExt};
@@ -18,6 +18,8 @@ pub const BINARY: &str = "application/vnd.amazon.eventstream";
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const MAX_HEADERS: usize = 128 * 1024;
 const MAX_JSON_TELEMETRY: usize = 1024 * 1024;
+const MAX_PART: usize = 1_000_000;
+const MAX_ENVELOPE: usize = 2 * MAX_PART;
 const CRC: &str = "bedrock_eventstream_crc_mismatch";
 const MALFORMED: &str = "bedrock_eventstream_parse_failed";
 
@@ -35,14 +37,66 @@ pub fn wants_binary(h: &HeaderMap) -> bool {
         .any(binary)
 }
 
+fn one_is(h: &HeaderMap, name: &str, expected: &str) -> bool {
+    let mut values = h.get_all(name).iter();
+    values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
+        && values.next().is_none()
+}
+
+// Inspect the two independent media types before dispatch sets the AWS Accept.
+// The application still must authenticate, supply an allowed model and opt in
+// to the separate native signer. This choice never changes the signed request.
+pub fn requests_json_sse(h: &HeaderMap) -> bool {
+    one_is(h, "accept", "text/event-stream")
+        && one_is(h, "content-type", "application/json")
+        && one_is(h, "x-amzn-bedrock-accept", "application/json")
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Sse,
+    InvokeJson,
+    Opaque,
     Binary,
     Other,
 }
 
 impl Mode {
+    pub fn emits_sse(self) -> bool {
+        matches!(self, Self::Sse | Self::InvokeJson)
+    }
+
+    pub fn json_sse(status: StatusCode, h: &HeaderMap) -> Self {
+        // Decide the representation once, before sending any headers. Never
+        // use an ambiguous or protected wire image as the source of JSON SSE.
+        if status == StatusCode::OK
+            && one_is(h, "content-type", BINARY)
+            && one_is(h, "x-amzn-bedrock-content-type", "application/json")
+            && ![
+                "content-encoding",
+                "content-range",
+                "content-digest",
+                "content-md5",
+                "digest",
+                "repr-digest",
+                "etag",
+                "trailer",
+                "signature",
+                "signature-input",
+                "cache-control",
+            ]
+            .iter()
+            .any(|key| h.contains_key(*key))
+        {
+            Self::InvokeJson
+        } else {
+            Self::Opaque
+        }
+    }
+
     pub fn choose(streaming: bool, raw: bool, response: &HeaderMap) -> Self {
         if !streaming
             || response.contains_key("content-encoding")
@@ -182,6 +236,7 @@ impl Stats {
 struct Decoder {
     partial: BytesMut,
     length: usize,
+    strict: bool,
 }
 
 impl Decoder {
@@ -199,6 +254,9 @@ impl Decoder {
             let total = prelude.get_u32() as usize;
             let headers = prelude.get_u32() as usize;
             if !(16..=MAX_FRAME).contains(&total) || headers > MAX_HEADERS || headers > total - 16 {
+                return Err(MALFORMED);
+            }
+            if self.strict && total - 16 - headers > MAX_ENVELOPE {
                 return Err(MALFORMED);
             }
             if crc32fast::hash(&self.partial[..8]) != prelude.get_u32() {
@@ -230,10 +288,35 @@ fn string_header<'a>(msg: &'a Message, key: &str) -> Option<&'a str> {
     matches.next().is_none().then_some(value)
 }
 
+// InvokeModelWithResponseStream JSON PayloadPart, not the Messages bridge
+// or a Converse payload. Named fields reject duplicate keys after unescaping.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PayloadPart {
+    bytes: String,
+}
+
+fn decode_json_part(payload: &[u8]) -> Result<Bytes, &'static str> {
+    // AWS PayloadPart.bytes is at most 1,000,000 decoded bytes. Also bound
+    // allocation for the JSON envelope before deserializing its string.
+    if payload.len() > MAX_ENVELOPE || !payload.trim_ascii_start().starts_with(b"{") {
+        return Err(MALFORMED);
+    }
+    let part: PayloadPart = serde_json::from_slice(payload).map_err(|_| MALFORMED)?;
+    if part.bytes.len() > MAX_PART.div_ceil(3) * 4 {
+        return Err(MALFORMED);
+    }
+    let bytes = STANDARD.decode(part.bytes).map_err(|_| MALFORMED)?;
+    if bytes.len() > MAX_PART {
+        return Err(MALFORMED);
+    }
+    Ok(Bytes::from(bytes))
+}
+
 fn frame(
     msg: &Message,
     usage: &mut Usage,
-    emit: bool,
+    mode: Mode,
     messages: Option<&mut MessageStream>,
 ) -> Result<Option<Bytes>, &'static str> {
     if matches!(
@@ -243,6 +326,15 @@ fn frame(
         return Err("bedrock_upstream_exception");
     }
     let kind = string_header(msg, ":event-type").ok_or("bedrock_eventstream_missing_event_type")?;
+    let strict = mode == Mode::InvokeJson;
+    if strict
+        && (kind != "chunk"
+            || string_header(msg, ":message-type") != Some("event")
+            || string_header(msg, ":content-type") != Some("application/json")
+            || msg.headers().len() != 3)
+    {
+        return Err(MALFORMED);
+    }
     if !matches!(
         kind,
         "chunk"
@@ -258,11 +350,18 @@ fn frame(
     if messages.is_some() && string_header(msg, ":message-type") != Some("event") {
         return Err(MALFORMED);
     }
-    let mut payload = msg.payload().clone();
+    let mut payload = if strict {
+        decode_json_part(msg.payload())?
+    } else {
+        msg.payload().clone()
+    };
     let mut json = serde_json::from_slice::<Value>(&payload).ok();
+    if strict && json.is_none() {
+        return Err(MALFORMED);
+    }
     // The pinned Rust fixtures carry plain JSON; AWS InvokeModel also has
     // the Smithy PayloadPart {"bytes":"<base64>"} wrapper.
-    if kind == "chunk" {
+    if kind == "chunk" && !strict {
         if let Some(encoded) = json
             .as_ref()
             .and_then(|v| v.get("bytes"))
@@ -288,7 +387,7 @@ fn frame(
     if let Some(v) = json.as_ref() {
         usage.observe(v);
     }
-    if !emit {
+    if !mode.emits_sse() {
         return Ok(None);
     }
     let mut s = String::new();
@@ -354,6 +453,10 @@ where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
 {
     let init = State {
+        decoder: Decoder {
+            strict: mode == Mode::InvokeJson,
+            ..Default::default()
+        },
         messages,
         usage: Usage {
             failed,
@@ -368,13 +471,13 @@ where
                 return None;
             }
             let output = loop {
-                if mode == Mode::Sse && !state.remaining.is_empty() {
+                if mode.emits_sse() && !state.remaining.is_empty() {
                     match state
                         .decoder
                         .next(&mut state.remaining)
                         .and_then(|msg| match msg {
                             Some(msg) => {
-                                frame(&msg, &mut state.usage, true, state.messages.as_mut())
+                                frame(&msg, &mut state.usage, mode, state.messages.as_mut())
                             }
                             None => Ok(None),
                         }) {
@@ -401,14 +504,14 @@ where
                     }
                 }
                 match input.next().await {
-                    Some(Ok(chunk)) if mode == Mode::Sse => state.remaining = chunk,
+                    Some(Ok(chunk)) if mode.emits_sse() => state.remaining = chunk,
                     Some(Ok(chunk)) => {
                         if mode == Mode::Binary && !state.usage.failed {
                             let mut data = chunk.clone();
                             while !data.is_empty() {
                                 match state.decoder.next(&mut data) {
                                     Ok(Some(msg))
-                                        if frame(&msg, &mut state.usage, false, None).is_err() =>
+                                        if frame(&msg, &mut state.usage, mode, None).is_err() =>
                                     {
                                         state.usage.failed = true;
                                         break;
@@ -434,6 +537,9 @@ where
                         if state.messages.is_some() {
                             break Ok(error_frame("api_error"));
                         }
+                        if mode == Mode::InvokeJson {
+                            break Ok(error_frame("bedrock_eventstream_upstream_io_error"));
+                        }
                         break Err(std::io::Error::other(e.without_url()));
                     }
                     None => {
@@ -448,7 +554,7 @@ where
                             !state.decoder.partial.is_empty() || state.messages.is_some();
                         state.usage.failed |= truncated;
                         stats.record(&state.usage);
-                        if truncated && mode == Mode::Sse {
+                        if truncated && mode.emits_sse() {
                             state.done = true;
                             break Ok(error_frame(if state.messages.is_some() {
                                 "api_error"

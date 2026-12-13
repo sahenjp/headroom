@@ -504,6 +504,41 @@ Dry runs do not count as realized savings. `get_stats()` exposes only
 per-instance aggregate counters and the local configuration. No prompt
 or history is stored in the counters. This is not `HeadroomClient.create`.
 
+### Query an explicit metrics snapshot
+
+Pass a list or tuple of synthetic or redacted local `RequestMetrics` records
+from `headroom_analysis.describe_result`. Error text and labels are part of
+the snapshot, so remove any private values first.
+
+```python
+from headroom_rust_sdk import RustSession
+
+session = RustSession(port=8787, metric_records=[metrics])
+page = session.get_metrics(mode="optimize", limit=10)
+summary = session.get_summary()  # all supplied rows, not just this page
+```
+
+Omitting `metric_records` disables both queries (`ValueError`); `()` gives an
+explicit empty history. Each session freezes its own input and returns
+detached local records. Calls, errors and simulations never append rows;
+`get_stats()` remains independent. Queries perform no I/O. There is no SDK
+store, implicit recording, generated report, or inference of provider usage.
+
+Use unique request IDs, at most 4,096 rows, 64 KiB per encoded record and
+16 MiB total. Supply naive UTC or fixed-offset datetimes. Inclusive time
+filters use UTC; tied rows sort by descending request ID. The default
+page contains at most 100 rows. Summaries retain signed token changes.
+For numerical report inputs without the SDK, call
+`headroom_metric_history.MetricHistory(records).report_data()`.
+
+The focused `verify_metric_history.py --reference` checks the snapshot
+against v0.46.0 SQLite and a synthetic transport. The full reference
+suite also checks session queries and isolation on both message formats.
+Adapted from [client.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/client.py),
+[storage/sqlite.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/storage/sqlite.py)
+and [reporting/generator.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/reporting/generator.py),
+© 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ### Reversible, non-JSON tool histories (opt-in)
 
 ```python
@@ -644,7 +679,7 @@ The first command checks the installed SDK manifest and emits JSON:
 every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
-compression, simulation, shared-context, counter, scoring, hook,
+compression, simulation, metric queries, shared-context, counter, scoring, hook,
 cache-detector and cache-policy methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**

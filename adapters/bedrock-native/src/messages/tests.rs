@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 mod converse_fixtures;
+mod invoke_json;
 
 const PROFILE: &str =
     "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/testprofile";

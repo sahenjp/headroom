@@ -277,6 +277,8 @@ async fn dispatch(
         "invoke-with-response-stream" | "converse-stream"
     );
     let raw = eventstream::wants_binary(&headers);
+    let json_sse = action == "invoke-with-response-stream"
+        && eventstream::requests_json_sse(&headers);
     if streaming {
         headers.insert(
             "accept",
@@ -314,8 +316,12 @@ async fn dispatch(
             out = out.header(name, value);
         }
     }
-    let mode = eventstream::Mode::choose(streaming, raw, result.headers());
-    if mode == eventstream::Mode::Sse {
+    let mode = if json_sse {
+        eventstream::Mode::json_sse(result.status(), result.headers())
+    } else {
+        eventstream::Mode::choose(streaming, raw, result.headers())
+    };
+    if mode.emits_sse() {
         if let Some(headers) = out.headers_mut() {
             headers.insert(
                 "content-type",
