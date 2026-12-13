@@ -476,6 +476,11 @@ impl Candidate {
         }
         let check_annotations = enrolled || self.pool.wire == WireProfile::Extended;
         let wire = if enrolled || self.pool.wire.explicit() {
+            // The pre-existing shape, marker and savings gates must pass
+            // before changing the sample. Re-bind the actual sent bytes.
+            Wire046::capture(value, original, &bytes, check_annotations)?
+                .resample(value, &mut sent)?;
+            bytes = encode(&sent)?;
             Some(Box::new(Wire046::capture(
                 value,
                 original,

@@ -7,6 +7,8 @@
 //! generated marker and at most one native call per turn. Never search
 //! across rows, batches or a shared store for a 48-bit alias.
 
+mod sample;
+
 use super::{contains_ccr_marker, key, only_candidate, text, Value, RETRIEVE};
 use headroom_core::ccr::{ccr_hash, ccr_hash12, scalar_sentinel};
 use serde_json::json;
@@ -238,6 +240,51 @@ impl Binding {
             retrieval["description"] = json!(DESCRIPTION);
             normalized["tools"] = tools;
             *target = normalized;
+        }
+        Some(())
+    }
+
+    // Only modify which records an already approved target displays.
+    // Recheck the old row proof before replacing the sample. Neither a
+    // smaller sample nor a shorter marker may confer retrieval permission.
+    pub(crate) fn resample(&self, input: &Value, proposal: &mut Value) -> Option<()> {
+        let before = input["batch"]["input_config"]["requests"]["requests"].as_array()?;
+        let after = proposal["batch"]["input_config"]["requests"]["requests"].as_array_mut()?;
+        if before.len() != after.len() {
+            return None;
+        }
+        let counter = headroom_core::tokens::EstimatingTokenCounter::default();
+        for (original, row) in before.iter().zip(after) {
+            let id = key(original)?;
+            if key(row)? != id {
+                return None;
+            }
+            if self.sources.get(&sha(id.as_bytes()))?.alias.is_none() {
+                continue; // Untouched short sibling.
+            }
+            let source = text(&original["request"]["contents"][0])?;
+            let Value::String(wire) = row.pointer_mut("/request/contents/0/parts/0/text")? else {
+                return None;
+            };
+            let approved = self.recovery(id, &source, wire)?;
+            // The reference may turn runs of identical lines into non-JSON
+            // text without a retrieval tool. Preserve the submitted bytes
+            // instead of advertising an unnecessary continuation.
+            if headroom_core::pipeline::compact_lossless(&source, "text", false).is_some() {
+                return None;
+            }
+            let items: Vec<String> = serde_json::from_str(&approved.compact).ok()?;
+            let mut kept = sample::select(&items)?;
+            let dropped = items.len().checked_sub(kept.len())?;
+            let marker = scalar_sentinel(dropped, &approved.alias, dropped);
+            kept.push(&marker);
+            let candidate = serde_json::to_string(&kept).ok()?;
+            if candidate.len() >= source.len()
+                || counter.count_text(&candidate) >= counter.count_text(&source)
+            {
+                return None;
+            }
+            *wire = candidate;
         }
         Some(())
     }
