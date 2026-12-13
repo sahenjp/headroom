@@ -31,3 +31,15 @@ hex = "0.4"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The CJK scorer uses the v0.46.0 ICU data. Share only these utilities
+# with the existing registry graph; IDNA stays on its own ICU series.
+[patch."https://github.com/unicode-org/icu4x"]
+litemap = "=0.8.3"
+potential_utf = "=0.1.6"
+tinystr = "=0.8.5"
+writeable = "=0.6.4"
+yoke = "=0.8.4"
+zerofrom = "=0.1.8"
+zerotrie = "=0.2.5"
+zerovec = "=0.11.9"

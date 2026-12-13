@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 const MAX_CONTENT: usize = 128 * 1024;
 const MAX_QUERY: usize = 1024;
-const MAX_SEGMENTS: usize = 8192;
+pub(super) const MAX_SEGMENTS: usize = 8192;
 
 pub(super) fn dense(c: char) -> bool {
     matches!(c as u32,
@@ -17,7 +17,7 @@ pub(super) fn dense(c: char) -> bool {
         0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F)
 }
 
-fn unchanged(text: &str, count: usize) -> TextCrusherResult {
+pub(super) fn unchanged(text: &str, count: usize) -> TextCrusherResult {
     let words = text.split_whitespace().count();
     TextCrusherResult {
         compressed: text.to_owned(),
@@ -30,7 +30,7 @@ fn unchanged(text: &str, count: usize) -> TextCrusherResult {
 }
 
 // Avoid the large-input fallback becoming a second, unbounded scorer.
-// A zero segment count on a rejected input means segmentation was not run.
+// On rejection, zero segments means segmentation was skipped or stopped.
 pub(super) fn refused(text: &str, query: &str, ratio: f64) -> Option<TextCrusherResult> {
     (text.len() > MAX_CONTENT
         || query.len() > MAX_QUERY
@@ -73,7 +73,7 @@ static TERM: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static relevance pattern")
 });
 
-fn relevance(lines: &[&str], query: &str) -> Vec<f64> {
+pub(super) fn relevance(lines: &[&str], query: &str) -> Vec<f64> {
     let lower = query.to_lowercase();
     let mut terms = BTreeMap::<&str, usize>::new();
     for term in TERM.find_iter(&lower) {

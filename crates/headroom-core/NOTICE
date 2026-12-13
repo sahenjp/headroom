@@ -48,6 +48,24 @@ crates/headroom-core/src/relevance/bm25.rs (Apache-2.0). It bounds work,
 uses borrowed spans and retains only matched query frequencies. It does
 not implement the release's ICU dictionary path.
 
+src/transforms/text_crusher/dense.rs adapts the same v0.46.0 Rust
+TextCrusher (Apache-2.0). It uses the port's dispatch, existing caller
+configuration, bounded inputs, ordered query terms and scoring helpers.
+The unit test for unicode_d46b3fb761b1 reconstructs the upstream fixture.
+The source text is not normalized. The linked ICU4X 2.2.0 components and
+compiled data are distributed under Unicode-3.0 (LICENSE-UNICODE):
+icu_collections, icu_locale, icu_locale_core, icu_locale_data, icu_provider,
+icu_segmenter and icu_segmenter_data at unicode-org/icu4x revision
+ed9cb2a8ac23f90c4042b369de43f1c998aa011c.
+
+src/transforms/text_crusher/dense/{reference_unicode,unicode_delta}.rs
+derive from this repository's adapters/text-crusher-046 scoring profile
+(Apache-2.0). The scalar delta was generated from Unicode behavior of
+rustc 1.89.0 and 1.100.1; it is applied to scoring on Unicode 16 only.
+Unicode data copyright 1991-2024 Unicode, Inc. (LICENSE-UNICODE-RUST).
+See adapters/text-crusher-046/NOTICE and tools/unicode_delta.py in that
+adapter for the original toolchain IDs and generation procedure.
+
 The remaining code in this crate is under the repository's MIT license.
 No optional Python or frontend components are included.
 
