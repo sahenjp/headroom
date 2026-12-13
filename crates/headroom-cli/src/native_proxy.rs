@@ -22,6 +22,18 @@ pub struct Options {
     /// Force off supported rollout features. Supported here: openai_responses_streaming.
     #[arg(long, env = "HEADROOM_DISABLE_FEATURES", default_value = "")]
     disable_features: String,
+    /// Collect local aggregate estimates and serve stats endpoints. Off by default.
+    #[arg(long, env = "HEADROOM_PROXY_STATS", default_value_t = false, action = clap::ArgAction::Set)]
+    stats: bool,
+    /// Optional dedicated v1 ledger path. Do not share it with another process.
+    #[arg(long, env = "HEADROOM_PROXY_STATS_PATH", hide_env_values = true)]
+    stats_path: Option<std::path::PathBuf>,
+    /// Enable explicit Conversations routes and sanitized route events.
+    #[arg(long, env = "HEADROOM_PROXY_ENABLE_CONVERSATIONS_PASSTHROUGH", default_value_t = true, action = clap::ArgAction::Set)]
+    enable_conversations_passthrough: bool,
+    /// Fixed-profile event verbosity; requests and account data are not logged.
+    #[arg(long, default_value = "info")]
+    log_level: String,
     /// Single pinned upstream, HTTPS or loopback HTTP. No credentials or query string.
     #[arg(long, env = "HEADROOM_PROXY_UPSTREAM", hide_env_values = true)]
     upstream: String,
@@ -74,6 +86,10 @@ impl Options {
     pub async fn run(self) -> anyhow::Result<()> {
         let settings = FixedOrigin {
             listen: self.listen,
+            stats: self.stats,
+            stats_path: self.stats_path,
+            enable_conversations_passthrough: self.enable_conversations_passthrough,
+            log_level: self.log_level,
             metrics_require_loopback: self.metrics_require_loopback,
             enable_responses_streaming: responses_enabled(
                 self.enable_responses_streaming,
@@ -85,7 +101,9 @@ impl Options {
             connect_timeout: self.upstream_connect_timeout,
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
-        settings.run(shutdown()).await?;
+        settings
+            .run_with_response_request(shutdown(), self.enable_responses_streaming)
+            .await?;
         Ok(())
     }
 }

@@ -421,6 +421,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "url",
  "uuid",
  "zeroize",

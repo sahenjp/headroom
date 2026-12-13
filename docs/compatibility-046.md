@@ -38,6 +38,25 @@ not emulated. Durations are positive up to 24 h, request bodies and WS
 frames up to 128 MiB. The shutdown timeout bounds draining rather than
 waiting indefinitely on hung peers.
 
+`GET /rollout/status` returns the local, immutable stable policy; its
+`qualification_eligible` field describes that policy, **not** whole-release
+parity. The gate compares exact upstream snapshots with the default
+switch, the explicit off switch and the requested-but-vetoed switch.
+
+The optional `--stats true` profile serves `/stats`, `/stats/events`,
+`/stats/timeseries` and `/dashboard` locally. These paths reach the
+configured origin when stats are off. Use a dedicated, single-writer
+`--stats-path` in a trusted directory. By default the v1 aggregate file
+is `native_stats.json` under `HEADROOM_WORKSPACE_DIR` or `~/.headroom`.
+An unrecognized ledger is not replaced. Session counts and the 100-event
+tail are local to the process. Bounded JSON and SSE observations can be
+skipped under pressure; estimates use twelve pinned cards, with unknown
+models grouped as unknown and left unpriced. They are not bills.
+`--enable-conversations-passthrough false` selects the catch-all instead
+of the explicit Conversations method table and sanitized route events.
+`--log-level` supports basic level and target filters, not arbitrary
+tracing directives. These switches never enable compression or credentials.
+
 For the same profile in a standalone executable, explicitly build
 `cargo build --locked --offline -p headroom-cli --example headroom-proxy`.
 The resulting `target/debug/examples/headroom-proxy` is **not** the
@@ -54,16 +73,20 @@ downloads dependencies, launches real sign-in or calls a cloud service.
 ```sh
 set -eu
 # Absolute paths, outside both source trees. SDK_PY is the venv interpreter.
+# RUSTC_BIN is the matching compiler itself (e.g. rustup which rustc), not a shim.
+: "${RUSTC_BIN:?}"
 : "${PINNED_SOURCE:?}" "${ORACLE_TARGET:?}" "${SDK_PY:?}"
 port_target="$PWD/target"
 (
   cd "$PINNED_SOURCE"
   export CARGO_TARGET_DIR="$ORACLE_TARGET"
+  cargo build --offline --locked -p headroom-core
   cargo build --offline --locked -p headroom-proxy --bin headroom-proxy
   cargo test --offline --locked -p headroom-proxy --test sse_framing \
     --test sse_anthropic --test sse_openai_chat --test sse_openai_responses
 )
 export CARGO_TARGET_DIR="$port_target"
+cargo build --offline --locked -p headroom-core
 cargo build --offline --locked -p headroom-cli --bin headroom
 cargo build --offline --locked -p headroom-core --example verify_046
 cargo test --offline --locked -p headroom-proxy --test sse_contract_046 \
@@ -79,8 +102,18 @@ python3 -I -B scripts/compat_046.py \
   --upstream "$PINNED_SOURCE" \
   --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
   --python "$SDK_PY" --sse-contract "$contract" \
-  --codec "$port_target/debug/examples/verify_046"
+  --codec "$port_target/debug/examples/verify_046" \
+  --candidate-core "$port_target/debug/libheadroom_core.rlib" \
+  --native-core "$ORACLE_TARGET/debug/libheadroom_core.rlib" \
+  --rustc "$RUSTC_BIN"
 ```
+
+The optional native-core probe uses the same Rust compiler to build two
+temporary harnesses. It checks the 53 pinned TextCrusher, log and diff
+cases against the current no-store Rust reference, comparing the actual
+bodies and public result fields. Older captured outputs can differ from
+the native reference; the standalone script reports such drift separately.
+Do not run this with third-party binaries or untrusted libraries.
 
 The JSON report separates **pass**, **different**, **reference_only**,
 **unverified** and **error**. Exit 1 means a known difference or missing

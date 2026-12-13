@@ -111,6 +111,8 @@ proxy's own listener credential.
 
    ```sh
    "$auth" chatgpt proxy --allow-inference "$profile" MODEL_SLUG 2
+   # OR: ChatGPT with incremental delivery, only if your client handles SSE errors
+   "$auth" chatgpt proxy --live-sse --allow-inference "$profile" MODEL_SLUG 2
    # OR
    "$auth" copilot proxy --allow-inference APP_CLIENT_ID "$package" MODEL 2
    ```
@@ -154,7 +156,7 @@ proxy's own listener credential.
      [[ $ticket =~ ^hr-local-[A-Za-z0-9_-]{43}$ ]] || exit 1
      [[ $route == /v1/responses || $route == /v1/chat/completions ]] || exit 1
      builtin printf 'Authorization: Bearer %s\n' "$ticket" |
-       command curl -q --noproxy '*' --retry 0 --fail --silent --show-error \
+       command curl -q --no-buffer --noproxy '*' --retry 0 --fail --silent --show-error \
          --header @- --header 'Content-Type: application/json' \
          --data-binary @request.json "http://127.0.0.1:8787$route"
    )
@@ -164,29 +166,59 @@ proxy's own listener credential.
    adapter with Ctrl-C; stop the stock proxy separately. A successfully
    closed adapter prints the completed request count. The adapter
    stops admitting requests after 15 minutes, 1–16 configured attempts,
-   Ctrl-C, TERM or HUP. A request already admitted may finish. A failed
-   authenticated payload or ambiguous provider result closes the session.
+   Ctrl-C, TERM or HUP. Buffered requests already admitted may finish.
+   Live mode cancels an active request on these signals or expiration.
+   A failed authenticated payload or ambiguous result closes the session.
    The CLI attempts ChatGPT revocation on normal shutdown and drops
    Copilot grants locally. A forced kill can prevent cleanup.
 
 **Scope.** Only length-delimited HTTP/1.1 JSON POSTs up to 1 MiB at
 the exact route are accepted on the adapter hop. Incoming URL overrides,
 credentials and headers are never used to construct provider requests.
-The stock CLI may normalize aliases before this hop.
+The stock CLI may normalize aliases or honor a separate upstream override
+**before** this hop. Only use clients you trust not to redirect their
+local ticket. The adapter has no provider URL override and follows no
+redirects.
 
 - **ChatGPT** accepts text, text messages, optional instructions and
   matched function-call/output history. No executable tools or remote
   resources. `store:false`, `stream:true` and the selected visible model
-  are required. The adapter consumes the public SSE through completion
-  before returning re-encoded data events (16 MiB cap). This deliberately
-  does **not** provide live deltas. Incomplete streams and provider errors
-  do not return partial text. See
+  are required. By default, the adapter consumes the public SSE through
+  completion before returning re-encoded data events (16 MiB cap).
+  Incomplete streams and provider errors do not return partial text in
+  this buffered mode. See
   [usage guidance](https://developers.openai.com/siwc/ui-ux-guidelines).
 - **Copilot** accepts one user text message per non-streaming request.
   Each attempt starts a fresh SDK session with tools disabled. It returns
   a local Chat Completions envelope around the final assistant text,
   without invented usage counts. No multi-turn SDK history or API emulation
   beyond this text shape.
+
+### Incremental ChatGPT output
+
+Only `chatgpt proxy --live-sse --allow-inference` enables incremental
+delivery. The same single-use tickets, exact route and model checks apply.
+The adapter checks each event, then waits for the local write before
+reading more. It accepts UTF-8 `text/event-stream` without content encoding,
+starting with `response.created` and contiguous sequence numbers from
+0 or 1 through at most 32,768. Lifecycle events must refer to the same
+response. This text flow rejects unknown event types rather than
+forwarding raw data.
+Limits: 1 MiB per event, 16 MiB each for incoming and re-encoded SSE,
+180 seconds per turn, 10 seconds per local write and the original
+15-minute session deadline. An expiring access grant can end a live
+turn sooner; there is no mid-stream refresh.
+
+**Treat all deltas as provisional.** HTTP 200 and curl exit status are
+not proof of success. Require a complete `response.completed` event with
+final assistant text matching any received output text deltas. Discard
+partial text on `event: error`, premature EOF or transport failure.
+Before streaming, a provider failure returns an empty HTTP 502. Once
+streaming, the adapter sends a generic `incomplete_stream` error if
+possible, otherwise closes the connection. It never synthesizes a
+successful completion or retries. A disconnect or cancellation stops
+the local relay but cannot guarantee cancellation of provider usage.
+The CLI attempts revocation after the plan ends, including on error.
 
 ## Verification and scope
 
@@ -205,9 +237,12 @@ Tests use only synthetic grants and loopback or in-memory peers. Set
 `HEADROOM_TEST_PROXY_BIN` only to a trusted local build. This starts the
 stock binary in a temporary home with an empty inherited environment and
 checks two-turn behavior, ticket replay rejection, stock table compaction
-and absence of synthetic secrets in its output. Without the variable the
-same requests go directly to the temporary upstream. The
-ChatGPT test follows a real local redirect and callback through signed
+and absence of synthetic secrets in its output. The live SSE fixture
+withholds the terminal event until the client sees an earlier UTF-8 delta.
+It also checks truncation, rejection of reflected grants, interruption,
+client disconnect and revocation. Without the variable the same requests
+go directly to the temporary upstream. The ChatGPT test follows a real
+local redirect and callback through signed
 identity verification, model choice, complete SSE and revocation. The
 RS256 fixture has only a synthetic signed identity and public key. The
 Copilot test drives the actual SDK against a fake protocol peer, including

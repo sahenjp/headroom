@@ -29,13 +29,12 @@ enum Action<'a> {
     Models,
     Prompt(&'a str),
     Proxy(Plan),
+    Live(Plan),
 }
 
-fn plan<'a>(model: &str, attempts: &str) -> Result<Action<'a>> {
+fn plan(model: &str, attempts: &str) -> Result<Plan> {
     let limit = attempts.parse().map_err(|_| super::HELP)?;
-    Plan::new(model, limit)
-        .map(Action::Proxy)
-        .map_err(|_| super::HELP)
+    Plan::new(model, limit).map_err(|_| super::HELP)
 }
 
 fn display(
@@ -81,7 +80,18 @@ fn parse(args: &[String]) -> Result<Command<'_>> {
         [p, mode, a, path, model, attempts]
             if p == "chatgpt" && mode == "proxy" && a == "--allow-inference" =>
         {
-            Ok(Command::ChatGpt(path, plan(model, attempts)?))
+            Ok(Command::ChatGpt(
+                path,
+                Action::Proxy(plan(model, attempts)?),
+            ))
+        }
+        [p, mode, live, a, path, model, attempts]
+            if p == "chatgpt"
+                && mode == "proxy"
+                && live == "--live-sse"
+                && a == "--allow-inference" =>
+        {
+            Ok(Command::ChatGpt(path, Action::Live(plan(model, attempts)?)))
         }
         #[cfg(feature = "copilot-sdk")]
         [p, a, app, package, model] if p == "copilot" && a == "--allow-inference" => {
@@ -91,7 +101,11 @@ fn parse(args: &[String]) -> Result<Command<'_>> {
         [p, mode, a, app, package, model, attempts]
             if p == "copilot" && mode == "proxy" && a == "--allow-inference" =>
         {
-            Ok(Command::Copilot(app, package, plan(model, attempts)?))
+            Ok(Command::Copilot(
+                app,
+                package,
+                Action::Proxy(plan(model, attempts)?),
+            ))
         }
         _ => Err(super::HELP),
     }
@@ -219,6 +233,18 @@ async fn openai(path: &str, action: Action<'_>, tty: &mut File) -> Result<Value>
         writeln!(tty, "{profile} selected. Using ChatGPT plan for inference. Manage usage: https://chatgpt.com/settings/usage")
             .map_err(|_| TERMINAL)?;
         match action {
+            Action::Live(plan) => {
+                writeln!(
+                    tty,
+                    "Live SSE: text is provisional until response.completed. Ctrl-C cancels the active request."
+                )
+                .map_err(|_| TERMINAL)?;
+                let count = plan
+                    .chatgpt_live(&mut session, display(tty), shutdown()?)
+                    .await
+                    .map_err(|_| INFERENCE)?;
+                Ok(json!({"completed":count}))
+            }
             Action::Proxy(plan) => {
                 let count = plan
                     .chatgpt(&mut session, display(tty), shutdown()?)
@@ -350,6 +376,46 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_transport_is_never_implicit_or_enabled_for_copilot() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(matches!(
+            parse(&args(&[
+                "chatgpt",
+                "proxy",
+                "--allow-inference",
+                "/p",
+                "m",
+                "1"
+            ])),
+            Ok(Command::ChatGpt(_, Action::Proxy(_)))
+        ));
+        assert!(matches!(
+            parse(&args(&[
+                "chatgpt",
+                "proxy",
+                "--live-sse",
+                "--allow-inference",
+                "/p",
+                "m",
+                "1"
+            ])),
+            Ok(Command::ChatGpt(_, Action::Live(_)))
+        ));
+        assert!(parse(&args(&["chatgpt", "proxy", "--live-sse", "/p", "m", "1"])).is_err());
+        assert!(parse(&args(&[
+            "copilot",
+            "proxy",
+            "--live-sse",
+            "--allow-inference",
+            "app",
+            "/pkg",
+            "m",
+            "1"
+        ]))
+        .is_err());
+    }
 
     #[test]
     fn no_implicit_inference_or_prompt_arguments() {

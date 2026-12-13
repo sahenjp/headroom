@@ -14,9 +14,9 @@ fn command() -> Command {
 fn help_and_refusal_are_non_interactive_and_never_echo_arguments() {
     let help = command().arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8(help.stdout)
-        .unwrap()
-        .contains("--allow-inference"));
+    let usage = String::from_utf8(help.stdout).unwrap();
+    assert!(usage.contains("chatgpt proxy --live-sse --allow-inference"));
+    assert!(!usage.contains("copilot proxy --live-sse"));
     for args in [
         ["chatgpt", "ask", "do-not-echo"],
         ["copilot", "ask", "do-not-echo"],
@@ -76,6 +76,33 @@ fn proxy_requires_explicit_consent_and_a_small_nonzero_attempt_limit() {
             "/never-open",
             "sk-do-not-echo",
             "1",
+        ],
+        &[
+            "chatgpt",
+            "proxy",
+            "--live-sse",
+            "/never-open",
+            "model",
+            "1",
+        ],
+        &[
+            "chatgpt",
+            "proxy",
+            "--live-sse",
+            "--allow-inference",
+            "/never-open",
+            "model",
+            "0",
+        ],
+        &[
+            "copilot",
+            "proxy",
+            "--live-sse",
+            "--allow-inference",
+            "app",
+            "/never-open",
+            "model",
+            "2",
         ],
         &["copilot", "proxy", "app", "/never-open", "model", "2"],
         &[

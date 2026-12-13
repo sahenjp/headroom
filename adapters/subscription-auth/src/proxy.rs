@@ -2,19 +2,22 @@
 //! The stock proxy receives one-use **local** tickets, never an OAuth grant.
 //! No caller-supplied URL, method, header, credential or tool is forwarded.
 
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{future::Future, net::SocketAddr, pin::Pin, time::Duration};
 
 use serde::Deserialize;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{sleep_until, timeout, Instant},
 };
 use zeroize::Zeroizing;
 
 use crate::{chatgpt, oidc, Error, Result};
+
+#[path = "proxy_live.rs"]
+mod live;
 
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 const LIMIT: usize = 1024 * 1024;
@@ -51,18 +54,23 @@ impl Plan {
         stop: impl Future<Output = ()>,
     ) -> Result<u8> {
         self.serve(RESPONSES, display, stop, async |body| {
-            let request = responses_request(body, &self.model)?;
-            if !session
-                .visible_models()
-                .await?
-                .iter()
-                .any(|m| m.slug == self.model)
-            {
-                return Err(Error::Denied);
-            }
+            let request = self.checked_request(session, body).await?;
             session.relay(&request).await
         })
         .await
+    }
+
+    async fn checked_request(&self, session: &mut chatgpt::Session, body: &[u8]) -> Result<Value> {
+        let request = responses_request(body, &self.model)?;
+        if !session
+            .visible_models()
+            .await?
+            .iter()
+            .any(|m| m.slug == self.model)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(request)
     }
 
     /// Each Copilot turn uses a fresh private process, isolated working
@@ -112,45 +120,13 @@ impl Plan {
         stop: impl Future<Output = ()>,
         mut dispatch: impl AsyncFnMut(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<u8> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|_| Error::Transport)?;
-        let addr = listener.local_addr().map_err(|_| Error::Transport)?;
-        let deadline = Instant::now() + WINDOW;
-        let wall_end = crate::now()?.saturating_add(WINDOW.as_secs());
+        let mut gate = Gate::open(self.attempts).await?;
         tokio::pin!(stop);
-        let mut admitted = 0;
-        while admitted < self.attempts && Instant::now() < deadline {
-            tokio::select! {
-                biased;
-                _ = &mut stop => break,
-                _ = std::future::ready(()) => (),
-            }
-            let ticket = Zeroizing::new(format!("hr-local-{}", oidc::random()?));
-            display(addr, &ticket, self.attempts - admitted)?;
-            let (mut socket, body) = tokio::select! {
-                biased;
-                _ = &mut stop => break,
-                _ = sleep_until(deadline) => break,
-                request = accept(&listener, addr, route, &ticket) => request?,
-            };
-            if Instant::now() >= deadline || crate::now()? >= wall_end {
-                break;
-            }
-            admitted += 1;
-            // Never pass a local bearer to a provider, even via pasted input.
-            let result = if std::str::from_utf8(&body).is_ok_and(|s| s.contains(ticket.as_str()))
-                || serde_json::from_slice::<Value>(&body)
-                    .is_ok_and(|v| v.to_string().contains(ticket.as_str()))
+        while let Some((mut socket, body)) = gate.next(route, &mut display, stop.as_mut()).await? {
+            match timeout(Duration::from_secs(180), dispatch(&body))
+                .await
+                .unwrap_or(Err(Error::Transport))
             {
-                Err(Error::InvalidRequest)
-            } else {
-                drop(ticket);
-                timeout(Duration::from_secs(180), dispatch(&body))
-                    .await
-                    .unwrap_or(Err(Error::Transport))
-            };
-            match result {
                 Ok(bytes) => {
                     let media = if route == RESPONSES {
                         SSE
@@ -160,18 +136,89 @@ impl Plan {
                     respond(&mut socket, "200 OK", media, &bytes).await?;
                 }
                 Err(error) => {
-                    let status = if error == Error::InvalidRequest {
-                        "400 Bad Request"
-                    } else {
-                        "502 Bad Gateway"
-                    };
-                    let _ = respond(&mut socket, status, "text/plain", &[]).await;
+                    reject(&mut socket, error).await;
                     // Fail closed on an ambiguous result; no automatic fallback.
                     return Err(error);
                 }
             }
         }
-        Ok(admitted)
+        Ok(self.attempts - gate.remaining)
+    }
+}
+
+async fn reject(socket: &mut (impl AsyncWrite + Unpin), error: Error) {
+    let status = if error == Error::InvalidRequest {
+        "400 Bad Request"
+    } else {
+        "502 Bad Gateway"
+    };
+    let _ = respond(socket, status, "text/plain", &[]).await;
+}
+
+// A shared admission boundary for buffered and incremental delivery. No
+// provider request can start before a fresh ticket has been consumed.
+struct Gate {
+    listener: TcpListener,
+    addr: SocketAddr,
+    deadline: Instant,
+    wall_end: u64,
+    remaining: u8,
+}
+
+impl Gate {
+    async fn open(remaining: u8) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| Error::Transport)?;
+        let addr = listener.local_addr().map_err(|_| Error::Transport)?;
+        Ok(Self {
+            listener,
+            addr,
+            remaining,
+            deadline: Instant::now() + WINDOW,
+            wall_end: crate::now()?.saturating_add(WINDOW.as_secs()),
+        })
+    }
+
+    fn expired(&self) -> Result<bool> {
+        Ok(Instant::now() >= self.deadline || crate::now()? >= self.wall_end)
+    }
+
+    async fn next(
+        &mut self,
+        route: &str,
+        display: &mut impl FnMut(SocketAddr, &str, u8) -> Result<()>,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<(TcpStream, Zeroizing<Vec<u8>>)>> {
+        if self.remaining == 0 || self.expired()? {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(None),
+            _ = std::future::ready(()) => (),
+        }
+        let ticket = Zeroizing::new(format!("hr-local-{}", oidc::random()?));
+        display(self.addr, &ticket, self.remaining)?;
+        let (mut socket, body) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(None),
+            _ = sleep_until(self.deadline) => return Ok(None),
+            request = accept(&self.listener, self.addr, route, &ticket) => request?,
+        };
+        if self.expired()? {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        // Never pass a local bearer to a provider, even via pasted input.
+        if std::str::from_utf8(&body).is_ok_and(|s| s.contains(ticket.as_str()))
+            || serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|v| v.to_string().contains(ticket.as_str()))
+        {
+            reject(&mut socket, Error::InvalidRequest).await;
+            return Err(Error::InvalidRequest);
+        }
+        Ok(Some((socket, body)))
     }
 }
 
@@ -292,7 +339,12 @@ async fn read(
     Some(body)
 }
 
-async fn respond(socket: &mut TcpStream, status: &str, media: &str, bytes: &[u8]) -> Result<()> {
+async fn respond(
+    socket: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    media: &str,
+    bytes: &[u8],
+) -> Result<()> {
     let headers = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n\r\n",
         bytes.len()

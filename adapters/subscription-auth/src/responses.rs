@@ -37,26 +37,7 @@ impl Session {
         let mut output = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
             let done = stream.feed(&chunk, |event| {
-                let kind = event["type"].as_str().ok_or(Error::InvalidResponse)?;
-                if !kind.starts_with("response.")
-                    || kind.len() > 128
-                    || !kind
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
-                    || !event["error"].is_null()
-                    || !event["response"]["error"].is_null()
-                    || grant.reflected(event)
-                {
-                    return Err(Error::InvalidResponse);
-                }
-                output.extend_from_slice(b"event: ");
-                output.extend_from_slice(kind.as_bytes());
-                output.extend_from_slice(b"\ndata: ");
-                serde_json::to_writer(&mut output, event).map_err(|_| Error::InvalidResponse)?;
-                output.extend_from_slice(b"\n\n");
-                if output.len() > 16 * 1024 * 1024 {
-                    return Err(Error::InvalidResponse);
-                }
+                encode_event(event, grant, &mut output)?;
                 Ok(())
             })?;
             if let Some(text) = done {
@@ -94,6 +75,35 @@ impl Session {
         .await
         .map_err(|_| Error::Transport)?
     }
+}
+
+#[cfg(unix)]
+#[path = "responses_live.rs"]
+mod live;
+
+#[cfg(unix)]
+fn encode_event(event: &Value, grant: &Grant, output: &mut Vec<u8>) -> Result<()> {
+    let kind = event["type"].as_str().ok_or(Error::InvalidResponse)?;
+    if !kind.starts_with("response.")
+        || kind.len() > 128
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
+        || !event["error"].is_null()
+        || !event["response"]["error"].is_null()
+        || grant.reflected(event)
+    {
+        return Err(Error::InvalidResponse);
+    }
+    output.extend_from_slice(b"event: ");
+    output.extend_from_slice(kind.as_bytes());
+    output.extend_from_slice(b"\ndata: ");
+    serde_json::to_writer(&mut *output, event).map_err(|_| Error::InvalidResponse)?;
+    output.extend_from_slice(b"\n\n");
+    if output.len() > 16 * 1024 * 1024 {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(())
 }
 
 // Interpret entire SSE records, not TCP chunks or substring matches. Ignore

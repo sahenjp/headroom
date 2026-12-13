@@ -14,3 +14,8 @@ and mixed line endings and uses a single-pass scan.
 tests/sse_contract_046.rs groups the deterministic examples in the
 upstream sse_*.rs integration tests at that revision, under the same
 license. The upstream randomized proptest harness is not bundled.
+
+src/fixed_rollout.rs adapts the v0.46.0 rollout registry and provenance
+from crates/headroom-core/src/rollout.rs and crates/headroom-proxy/src/
+{config,health}.rs at the same revision (Apache-2.0). It reports only
+the stable fixed-origin profile, without feature activation or overrides.

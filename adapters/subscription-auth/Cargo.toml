@@ -35,6 +35,7 @@ tar = { version = "0.4", default-features = false, optional = true }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+tokio-stream = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tempfile = "3"

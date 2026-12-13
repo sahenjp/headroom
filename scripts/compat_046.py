@@ -129,7 +129,10 @@ class Fixture(BaseHTTPRequestHandler):
         self.server.observed.append((self.command, self.path, self.headers, body))
         path = self.path.partition("?")[0].removeprefix("/fixed")
         content_type, content, status = "application/json", b'{"ok":true}', 200
-        if path in EVENTS:
+        if path == "/v1/chat/completions" and "probe=stats" in self.path:
+            content = b'{"model":"gpt-4o","usage":{"prompt_tokens":90,"completion_tokens":12,' \
+                      b'"prompt_tokens_details":{"cached_tokens":60}}}'
+        elif path in EVENTS:
             content_type, content = "text/event-stream; charset=utf-8", EVENTS[path]
             if "probe=case" in self.path:
                 content_type = "Text/Event-Stream; Charset=UTF-8"
@@ -187,7 +190,7 @@ def request(port, path, method="GET", body=None, headers=CONTROL):
 
 @contextmanager
 def listener(exe, server, profile, *extra, disabled=None):
-    native = profile == "reference"
+    native = profile in {"reference", "stable"}
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
         port = reservation.getsockname()[1]
@@ -205,7 +208,7 @@ def listener(exe, server, profile, *extra, disabled=None):
             args.extend(["--listen", f"{HOST}:{port}", "--upstream", url + "/fixed",
                          "--upstream-timeout", "8s", "--upstream-connect-timeout", "3s",
                          "--max-body-bytes", "16KiB", "--graceful-shutdown-timeout", "1s"])
-            if native:
+            if profile == "reference":
                 args.extend(["--enable-bedrock-native", "false", "--enable-vertex-native", "false"])
         args.extend(extra)
         with subprocess.Popen(args, cwd=home, env=env, stdout=subprocess.DEVNULL,
@@ -368,6 +371,91 @@ def native_options(candidate, native):
                 additional=sorted(offered - expected), scope="names only; not behavior")
 
 
+def fixed_stats(exe, profile):
+    with tempfile.TemporaryDirectory() as home, peer() as mock:
+        ledger = Path(home) / "synthetic-stats.json"
+        with listener(exe, mock, profile, "--stats", "true", "--stats-path", str(ledger)) as port:
+            status, _, raw = request(port, "/stats")
+            check(status == 200 and not mock.observed and json.loads(raw)["requests"]["total"] == 0,
+                  "stats are not local")
+            headers = dict(AUTH, **{"Content-Type": "application/json"})
+            status, _, _ = request(port, "/v1/chat/completions?probe=stats", "POST", BODY, headers)
+            check(status == 200, "synthetic stats input rejected")
+            for _ in range(100):
+                data = json.loads(request(port, "/stats")[2])
+                if data["requests"]["total"]:
+                    break
+                time.sleep(0.025)
+            fields = dict(requests=data["requests"], tokens=data["tokens"])
+            for name in ["hour", "day", "week", "month"]:
+                bucket = json.loads(request(port, "/stats/timeseries?bucket=" + name)[2])
+                fields[name] = sum(item["requests"] for item in bucket["points"])
+            fields["events"] = len(json.loads(request(port, "/stats/events?limit=1")[2])["events"])
+            fields["dashboard"] = request(port, "/dashboard")[0]
+            check(len(mock.observed) == 1, "stats request left the listener")
+        with listener(exe, mock, profile, "--stats", "true", "--stats-path", str(ledger)) as port:
+            reloaded = json.loads(request(port, "/stats")[2])
+            fields["restart"] = [reloaded["session"]["requests"], reloaded["lifetime"]["requests"],
+                                 reloaded["lifetime"]["input_tokens"]]
+        return fields
+
+
+def native_rollout(candidate, native):
+    """Only stable, no-override controls. This never requests any provider."""
+    digests = []
+    for flags, disabled in [([], None), (["--enable-responses-streaming", "false"], None),
+                            (["--enable-responses-streaming", "true"], "openai_responses_streaming")]:
+        observations = []
+        for exe, profile in [(native, "stable"), (candidate, "fixed")]:
+            with peer() as mock, listener(exe, mock, profile, *flags, disabled=disabled) as port:
+                status, _, body = request(port, "/rollout/status")
+                check(status == 200 and not mock.observed, "rollout/status must be local")
+                observations.append(body)
+        if observations[0] != observations[1]:
+            return {"status": "different", "reason": "stable policy snapshot differs"}
+        result = json.loads(observations[0])
+        check(result["channel"] == "stable" and result["unsafe_override"] is False,
+              "unexpected rollout policy")
+        digests.append(result["snapshot_digest"])
+    check(len(set(digests)) == 3, "effective veto and requested switch were conflated")
+    expected = fixed_stats(native, "reference")
+    actual = fixed_stats(candidate, "fixed")
+    check(expected["requests"]["total"] == 1 and expected["tokens"]["input"] == 30
+          and expected["restart"] == [0, 1, 30], "reference stats incorrect")
+    if actual != expected:
+        return {"status": "different", "reason": "fixed-origin aggregate or restart mismatch"}
+    return {"status": "unverified", "stable_profiles_matched": len(digests),
+            "fixed_stats_fields_matched": sorted(expected),
+            "snapshot_digests": digests,
+            "scope": "stable public responses only; other channels, compression and TLS policy unverified"}
+
+
+def compare_core(source, native, port, compiler):
+    """Compare bytes and fields against the built Rust library, not just captures."""
+    check(compiler.is_file() and compiler.name == "rustc", "supply the trusted toolchain rustc")
+    with tempfile.TemporaryDirectory() as home:
+        env = environment(home)
+        env["PATH"] = str(compiler.parent) + os.pathsep + os.defpath
+        run = subprocess.run([sys.executable, "-IB", ROOT / "scripts/compare_native_046.py",
+                              source, native, port], capture_output=True, text=True,
+                             cwd=home, env=env, timeout=360)
+    groups = {}
+    sizes = {"text_crusher": 6, "log_compressor short": 19, "log_compressor long": 1,
+             "diff_compressor short": 22, "diff_compressor long": 5}
+    for name, bodies, count, fields, total in re.findall(
+            r"^([a-z_]+(?: short| long)?): bytes (\d+)/(\d+), all compared fields (\d+)/(\d+)$",
+            run.stdout, re.M):
+        check(name not in groups and count == total and 0 <= int(fields) <= int(bodies) <= int(total),
+              "invalid or duplicate transform result")
+        groups[name] = dict(total=int(total), bodies=int(bodies), fields=int(fields))
+    check({k: v["total"] for k, v in groups.items()} == sizes, "incomplete native probe")
+    mismatch = any(v["fields"] != v["total"] for v in groups.values())
+    check(run.returncode == int(mismatch), "invalid native probe exit")
+    return {"status": "different" if mismatch else "unverified", "cases": groups,
+            "native_core_sha256": sha256(native), "candidate_core_sha256": sha256(port),
+            "scope": "53 no-store Rust cases, not all encoders, models or token accounting"}
+
+
 def codec(exe, source):
     stdout, _ = command([exe, source / "tests/parity/fixtures/compaction_codec/cases.json"])
     check("Matched 193 decoder cases (43 exact reversals)" in stdout, "decoder replay incomplete")
@@ -460,6 +548,9 @@ def main():
     parser.add_argument("--python", type=Path, help="locked headroom-ai 0.46.0 Linux x86_64 venv interpreter")
     parser.add_argument("--codec", type=Path, help="port verify_046 example executable")
     parser.add_argument("--sse-contract", type=Path, help="port sse_contract_046 test executable")
+    parser.add_argument("--native-core", type=Path, help="upstream headroom-core Cargo rlib")
+    parser.add_argument("--candidate-core", type=Path, help="port headroom-core Cargo rlib")
+    parser.add_argument("--rustc", type=Path, help="matching real Rust compiler (not a rustup shim)")
     args = parser.parse_args()
     # Preserve interpreter symlinks: resolving venv/bin/python would silently
     # test the system environment.
@@ -477,6 +568,9 @@ def main():
     gate.run("native_force_off", compare, exe, native,
              "--enable-responses-streaming", "true", disabled=" OPENAI-Responses-Streaming; ", observed=False)
     gate.run("fixed_origin_guards", safety, exe)
+    gate.run("native_rollout", native_rollout, exe, native)
+    gate.run("all_transforms", compare_core, source, paths["native_core"],
+             paths["candidate_core"], paths["rustc"])
     gate.run("python_sse_policy_and_regular_cli", python_policy, exe, source)
     gate.run("sse_public_api", public_sse, paths["sse_contract"])
     gate.run("decoder", codec, paths["codec"], source)
@@ -499,8 +593,6 @@ def main():
         "provider_accounts": "Live OpenAI, GitHub and provider entitlements; no interactive sign-in",
         "cloud_dispatch": "Live AWS/Vertex dispatch, binary protocols and profile resolution",
         "gemini_persistence": "File batches, restart recovery and full Python orchestration",
-        "native_rollout": "Full registry, channels, compression, metrics, flags and TLS policy",
-        "all_transforms": "Every encoder, model, prompt and token accounting mode",
         "external_integrations": "Editor installation, SDK/CLI integrations and packaging",
     }.items():
         gate.add(key, "unverified", scope=scope)

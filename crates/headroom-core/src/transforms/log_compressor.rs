@@ -83,7 +83,7 @@ pub struct LogCompressorConfig {
     pub max_total_lines: usize,
     /// Append a CCR retrieval marker when the output shrank enough.
     pub enable_ccr: bool,
-    /// Minimum original lines before a CCR marker is considered.
+    /// Minimum original lines to attempt compression, even with CCR disabled.
     pub min_lines_for_ccr: usize,
     /// Maximum compressed/original line ratio for a CCR marker
     /// (compressed/original <= this).
@@ -180,8 +180,21 @@ impl LogCompressor {
     /// unchanged when nothing is dropped.
     pub fn compress(&self, content: &str, context: &str, bias: f64) -> LogCompressionResult {
         let _ = (context, bias);
+        // v0.46.0: min_lines_for_ccr gates *selection*, not just the
+        // retrieval marker. split('\n') counts the empty final field.
+        let original_line_count = content.split('\n').count();
+        if original_line_count < self.config.min_lines_for_ccr {
+            return LogCompressionResult {
+                compressed: content.to_owned(),
+                original_line_count,
+                compressed_line_count: original_line_count,
+                original: content.to_owned(),
+                format_detected: LogFormat::Generic,
+                compression_ratio: 1.0,
+                cache_key: None,
+            };
+        }
         let lines: Vec<&str> = content.lines().collect();
-        let original_line_count = lines.len();
         let format_detected = detect_format(content);
 
         let mut classes: Vec<LineClass> = lines.iter().map(|l| classify_line(l)).collect();
@@ -620,6 +633,16 @@ fn is_runtime_frame(line: &str) -> bool {
 mod tests {
     use super::*;
 
+    // The small fixtures below exercise the selector itself. Opt in
+    // explicitly so the default short-input guard does not mask it.
+    fn selector_config() -> LogCompressorConfig {
+        LogCompressorConfig {
+            min_lines_for_ccr: 0,
+            enable_ccr: false,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn pytest_log_keeps_errors_and_summaries() {
         let mut lines: Vec<&str> = vec![
@@ -640,7 +663,7 @@ mod tests {
             "1 failed, 29 passed in 0.05s",
         ]);
         let content = lines.join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.format_detected, LogFormat::Pytest);
         assert!(result
@@ -656,7 +679,7 @@ mod tests {
         assert!(!result.compressed.contains("tests/test_ok.py ."));
         assert_eq!(result.original_line_count, 37);
         assert_eq!(result.compressed_line_count, 8);
-        assert_eq!(result.cache_key, None, "37 < 50 lines -> no CCR");
+        assert_eq!(result.cache_key, None, "selector test disables CCR");
     }
 
     #[test]
@@ -678,7 +701,7 @@ mod tests {
             "Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.14s",
         ]);
         let content = lines.join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.format_detected, LogFormat::Cargo);
         assert_eq!(
@@ -698,7 +721,7 @@ mod tests {
         );
         assert!(!result.compressed.contains("checking filler item"));
         assert_eq!(result.compressed_line_count, 9);
-        assert_eq!(result.cache_key, None, "40 < 50 lines -> no CCR");
+        assert_eq!(result.cache_key, None, "selector test disables CCR");
     }
 
     #[test]
@@ -720,7 +743,7 @@ mod tests {
             "ERROR: job failed during processing",
         ]);
         let content = lines.join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert!(result.compressed.contains("[... 25 frames collapsed]"));
         assert!(
@@ -745,7 +768,7 @@ mod tests {
             "all good in the end",
         ]);
         let content = lines.join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.compressed.matches("unused variable: `x`").count(), 1);
         assert!(result.compressed.contains("deprecated API usage detected"));
@@ -765,7 +788,7 @@ mod tests {
         let content = lines.join("\n");
         let compressor = LogCompressor::new(LogCompressorConfig {
             max_errors: 2,
-            ..Default::default()
+            ..selector_config()
         });
         let result = compressor.compress(&content, "", 1.0);
         assert!(result.compressed.contains("error: failure number 0"));
@@ -783,7 +806,7 @@ mod tests {
         let content = lines.join("\n");
         let compressor = LogCompressor::new(LogCompressorConfig {
             max_total_lines: 10,
-            ..Default::default()
+            ..selector_config()
         });
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.compressed_line_count, 11);
@@ -827,7 +850,7 @@ mod tests {
             "Finished dev profile fast",
         ]
         .join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.compressed, content);
         assert_eq!(result.compression_ratio, 1.0);
@@ -844,7 +867,7 @@ mod tests {
             "Test Suites: 1 failed, 1 total",
         ]
         .join("\n");
-        let compressor = LogCompressor::default();
+        let compressor = LogCompressor::new(selector_config());
         let result = compressor.compress(&content, "", 1.0);
         assert_eq!(result.format_detected, LogFormat::Jest);
         assert!(result.compressed.contains("renders the button"));
@@ -891,7 +914,7 @@ mod tests {
             error_context_lines: 0,
             keep_last_error: false,
             max_warnings: 1,
-            ..Default::default()
+            ..selector_config()
         });
         let result = compressor.compress(&content, "", 1.0);
         let marker = result
@@ -910,7 +933,7 @@ mod tests {
         let mut lines: Vec<String> = (0..20).map(|i| format!("plain debug detail {i}")).collect();
         lines.push("error: retained anchor".to_string());
         let content = lines.join("\n");
-        let result = LogCompressor::default().compress(&content, "", 1.0);
+        let result = LogCompressor::new(selector_config()).compress(&content, "", 1.0);
         assert!(result.compressed.contains("[20 lines omitted]"));
     }
 

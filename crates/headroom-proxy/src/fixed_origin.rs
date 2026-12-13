@@ -1,5 +1,11 @@
 //! Dedicated fixed-origin profile. No provider routing, credential
 //! discovery, request rewriting, CCR or fallback to a public API.
+#[path = "fixed_observability.rs"]
+mod fixed_observability;
+#[path = "fixed_rollout.rs"]
+mod fixed_rollout;
+use fixed_observability::Observability;
+
 use super::{
     build_upstream_response, error_response, json_response, metrics_endpoint, security_middleware,
     websocket, HeaderMap, Method, ProxyConfig, ProxyState, Request, Response, SharedState,
@@ -16,6 +22,10 @@ use std::time::Duration;
 
 pub struct FixedOrigin {
     pub listen: SocketAddr,
+    pub stats: bool,
+    pub stats_path: Option<std::path::PathBuf>,
+    pub enable_conversations_passthrough: bool,
+    pub log_level: String,
     pub metrics_require_loopback: bool,
     pub enable_responses_streaming: bool,
     pub upstream: String,
@@ -43,6 +53,20 @@ impl FixedOrigin {
     /// No non-loopback bind or ambient system proxy. The configured URL
     /// is the only possible destination for this listener.
     pub async fn run<F>(self, shutdown: F) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let requested = self.enable_responses_streaming;
+        self.run_with_response_request(shutdown, requested).await
+    }
+
+    /// Keep the CLI's pre-veto request for the local rollout snapshot.
+    /// Only the resolved listener setting controls stream observation.
+    pub async fn run_with_response_request<F>(
+        self,
+        shutdown: F,
+        requested: bool,
+    ) -> std::io::Result<()>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -114,21 +138,50 @@ impl FixedOrigin {
             enable_responses_streaming: self.enable_responses_streaming,
             listen,
         };
-        let app = Router::new()
+        let obs = Observability::new(
+            self.stats,
+            self.stats_path,
+            self.enable_conversations_passthrough,
+            &self.log_level,
+        )?;
+        let mut app = Router::new()
             .route("/healthz", get(healthz))
             .route("/livez", get(healthz))
             .route("/readyz", get(healthz))
             .route("/healthz/upstream", get(healthz_upstream))
             .route("/metrics", get(metrics_endpoint))
+            .route(
+                "/rollout/status",
+                fixed_rollout::route(
+                    requested || self.enable_responses_streaming,
+                    self.enable_responses_streaming,
+                ),
+            )
             .route("/v1/chat/completions", axum::routing::post(forward))
             .route("/v1/responses", axum::routing::post(forward))
-            .fallback(any(forward))
+            .fallback(any(forward));
+        if self.enable_conversations_passthrough {
+            use axum::routing::post;
+            app = app
+                .route("/v1/conversations", post(forward))
+                .route(
+                    "/v1/conversations/{id}",
+                    get(forward).post(forward).delete(forward),
+                )
+                .route("/v1/conversations/{id}/items", post(forward).get(forward))
+                .route(
+                    "/v1/conversations/{id}/items/{item}",
+                    get(forward).delete(forward),
+                );
+        }
+        let app = obs
+            .wrap(app)
             .layer(middleware::from_fn(security_middleware))
             .layer(middleware::from_fn(local_only))
             .layer(Extension(target))
             .layer(Extension(ws))
             .with_state(state);
-        eprintln!("headroom-proxy listening on http://{listen} (fixed origin)");
+        obs.announce(listen);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let server = axum::serve(
             listener,
@@ -139,7 +192,7 @@ impl FixedOrigin {
         });
         let task = std::future::IntoFuture::into_future(server);
         tokio::pin!(task);
-        tokio::select! {
+        let result = tokio::select! {
             result=&mut task => result,
             _=shutdown => {
                 let _ = stop_tx.send(());
@@ -148,7 +201,9 @@ impl FixedOrigin {
                     Err(_)=>Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"graceful shutdown timed out")),
                 }
             }
-        }
+        };
+        obs.flush();
+        result
     }
 }
 

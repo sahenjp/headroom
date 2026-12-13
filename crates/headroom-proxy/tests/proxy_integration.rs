@@ -679,6 +679,52 @@ async fn release_046_observes_cr_only_sse_without_changing_bytes() {
 }
 
 #[tokio::test]
+async fn release_046_default_gateway_preserves_short_logs_and_diffs_without_a_store() {
+    let _env = isolated_proxy_env().await;
+    let mut state = test_state("http://127.0.0.1:9");
+    let setup = Arc::get_mut(&mut state).unwrap();
+    setup.store = None;
+    setup.cache_mode = false;
+    let app = build_router(state);
+    let log = format!(
+        "{}Finished archive review",
+        "INFO package installation progress and routing detail\n".repeat(48)
+    );
+    let diff = format!(
+        "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,44 +1,44 @@\n{}-old\n+new",
+        " original contract details for the next review\n".repeat(43)
+    );
+    for raw in [log, diff] {
+        assert_eq!(raw.split('\n').count(), 49);
+        let body = serde_json::json!({"mode":"default","messages":[
+            {"role":"assistant","tool_calls":[{"type":"function","id":"x","function":{"name":"custom_tool","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"x","content":raw},
+            {"role":"assistant","content":"ok"}, {"role":"user","content":"next"},
+            {"role":"assistant","content":"ok"}, {"role":"user","content":"again"}
+        ]});
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/compress")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16_384)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["messages"], body["messages"]);
+        assert_eq!(result["tokens_saved"], 0);
+        assert_eq!(result["transforms"], serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
 async fn release_046_lossless_gateway_never_strips_fallback_data() {
     let _env = isolated_proxy_env().await;
     let app = build_router(test_state("http://127.0.0.1:9"));

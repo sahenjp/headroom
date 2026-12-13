@@ -592,3 +592,7 @@ async fn proxy_never_returns_partial_failed_or_credential_bearing_sse() {
         assert!(mock.requests.try_recv().is_err());
     }
 }
+
+#[cfg(unix)]
+#[path = "responses_live_tests.rs"]
+mod live;
