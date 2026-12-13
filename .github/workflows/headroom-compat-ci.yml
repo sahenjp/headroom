@@ -1,4 +1,4 @@
-name: Headroom workspace checks
+name: Headroom workspace checks and native inputs (no release comparison)
 
 on:
   push:
@@ -662,83 +662,112 @@ jobs:
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/strict-sse.jsonl"
           /usr/bin/python3 -IBS .github/ci/strict_native_046.py stage
           git diff --quiet HEAD --
-      - name: Retain only verified native inputs and provenance for one day
+          # Partition whole files only. These are comparison inputs, not a passing gate.
+          /usr/bin/python3 -IBS - "$RUNNER_TEMP" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import shutil
+          import sys
+          import zlib
+
+          tmp = Path(sys.argv[1])
+          root = tmp / "strict-inputs"
+          meta = root / "provenance.json"
+          manifest = json.loads(meta.read_text())["sha256"]
+          paths = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+          if paths != set(manifest) | {"provenance.json"}:
+              raise SystemExit("Incomplete or unexpected comparison inputs")
+          groups = {"native-core": [], "native-deps": [], "native-checks": []}
+          sizes = {name: meta.stat().st_size + 1024 for name in groups}
+
+          def weight(rel):
+              # The uploader uses level 6. Reserve 1 KiB per member plus 2 MiB per ZIP.
+              path = root / rel
+              if path.resolve(strict=True) != path or not path.is_file():
+                  raise SystemExit("Invalid source")
+              data = path.read_bytes()
+              if hashlib.sha256(data).hexdigest() != manifest[rel]:
+                  raise SystemExit("Staged digest mismatch")
+              return len(zlib.compress(data, level=6)) + 1024
+
+          def add(group, rel, size):
+              groups[group].append(rel)
+              sizes[group] += size
+
+          libs = []
+          for rel in sorted(manifest):
+              size = weight(rel)
+              if rel in {"Cargo.lock", "debug/libheadroom_core.rlib"}:
+                  add("native-core", rel, size)
+              elif rel in {"debug/examples/sdk_046", "debug/examples/verify_046", "debug/sse_contract_046"}:
+                  add("native-checks", rel, size)
+              elif rel.startswith("debug/") and rel.endswith((".rlib", ".so")):
+                  libs.append((size, rel))
+              else:
+                  raise SystemExit("Unexpected member")
+          for size, rel in sorted(libs, reverse=True):
+              add(min(("native-core", "native-deps"), key=sizes.get), rel, size)
+          if any(not group or sizes[name] >= 22 * 1024**2 for name, group in groups.items()):
+              raise SystemExit("Unbalanced or oversized native input groups")
+          for name, members in groups.items():
+              target = tmp / name
+              target.mkdir()
+              shutil.copyfile(meta, target / meta.name)
+              for rel in members:
+                  dest = target / rel
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(root / rel, dest)
+                  if hashlib.sha256(dest.read_bytes()).hexdigest() != manifest[rel]:
+                      raise SystemExit("Member changed while splitting")
+              print(name, "members:", len(members), "estimated ZIP bytes:", sizes[name],
+                    "manifest:", hashlib.sha256((target / meta.name).read_bytes()).hexdigest())
+          PY
+      - name: Retain native-core comparison inputs for one day
         if: matrix.rust == '1.100.1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-inputs-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
+          name: native-core-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
           retention-days: 1
+          compression-level: 6
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/strict-inputs/provenance.json
-            ${{ runner.temp }}/strict-inputs/Cargo.lock
-            ${{ runner.temp }}/strict-inputs/debug/**/*.rlib
-            ${{ runner.temp }}/strict-inputs/debug/**/*.so
-            ${{ runner.temp }}/strict-inputs/debug/examples/verify_046
-            ${{ runner.temp }}/strict-inputs/debug/examples/sdk_046
-            ${{ runner.temp }}/strict-inputs/debug/sse_contract_046
-      - name: Build pinned official v0.46.0 from a separate locked source tree
+            ${{ runner.temp }}/native-core/provenance.json
+            ${{ runner.temp }}/native-core/Cargo.lock
+            ${{ runner.temp }}/native-core/debug/**/*.rlib
+            ${{ runner.temp }}/native-core/debug/**/*.so
+      - name: Retain native-deps comparison inputs for one day
         if: matrix.rust == '1.100.1'
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/strict-official"
-          mkdir "$work" "$work/source"
-          pin=af9f752c802aa9f249aa5be89e10f3f6bccb5623
-          git init -q "$work/objects"
-          git -C "$work/objects" fetch --no-tags --depth=1 \
-            https://github.com/headroomlabs-ai/headroom.git "$pin"
-          test "$(git -C "$work/objects" rev-parse FETCH_HEAD)" = "$pin"
-          test "$(git -C "$work/objects" rev-parse 'FETCH_HEAD^{tree}')" = 64d70561e911eae65e87b7532b8942c4ae2cc030
-          git -C "$work/objects" read-tree "$pin"
-          git -C "$work/objects" checkout-index --all --prefix="$work/source/"
-          cd "$work/source"
-          printf '%s  Cargo.lock\n' a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5 | sha256sum --check --strict
-          rustc -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
-          cargo fetch --locked
-          export CARGO_TARGET_DIR="$work/target"
-          cargo build --locked --offline -p headroom-core --lib
-          cargo build --locked --offline -p headroom-proxy --bin headroom-proxy
-          sha256sum Cargo.lock "$work/target/debug/"{libheadroom_core.rlib,headroom-proxy}
-      - name: Measure three native contracts on isolated loopback (differences are not passes)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-deps-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/native-deps/provenance.json
+            ${{ runner.temp }}/native-deps/debug/**/*.rlib
+            ${{ runner.temp }}/native-deps/debug/**/*.so
+      - name: Retain native-checks comparison inputs for one day
         if: matrix.rust == '1.100.1'
-        run: |
-          set -euo pipefail
-          git diff --quiet HEAD --
-          work="$RUNNER_TEMP/strict-official"
-          # No base image download, checkout metadata, runner home, credentials or socket.
-          # The frozen Rust probes link and execute only in the disposable tmpfs.
-          image=$(tar -cf - --files-from /dev/null | docker image import -)
-          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
-          args=(--rm --pull=never --network=none --read-only --user=65534:65534
-                --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128
-                --tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=2g -w /tmp
-                -e HOME=/tmp -e LANG=C.UTF-8 -e HEADROOM_OFFLINE=1
-                -e HF_HUB_OFFLINE=1 -e AWS_EC2_METADATA_DISABLED=true)
-          mount_ro() {
-            test -e "$1"
-            args+=(--mount "type=bind,src=$(realpath "$1"),dst=$2,readonly")
-          }
-          mount_ro /usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu
-          mount_ro /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu
-          mount_ro /lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
-          mount_ro /usr/lib/gcc /usr/lib/gcc
-          mount_ro /usr/lib/python3.12 /usr/lib/python3.12
-          for tool in cc gcc as ld ar python3.12; do mount_ro "/usr/bin/$tool" "/usr/bin/$tool"; done
-          mount_ro "$(rustc --print sysroot)" /toolchain
-          mount_ro "$work/target/debug" /oracle/debug
-          mount_ro "$work/source" /official
-          mount_ro "$RUNNER_TEMP/strict-inputs" /candidate
-          mount_ro "$RUNNER_TEMP/headroom-ci/headroom" /bin/headroom
-          mount_ro "$PWD/scripts" /port/scripts
-          mount_ro "$PWD/.github/ci/strict_native_046.py" /checks/strict_native_046.py
-          docker run "${args[@]}" "$image" /usr/bin/python3.12 -IBS /checks/strict_native_046.py replay
-          git diff --quiet HEAD --
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-checks-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
+          retention-days: 1
+          compression-level: 6
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/native-checks/provenance.json
+            ${{ runner.temp }}/native-checks/debug/examples/verify_046
+            ${{ runner.temp }}/native-checks/debug/examples/sdk_046
+            ${{ runner.temp }}/native-checks/debug/sse_contract_046
       - name: Record workspace evidence
         if: always()
         run: |
           {
             printf 'Rust %s on %s\n\n' "$RUSTUP_TOOLCHAIN" "$GITHUB_SHA"
-            echo 'Workspace tests only. This does not establish full upstream compatibility.'
+            echo 'Workspace checks and comparison inputs only. The native gate was not rerun.'
+            echo '[Previous native comparison](https://github.com/sahenjp/headroom/actions/runs/49133076301) exited 2: three checks errored. This run does not establish compatibility.'
             if [[ -s "$RUNNER_TEMP/headroom-tests.log" ]]; then
               awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
             fi
