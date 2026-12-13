@@ -45,6 +45,7 @@ jobs:
           test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-tree -r --name-only HEAD -- .github)" = "$(printf '%s\n' \
+            .github/ci/strict_native_046.py \
             .github/ci/text_crusher_bridge_046.rs \
             .github/ci/verify_bedrock_startup.py \
             .github/ci/verify_mcp_retrieve.py \
@@ -57,6 +58,7 @@ jobs:
           sha256sum --check --strict <<'SHA256'
           4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
+          8d5559b275f5388617112e6448f05674fc956bf909df941e569ea1f48fd72d0d  .github/ci/strict_native_046.py
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
           c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
@@ -645,6 +647,92 @@ jobs:
             ${{ runner.temp }}/headroom-ci/headroom
             ${{ runner.temp }}/headroom-ci/headroom-proxy
             ${{ runner.temp }}/headroom-ci/fingerprint.txt
+      - name: Stage bounded native comparison inputs from fresh Cargo artifacts
+        if: matrix.rust == '1.100.1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          git diff --quiet HEAD --
+          test ! -e "$RUNNER_TEMP/strict-core"
+          cargo build --locked --offline -p headroom-core --lib \
+            --target-dir "$RUNNER_TEMP/strict-core" --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/strict-core.jsonl"
+          cargo test --locked --offline -p headroom-proxy --test sse_contract_046 --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/strict-sse.jsonl"
+          /usr/bin/python3 -IBS .github/ci/strict_native_046.py stage
+          git diff --quiet HEAD --
+      - name: Retain only verified native inputs and provenance for one day
+        if: matrix.rust == '1.100.1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-inputs-${{ github.sha }}-rust-${{ matrix.rust }}-attempt-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/strict-inputs/provenance.json
+            ${{ runner.temp }}/strict-inputs/Cargo.lock
+            ${{ runner.temp }}/strict-inputs/debug/**/*.rlib
+            ${{ runner.temp }}/strict-inputs/debug/**/*.so
+            ${{ runner.temp }}/strict-inputs/debug/examples/verify_046
+            ${{ runner.temp }}/strict-inputs/debug/examples/sdk_046
+            ${{ runner.temp }}/strict-inputs/debug/sse_contract_046
+      - name: Build pinned official v0.46.0 from a separate locked source tree
+        if: matrix.rust == '1.100.1'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/strict-official"
+          mkdir "$work" "$work/source"
+          pin=af9f752c802aa9f249aa5be89e10f3f6bccb5623
+          git init -q "$work/objects"
+          git -C "$work/objects" fetch --no-tags --depth=1 \
+            https://github.com/headroomlabs-ai/headroom.git "$pin"
+          test "$(git -C "$work/objects" rev-parse FETCH_HEAD)" = "$pin"
+          test "$(git -C "$work/objects" rev-parse 'FETCH_HEAD^{tree}')" = 64d70561e911eae65e87b7532b8942c4ae2cc030
+          git -C "$work/objects" read-tree "$pin"
+          git -C "$work/objects" checkout-index --all --prefix="$work/source/"
+          cd "$work/source"
+          printf '%s  Cargo.lock\n' a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5 | sha256sum --check --strict
+          rustc -Vv | grep -Fx "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+          cargo fetch --locked
+          export CARGO_TARGET_DIR="$work/target"
+          cargo build --locked --offline -p headroom-core --lib
+          cargo build --locked --offline -p headroom-proxy --bin headroom-proxy
+          sha256sum Cargo.lock "$work/target/debug/"{libheadroom_core.rlib,headroom-proxy}
+      - name: Measure three native contracts on isolated loopback (differences are not passes)
+        if: matrix.rust == '1.100.1'
+        run: |
+          set -euo pipefail
+          git diff --quiet HEAD --
+          work="$RUNNER_TEMP/strict-official"
+          # No base image download, checkout metadata, runner home, credentials or socket.
+          # The frozen Rust probes link and execute only in the disposable tmpfs.
+          image=$(tar -cf - --files-from /dev/null | docker image import -)
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          args=(--rm --pull=never --network=none --read-only --user=65534:65534
+                --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=128
+                --tmpfs=/tmp:rw,nosuid,nodev,exec,mode=1777,size=2g -w /tmp
+                -e HOME=/tmp -e LANG=C.UTF-8 -e HEADROOM_OFFLINE=1
+                -e HF_HUB_OFFLINE=1 -e AWS_EC2_METADATA_DISABLED=true)
+          mount_ro() {
+            test -e "$1"
+            args+=(--mount "type=bind,src=$(realpath "$1"),dst=$2,readonly")
+          }
+          mount_ro /usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu
+          mount_ro /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu
+          mount_ro /lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
+          mount_ro /usr/lib/gcc /usr/lib/gcc
+          mount_ro /usr/lib/python3.12 /usr/lib/python3.12
+          for tool in cc gcc as ld ar python3.12; do mount_ro "/usr/bin/$tool" "/usr/bin/$tool"; done
+          mount_ro "$(rustc --print sysroot)" /toolchain
+          mount_ro "$work/target/debug" /oracle/debug
+          mount_ro "$work/source" /official
+          mount_ro "$RUNNER_TEMP/strict-inputs" /candidate
+          mount_ro "$RUNNER_TEMP/headroom-ci/headroom" /bin/headroom
+          mount_ro "$PWD/scripts" /port/scripts
+          mount_ro "$PWD/.github/ci/strict_native_046.py" /checks/strict_native_046.py
+          docker run "${args[@]}" "$image" /usr/bin/python3.12 -IBS /checks/strict_native_046.py replay
+          git diff --quiet HEAD --
       - name: Record workspace evidence
         if: always()
         run: |
