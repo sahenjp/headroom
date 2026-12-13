@@ -1,6 +1,7 @@
 """Build a disposable, allowlisted MCP client image without installing SDK code on the runner."""
 from pathlib import Path
-from hashlib import sha256
+from hashlib import md5, sha256
+import tempfile
 import importlib.util, io, re, runpy, subprocess, sys, tarfile
 
 FILES = {
@@ -19,6 +20,85 @@ def require(ok):
         raise ValueError()
 def pinned(path,h):
     require(path.resolve(strict=True) == path and path.is_file() and sha256(path.read_bytes()).hexdigest()==h)
+
+def inspect_elf(path, env):
+    # Parse dynamic entries only. Never load a wheel extension on the runner.
+    result = subprocess.run(["/usr/bin/readelf","-dW",str(path)],env=env,capture_output=True,
+                            text=True,timeout=8,check=True)
+    text = result.stdout
+    require(not result.stderr and len(text) <= 32768)
+    require(not re.search(r"\((RPATH|RUNPATH|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\)",text))
+    deps = re.findall(r"\(NEEDED\)[^\n]*\[([A-Za-z0-9_.+-]+)\]",text)
+    require(0 < len(set(deps)) == len(deps) == text.count("(NEEDED)"))
+    return set(deps), re.findall(r"\(SONAME\)[^\n]*\[([A-Za-z0-9_.+-]+)\]",text)
+
+def wheel_closure(work, tree, files, env):
+    global stage
+    stage = "wheel_elf"
+    base = {"libc.so.6","libgcc_s.so.1","ld-linux-x86-64.so.2"}
+    compat = {"librt.so.1","libpthread.so.0","libdl.so.2"}
+    allowed = base | compat | {"libm.so.6"}
+    pyd = "pydantic_core/_pydantic_core.cpython-312-x86_64-linux-gnu.so"
+    rpds = "rpds/rpds.cpython-312-x86_64-linux-gnu.so"
+    known = {
+        pyd: ("b1fc1ac97456fe84e3ef939099c6a6a622a23e5fbf77a439c96390a9774f725b",base | compat),
+        rpds: ("627491614eecdb6d41f8d569d20e60545d4b3c5cd59e4ccadc275a940df73336",base | {"libpthread.so.0"}),
+    }
+    # All bytes were already checked against the pinned wheel SHA-256 and its RECORD.
+    extensions = {p for p,b in tree.items() if b.startswith(b"\x7fELF") or p.endswith(".so")}
+    require(extensions == {pyd,rpds,"_cffi_backend.cpython-312-x86_64-linux-gnu.so",
+                           "cryptography/hazmat/bindings/_rust.abi3.so"})
+    needs = set()
+    with tempfile.TemporaryDirectory(dir=work) as scratch:
+        for index,key in enumerate(sorted(extensions)):
+            data = tree[key]
+            require(data.startswith(b"\x7fELF") and len(data) <= 32 * 1024**2)
+            probe = Path(scratch) / str(index)
+            with probe.open("xb") as fp:
+                fp.write(data)
+            probe.chmod(0o400)
+            pinned(probe,sha256(data).hexdigest())
+            deps, _ = inspect_elf(probe,env)
+            require(deps <= allowed)
+            if key in known:
+                digest, expected = known[key]
+                require(sha256(data).hexdigest() == digest and deps == expected)
+            needs.update(deps)
+    def present(name):
+        roots = ("lib/x86_64-linux-gnu/","usr/lib/x86_64-linux-gnu/")
+        if name == "ld-linux-x86-64.so.2":
+            roots += ("lib64/","usr/lib64/")
+        return any(prefix+name in files for prefix in roots)
+    missing = {name for name in needs if not present(name)}
+    require(missing <= compat)
+    print("SDK wheel ELF:",len(extensions),"needed:",len(needs),"absent:",len(missing),flush=True)
+    if not missing:
+        return {}
+    stage = "libc_provenance"
+    def package(*args):
+        return subprocess.run(["/usr/bin/dpkg-query",*args],env=env,timeout=8,text=True,
+                              capture_output=True,check=True).stdout
+    require(package("-W","-f=${Status}","libc6:amd64") == "install ok installed")
+    inventory = package("--control-show","libc6:amd64","md5sums").splitlines()
+    added = {}
+    for name in sorted(missing):
+        dest = "lib/x86_64-linux-gnu/" + name
+        host = Path("/usr") / dest
+        require(host.resolve(strict=True)==host and host.is_file())
+        stat = host.stat()
+        require(stat.st_uid == 0 and not stat.st_mode & 0o022 and 0 < stat.st_size < 1024**2)
+        # The installed package's inventory checksum is an extra consistency check.
+        checksum, = [line.split("  ",1)[0] for line in inventory
+                     if line.endswith(("  "+dest,"  usr/"+dest))]
+        data = host.read_bytes()
+        require(md5(data,usedforsecurity=False).hexdigest()==checksum)
+        require(inspect_elf(host,env) == ({"libc.so.6"},[name]))
+        require(not present(name) and dest not in files)
+        files[dest] = host
+        added[dest] = sha256(data).hexdigest()
+        print("SDK libc6 compatibility object:",name,flush=True)
+    require(all(present(name) for name in needs))
+    return added
 
 def main():
     global stage, preparer
@@ -64,6 +144,8 @@ def main():
     require(python == "/usr/bin/python3.12")
     files = {k:v for k,v in inputs.items() if k.startswith(("usr/","lib/","lib64/"))}
     shared["collect"](client, "bin/headroom", files, env)
+    additions = wheel_closure(work,tree,files,env)
+    stage = "pack"
     files["checks/mcp_sdk_230.lock"] = root/"mcp_sdk_230.lock"
     files["checks/trial.py"] = root/"verify_mcp_sdk_230.py"
     archive = work/"runtime.tar"
@@ -79,8 +161,13 @@ def main():
             info.uid = info.gid = info.mtime = 0
             info.uname = info.gname = ""
             info.mode = 0o555
-            with path.open("rb") as fp:
-                tar.addfile(info,fp)
+            if name in additions:
+                data = path.read_bytes()
+                require(sha256(data).hexdigest() == additions[name] and len(data) == info.size)
+                tar.addfile(info,io.BytesIO(data))
+            else:
+                with path.open("rb") as fp:
+                    tar.addfile(info,fp)
         for name,data in sorted(tree.items()):
             info = tarfile.TarInfo("sdk/"+name)
             info.mode = 0o444

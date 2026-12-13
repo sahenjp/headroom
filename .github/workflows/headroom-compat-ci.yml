@@ -73,7 +73,7 @@ jobs:
           d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d  .github/ci/run_mcp_sdk_230.py
+          071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8  .github/ci/run_mcp_sdk_230.py
           eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
@@ -931,7 +931,7 @@ jobs:
           d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d  .github/ci/run_mcp_sdk_230.py
+          071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8  .github/ci/run_mcp_sdk_230.py
           eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
           SHA256
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3.12 -IBS - <<'PY'
@@ -962,7 +962,7 @@ jobs:
           setup="$RUNNER_TEMP/mcp-sdk-230"
           printf '%s  %s\n' 70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a \
             "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict --status
-          printf '%s  %s\n' be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d \
+          printf '%s  %s\n' 071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8 \
             .github/ci/run_mcp_sdk_230.py | sha256sum --check --strict --status
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/timeout 440s /usr/bin/python3.12 -IBS .github/ci/run_mcp_sdk_230.py \
