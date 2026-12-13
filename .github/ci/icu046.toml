@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "cjk046-proof"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+autobins = false
+license = "Apache-2.0"
+
+[features]
+reference-unicode18 = []
+
+[lib]
+name = "cjk046"
+path = "engine/lib.rs"
+
+[[bin]]
+name = "proof"
+path = "proof.rs"
+
+[dependencies]
+idna = "=1.1.0"
+regex = "=1.13.1"
+icu_segmenter = { version = "=2.2.0", path = "../icu/icu_segmenter", default-features = false, features = ["compiled_data"] }

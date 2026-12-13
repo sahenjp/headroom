@@ -46,12 +46,15 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-tree -r --name-only HEAD -- .github)" = "$(printf '%s\n' \
             .github/ci/check_mcp_sdk_230.py \
+            .github/ci/icu046.rs \
+            .github/ci/icu046.toml \
             .github/ci/mcp_sdk_230.lock \
             .github/ci/prepare_mcp_sdk_230.py \
             .github/ci/run_mcp_sdk_230.py \
             .github/ci/strict_native_046.py \
             .github/ci/text_crusher_bridge_046.rs \
             .github/ci/verify_bedrock_startup.py \
+            .github/ci/verify_icu046.py \
             .github/ci/verify_mcp_retrieve.py \
             .github/ci/verify_mcp_sdk_230.py \
             .github/ci/verify_pricing_046.py \
@@ -75,6 +78,9 @@ jobs:
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
           071add9278a0c90fa633ca51aa6f3f574fb0d9f36a0744438069f6654ca4b2f8  .github/ci/run_mcp_sdk_230.py
           eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
+          078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91  .github/ci/icu046.rs
+          6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9  .github/ci/icu046.toml
+          5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b  .github/ci/verify_icu046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -967,6 +973,28 @@ jobs:
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/timeout 440s /usr/bin/python3.12 -IBS .github/ci/run_mcp_sdk_230.py \
             "$setup" "$setup/uv.lock" "$GITHUB_SHA" "$FINGERPRINT"
+          git diff --quiet HEAD --
+      - name: Test isolated ICU 2.2 plus IDNA co-linkage with both pinned toolchains
+        if: matrix.rust == '1.89.0'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:adapters/text-crusher-046/src)" = 23648507c168c2b6d034d9f5fe6fe7dc99f2b5f8
+          git diff --quiet HEAD --
+          sha256sum --check --strict --status <<'SHA256'
+          078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91  .github/ci/icu046.rs
+          6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9  .github/ci/icu046.toml
+          5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b  .github/ci/verify_icu046.py
+          SHA256
+          # Both compilers and both locked registry sets were fetched during earlier checks.
+          work="$(mktemp -d "$RUNNER_TEMP/icu046.XXXXXXXX")"
+          cache="$(realpath -e "${CARGO_HOME:-$HOME/.cargo}/registry/cache/index.crates.io-1949cf8c6b5b557f")"
+          old="$(dirname "$(realpath -e "$(rustup which --toolchain 1.89.0 rustc)")")"
+          new="$(dirname "$(realpath -e "$(rustup which --toolchain 1.100.1 rustc)")")"
+          env -i HOME="$work" PATH=/usr/bin:/bin LANG=C \
+            /usr/bin/timeout 1200s /usr/bin/python3.12 -IBS .github/ci/verify_icu046.py \
+            "$work" "$cache" "$old" "$new"
           git diff --quiet HEAD --
       - name: Record workspace evidence
         if: always()
