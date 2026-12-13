@@ -70,11 +70,11 @@ jobs:
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
           4c73affb009470ff70e85ba425d87a14bb70eed21830c4084237caf83ee97106  .github/ci/verify_pricing_046.py
-          12098bfbfac5c5c22a51c620e562854bfe3a55be218684555a83881eac386536  .github/ci/check_mcp_sdk_230.py
+          d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          8916d1b7401ddd706012d827d8045becd7bdd6cef3d754d6bfd5db06a4b6eb85  .github/ci/run_mcp_sdk_230.py
-          ae4e78ebd48273118d714f7add2040e004077b7bd1a9abe8da34b98b43b74495  .github/ci/verify_mcp_sdk_230.py
+          be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d  .github/ci/run_mcp_sdk_230.py
+          eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -928,11 +928,11 @@ jobs:
           git diff --quiet HEAD --
           setup="$RUNNER_TEMP/mcp-sdk-230"
           sha256sum --check --strict --status <<'SHA256'
-          12098bfbfac5c5c22a51c620e562854bfe3a55be218684555a83881eac386536  .github/ci/check_mcp_sdk_230.py
+          d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9  .github/ci/check_mcp_sdk_230.py
           a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2  .github/ci/mcp_sdk_230.lock
           c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03  .github/ci/prepare_mcp_sdk_230.py
-          8916d1b7401ddd706012d827d8045becd7bdd6cef3d754d6bfd5db06a4b6eb85  .github/ci/run_mcp_sdk_230.py
-          ae4e78ebd48273118d714f7add2040e004077b7bd1a9abe8da34b98b43b74495  .github/ci/verify_mcp_sdk_230.py
+          be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d  .github/ci/run_mcp_sdk_230.py
+          eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78  .github/ci/verify_mcp_sdk_230.py
           SHA256
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3.12 -IBS - <<'PY'
           from pathlib import Path
@@ -962,7 +962,7 @@ jobs:
           setup="$RUNNER_TEMP/mcp-sdk-230"
           printf '%s  %s\n' 70a6f6306de410fb9150bded1234c7ac9565d0414dab69715accae4ce645131a \
             "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict --status
-          printf '%s  %s\n' 8916d1b7401ddd706012d827d8045becd7bdd6cef3d754d6bfd5db06a4b6eb85 \
+          printf '%s  %s\n' be9fa28625f8dd11e94c7a461dd711a88571fa9692957a01d7f7b37ade618f9d \
             .github/ci/run_mcp_sdk_230.py | sha256sum --check --strict --status
           env -i HOME="$setup" PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/bin/timeout 440s /usr/bin/python3.12 -IBS .github/ci/run_mcp_sdk_230.py \

@@ -20,6 +20,7 @@ PEERS = (
          original_item_count=None, compressed_item_count=None, tool_name=None, retrieval_count=1),
 )
 phase = "setup"
+category = "platform"
 def require(value):
     if not value:
         raise ValueError("fixture check")
@@ -31,17 +32,23 @@ def normalized(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 def prepare():
-    global phase
+    global phase, category
     require(sys.version_info[:2] == (3, 12) and sys.flags.isolated and sys.flags.no_site)
     require(sys.implementation.name == "cpython")
     require(sys.platform == "linux" and os.uname().machine == "x86_64")
+    category = "loopback"
     require({s for _,s in socket.if_nameindex()} == {"lo"})
+    category = "runtime_pin"
     require(not BIN.is_symlink() and digest(BIN) == EXE and digest(LOCK) == LOCK_SHA)
     phase = "packages"
+    category = "lock"
     pins = dict(line.split(" ", 1)[0].split("==") for line in LOCK.read_text().splitlines())
+    category = "inventory"
     dists = list(metadata.distributions(path=[str(SDK)]))
     require(len(dists) == len(pins) == 28)
+    category = "versions"
     require({normalized(d.name): d.version for d in dists} == pins)
+    category = "records"
     records = {}
     for d in dists:
         if normalized(d.name) not in ("mcp", "mcp-types"):
@@ -63,8 +70,10 @@ def prepare():
             count += 1
         require(count > 0)
     require(set(records) == {"mcp", "mcp-types"})
+    category = "sdk_import"
     sys.path.insert(0, str(SDK))
     import mcp, mcp_types
+    category = "module_origin"
     for module in (mcp, mcp_types):
         require(Path(module.__file__).resolve().is_relative_to(SDK))
     return mcp, records
@@ -245,6 +254,12 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception:
-        print(canonical(dict(status="setup_error",phase=phase)))
+    except Exception as exc:
+        if category == "sdk_import":
+            category = {
+                ModuleNotFoundError:"missing_module", ImportError:"import_error",
+                FileNotFoundError:"missing_file", PermissionError:"permission",
+                KeyError:"key_error", ValueError:"value_error", OSError:"os_error",
+            }.get(type(exc), "sdk_import")
+        print(canonical(dict(status="setup_error",phase=phase,category=category)))
         sys.exit(2)

@@ -7,6 +7,19 @@ def clean():
     out = sys.stdin.buffer.read(8193)
     verify(len(out) <= 8192)
     data = json.loads(out)
+    if type(data) is dict and data.get("status") == "setup_error":
+        reasons = {
+            "setup": {"platform","loopback","runtime_pin"},
+            "packages": {"lock","inventory","versions","records","sdk_import","module_origin",
+                         "missing_module","import_error","missing_file","permission",
+                         "key_error","value_error","os_error"},
+        }
+        verify(set(data) == {"status","phase","category"})
+        phase, category = data["phase"], data["category"]
+        verify(phase in reasons and category in reasons[phase])
+        verify(out == (json.dumps(data,sort_keys=True,separators=(",",":")) + "\n").encode("ascii"))
+        print("SDK fixture setup_error:",phase,category)
+        return 2
     verify(set(data) == {"sdk","binary","records","synthetic","rows"})
     verify(data["sdk"] == "2.3.0" and data["synthetic"] is True)
     verify(data["binary"] == "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10")

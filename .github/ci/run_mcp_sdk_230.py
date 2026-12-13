@@ -5,8 +5,8 @@ import importlib.util, io, re, runpy, subprocess, sys, tarfile
 
 FILES = {
     "mcp_sdk_230.lock": "a580309075b69225abe6ce479096440f11e099ae68b63a7ec80b5d8030d85bd2",
-    "verify_mcp_sdk_230.py": "ae4e78ebd48273118d714f7add2040e004077b7bd1a9abe8da34b98b43b74495",
-    "check_mcp_sdk_230.py": "12098bfbfac5c5c22a51c620e562854bfe3a55be218684555a83881eac386536",
+    "verify_mcp_sdk_230.py": "eda59ce6fd3eae1b5f399dad9270fb558360094429d3b8444f7331bd6145ae78",
+    "check_mcp_sdk_230.py": "d743f289f066d74a0295eb67532277980cef1782c468c75ac10e13a3608c12b9",
     "prepare_mcp_sdk_230.py": "c00e514dd3dd3fd3c8b01663a7fe0891191c3b59f1e87a9632f33635d2280d03",
 }
 CLI = "db0dfa36b8f424325e35dc4b35a5056c044654f9a681ac6a31b2330c53c0ce10"
