@@ -13,6 +13,9 @@ concurrency:
 
 jobs:
   workspace:
+    if: >-
+      ${{ !(github.event.before == 'b6a13e18570bf52f160bba5bb058edd8ec2fb1c9' &&
+            github.event.head_commit.message == 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1349,3 +1352,863 @@ jobs:
               awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  phase-a:
+    name: Rust 1.100.1 / frozen link smoke only (not matrix or parity)
+    if: >-
+      github.event.before == 'b6a13e18570bf52f160bba5bb058edd8ec2fb1c9' &&
+      github.event.head_commit.message == 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Require one exact CI-only child and the reviewed host
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A only 7c4cc479 b6a13e18 b25e44cb'
+          parent=b6a13e18570bf52f160bba5bb058edd8ec2fb1c9
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = 106b3e2c7aec7483ce64d9176bcb56eab61b0808
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 15632ad431a040416d59e4c69d036b27779512d91ebb2ed9340159e653b591f9
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+          mkdir -m 0700 "$RUNNER_TEMP/phase-a"
+          mkdir -m 0700 "$RUNNER_TEMP/phase-a/home" "$RUNNER_TEMP/phase-a/bootstrap"
+          sha256sum "$workflow"
+      - name: Prepare frozen link smoke image.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/image.py" <<'PY'
+          """Package-owned system inputs only. Never read host profiles, site packages or caches."""
+          import hashlib, io, json, os, re, resource, shutil, stat, subprocess, sys, tarfile, tempfile
+          from pathlib import Path as P
+
+          G = 1024**3
+          M = P("/usr/lib/x86_64-linux-gnu")
+          TRIPLE = "x86_64-unknown-linux-gnu"
+          members, records, packages = {}, {}, {}
+          stage = "image"
+          origins = set("""
+          python3.12-minimal python3.12 libpython3.12-stdlib libpython3.12-minimal python3.12-venv
+          openssl libc6 libc6-dev libstdc++6 libgcc-s1 libgcc-13-dev libstdc++-13-dev
+          gcc-13-x86-64-linux-gnu gcc-13 binutils-x86-64-linux-gnu libbinutils libctf0 libsframe1
+          libbz2-1.0 libffi8 libsqlite3-0 libssl3t64 liblzma5 libzstd1 libexpat1 zlib1g libuuid1
+          libtinfo6 libgmp10 libmpfr6 libmpc3 libisl23 libcrypt1 libbsd0 libmd0
+          """.split())
+
+          def status():
+              return stage
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def invoke(*args, limit=20):
+              return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                                    timeout=limit, text=True).stdout.strip()
+
+          def digest(p, alg="sha256"):
+              with p.open("rb") as src:
+                  return hashlib.file_digest(src, alg).hexdigest()
+
+          def encode(v):
+              return json.dumps(v, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+
+          def add(name, src, origin, executable=False):
+              need(re.fullmatch(r"/[a-zA-Z0-9_+./-]+",name) and ".." not in P(name).parts)
+              need(name == str(P(name)) and src == src.resolve(strict=True))
+              st = src.stat()
+              need(stat.S_ISREG(st.st_mode) and st.st_size <= 512*1024**2 and not st.st_mode & 0o6022)
+              need(not executable or st.st_mode & 0o111)
+              row = [name,origin,0o555 if executable else 0o444,st.st_size,digest(src)]
+              need(name not in records or row == records[name])
+              records[name], members[name] = row, src
+
+          def canonical(name):
+              return "/usr" + name if name.startswith(("/lib/", "/lib64/")) else name
+
+          def database(pkg):
+              if pkg not in packages:
+                  need(pkg in origins)
+                  data = invoke("dpkg-query","-W","-f=${db:Status-Abbrev}|${Architecture}|${Version}",pkg)
+                  status, arch, ver = data.split("|")
+                  need(status == "ii " and arch in ("amd64","all") and re.fullmatch(r"[-a-zA-Z0-9+:~.]+",ver))
+                  table = {}
+                  for row in invoke("dpkg-query","--control-show",pkg,"md5sums").splitlines():
+                      md, name = row.split("  ",1)
+                      name = canonical("/"+name)
+                      need(name not in table and re.fullmatch("[a-f0-9]{32}",md))
+                      table[name] = md
+                  packages[pkg] = (pkg + ":" + arch + "=" + ver,table)
+              return packages[pkg]
+
+          def owner(src):
+              key = str(src)
+              for pkg,(label,table) in packages.items():
+                  if key in table:
+                      return pkg
+              paths = [key]
+              if key.startswith("/usr/lib/"):
+                  paths.append(key[4:])
+              for path in paths:
+                  q = subprocess.run(["dpkg-query","-S",path],capture_output=True,text=True,timeout=10)
+                  if q.returncode == 1:
+                      continue
+                  need(q.returncode == 0)
+                  line, = q.stdout.splitlines()
+                  pkg, match = line.split(": ",1)
+                  pkg = pkg.removesuffix(":amd64")
+                  need(match == path and pkg in origins)
+                  return pkg
+              raise ValueError()
+
+          def system(src, dest=None):
+              real = src.resolve(strict=True)
+              need(real.is_relative_to("/usr") and real.stat().st_uid == 0)
+              label, checksums = database(owner(real))
+              need(digest(real,"md5") == checksums[str(real)])
+              if src.is_symlink():
+                  need(src.lstat().st_uid == 0)
+              add(str(dest or src),real,"apt:"+label,bool(real.stat().st_mode & 0o111))
+
+          def python():
+              global stage
+              stage = "python-packages"
+              system(P("/usr/bin/python3.12"))
+              system(P("/usr/bin/openssl"))
+              libs = set("""_asyncio _bisect _blake2 _bz2 _contextvars _csv _ctypes _datetime _decimal _hashlib
+              _heapq _json _lzma _multiprocessing _opcode _pickle _posixshmem _posixsubprocess _queue _random
+              _sha1 _sha2 _sha3 _socket _sqlite3 _ssl _statistics _struct _uuid _zoneinfo array binascii cmath
+              fcntl grp math mmap pyexpat resource select termios unicodedata zlib""".split())
+              for pkg in ("python3.12-minimal","libpython3.12-minimal","libpython3.12-stdlib","python3.12","python3.12-venv"):
+                  if pkg.endswith("-venv") and subprocess.run(["dpkg-query","-W","-f=${db:Status-Abbrev}",pkg],
+                                                              text=True,capture_output=True,timeout=10).stdout != "ii ":
+                      continue
+                  for name in database(pkg)[1]:
+                      if not name.startswith("/usr/lib/python3.12/"):
+                          continue
+                      p = P(name)
+                      rel = name.removeprefix("/usr/lib/python3.12/")
+                      if rel.startswith(("dist-packages/","site-packages/","test/","idlelib/","tkinter/")):
+                          continue
+                      if (p.suffix == ".py" or re.fullmatch("venv/scripts/(common|posix)/[A-Za-z.0-9_-]+",rel)
+                          or (p.parent.name == "lib-dynload" and p.suffix == ".so" and p.name.split(".")[0] in libs)):
+                          system(p)
+
+          def linker():
+              global stage
+              stage = "linker"
+              gcc = P("/usr/bin/cc").resolve(strict=True)
+              need(gcc == P("/usr/bin/x86_64-linux-gnu-gcc-13") and invoke(gcc,"-dumpversion") == "13")
+              for dest in (str(gcc),"/usr/bin/cc","/usr/bin/gcc"):
+                  system(gcc,dest)
+              for name in ("as","ld"):
+                  src = P("/usr/bin") / name
+                  system(src)
+                  system(src,src.resolve(strict=True))
+                  system(src,"/usr/bin/x86_64-linux-gnu-"+name)
+              for item in ("collect2","lto-wrapper"):
+                  p = P(invoke(gcc,"-print-prog-name="+item))
+                  need(p.is_absolute() and p.name == item)
+                  system(p.resolve(strict=True))
+              for item in ("liblto_plugin.so","crtbeginS.o","crtendS.o","crtbegin.o","crtend.o","libgcc.a",
+                           "libgcc_s.so","libgcc_eh.a","crt1.o","crti.o","crtn.o","Scrt1.o","libstdc++.so",
+                           "libc.so","libm.so","libdl.a","librt.a","libutil.a","libpthread.a","libc_nonshared.a"):
+                  file = P(invoke(gcc,"-print-file-name="+item))
+                  need(file.is_absolute() and file.name == item)
+                  system(file,file.parent.resolve(strict=True)/item)
+              for name in ("libgcc_s.so.1","libstdc++.so.6","libm.so.6","libmvec.so.1","libc.so.6",
+                           "ld-linux-x86-64.so.2","libpthread.so.0","libdl.so.2","librt.so.1","libutil.so.1"):
+                  system(M/name)
+              system(M/"ld-linux-x86-64.so.2","/lib64/ld-linux-x86-64.so.2")
+
+          def toolchain(root):
+              global stage
+              stage = "rust-sysroot"
+              need(invoke(root/"bin/rustc","--print","sysroot") == str(root))
+              inventory = set()
+              for pkg in ("rustc","rust-std"):
+                  mf = root/"lib/rustlib"/("manifest-"+pkg+"-"+TRIPLE)
+                  need(mf.resolve(strict=True) == mf)
+                  for line in mf.read_text().splitlines():
+                      prefix,sep,name = line.partition(":")
+                      need(sep and prefix in ("file","dir") and not name.startswith("/") and ".." not in P(name).parts)
+                      if prefix == "file":
+                          inventory.add(name)
+              def allowed(name):
+                  if name in ("bin/rustc","lib/rustlib/"+TRIPLE+"/bin/rust-lld","lib/rustlib/"+TRIPLE+"/bin/gcc-ld/ld.lld"):
+                      return True
+                  return re.fullmatch(r"lib/lib(?:LLVM|rustc_driver)[\w.+-]*",name) or re.fullmatch(
+                      r"lib/rustlib/"+TRIPLE+r"/lib/(?:self-contained/)?[\w.+-]+\.(?:rlib|rmeta|so|a|o)",name)
+              for name in sorted(n for n in inventory if allowed(n)):
+                  src = (root/name).resolve(strict=True)
+                  actual = src.relative_to(root).as_posix()
+                  need(actual in inventory and allowed(actual))
+                  add("/toolchain/"+name,src,"rust:1.100.1",name.startswith("bin/") or "/bin/" in name)
+              for suffix in ("rust-lld","gcc-ld/ld.lld"):
+                  need("/toolchain/lib/rustlib/"+TRIPLE+"/bin/"+suffix in records)
+              need(any(n.endswith(".rlib") and "/libstd-" in n for n in records if n.startswith("/toolchain/")))
+
+          def closure():
+              global stage
+              stage = "elf"
+              remaining = list(members)
+              seen = set()
+              while remaining:
+                  name = remaining.pop()
+                  p = members[name]
+                  if p in seen:
+                      continue
+                  seen.add(p)
+                  with p.open("rb") as f:
+                      magic = f.read(20)
+                  if not magic.startswith(b"\x7fELF"):
+                      continue
+                  need(magic[4:6] == b"\x02\x01" and magic[18:] == b">\x00")
+                  details = invoke("/usr/bin/readelf","-Wd",p)
+                  names = re.findall(r"\(SONAME\).*?\[([^]]+)\]",details)
+                  if names and name.startswith(str(M)+"/") and ".so." in name:
+                      need(names == [P(name).name])
+                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",details)
+                  need(len(libs) == details.count("(NEEDED)"))
+                  for so in libs:
+                      need(re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[\w.-]+)?|ld-linux-x86-64\.so\.2",so))
+                      if "/toolchain/lib/"+so in records or "/toolchain/lib/rustlib/"+TRIPLE+"/lib/"+so in records:
+                          continue
+                      lib = M/so
+                      if str(lib) not in records:
+                          system(lib)
+                          remaining.append(str(lib))
+
+          def cap(size):
+              def bound():
+                  resource.setrlimit(resource.RLIMIT_FSIZE,(size,size))
+              return bound
+
+          def docker(tmp,*args,seconds=6,limit=8192):
+              env = {"PATH":"/usr/bin:/bin","HOME":str(tmp/"home"),"LANG":"C"}
+              with tempfile.TemporaryFile(dir=tmp) as out, tempfile.TemporaryFile(dir=tmp) as err:
+                  r = subprocess.run(["docker",*args],stdin=subprocess.DEVNULL,cwd=tmp,env=env,stdout=out,stderr=err,
+                                     timeout=seconds,preexec_fn=cap(limit))
+                  out.seek(0)
+                  err.seek(0)
+                  r.stdout,r.stderr = out.read(limit+1),err.read(limit+1)
+                  need(len(r.stdout)<limit and len(r.stderr)<limit)
+                  return r
+
+          def create(tmp):
+              global stage
+              stage = "tar"
+              rows = [records[n] for n in sorted(records)]
+              host = [row for row in rows if row[1].startswith(("apt:","rust:"))]
+              manifest = tmp/"inventory.json"
+              manifest.write_bytes(encode(rows))
+              print("host-root",len(host),hashlib.sha256(encode(host)).hexdigest(),
+                    "manifest",len(rows),digest(manifest),flush=True)
+              add("/inventory.json",manifest,"inventory")
+              items = []
+              dirs = {str(d) for name in records for d in P(name).parents if str(d) != "/"}
+              for name in sorted(dirs | records.keys() | {"/lib","/bin"}):
+                  info = tarfile.TarInfo(name[1:])
+                  if name in ("/lib","/bin"):
+                      info.type,info.linkname,info.mode = tarfile.SYMTYPE,"usr"+name,0o777
+                  elif name in dirs:
+                      info.type,info.mode = tarfile.DIRTYPE,0o555
+                  else:
+                      info.mode,info.size = records[name][2:4]
+                  items.append((name,info))
+              fmt = tarfile.GNU_FORMAT
+              count = 1024 + sum(len(t.tobuf(format=fmt))+512*((t.size+511)//512) for _,t in items)
+              count = ((count+10239)//10240)*10240
+              need(count <= 3*G and len(items) <= 6000)
+              drv = docker(tmp,"info","--format","{{.DockerRootDir}}",seconds=15)
+              need(drv.returncode==0 and not drv.stderr and drv.stdout.strip()==b"/var/lib/docker")
+              need(P("/var/lib/docker").stat().st_dev == tmp.stat().st_dev)
+              need(shutil.disk_usage(tmp).free >= 3*count+G)
+              stage = "import"
+              print("image-bytes",count,flush=True)
+              with (tempfile.TemporaryFile(dir=tmp) as out, tempfile.TemporaryFile(dir=tmp) as err,
+                    subprocess.Popen(["docker","image","import","-"],stdin=subprocess.PIPE,stdout=out,
+                                     stderr=err,cwd=tmp,preexec_fn=cap(8192)) as proc):
+                  try:
+                      with tarfile.open(mode="w|",fileobj=proc.stdin,format=fmt) as archive:
+                          for name,info in items:
+                              if info.isfile():
+                                  raw = members[name].read_bytes()
+                                  need(len(raw) == info.size and hashlib.sha256(raw).hexdigest() == records[name][-1])
+                                  archive.addfile(info,io.BytesIO(raw))
+                              else:
+                                  archive.addfile(info)
+                      proc.stdin.close()
+                      need(proc.wait(timeout=120) == 0)
+                      out.seek(0)
+                      err.seek(0)
+                      image = out.read(8193).decode().strip()
+                      need(not err.read(1) and out.tell()<8192)
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+              need(re.fullmatch("sha256:[a-f0-9]{64}",image))
+              print("scratch-image",image,flush=True)
+              return image,digest(manifest)
+
+          def run(tmp,image,seal,core,deadline):
+              # Adapt the reviewed raw driver's nonce/ID lifecycle. No auto-removal.
+              global stage
+              import signal, time, uuid
+              stage = "budget"
+              need(tmp.resolve(strict=True)==tmp and time.monotonic()+780 < deadline)
+              need(re.fullmatch("sha256:[0-9a-f]{64}",image))
+              nonce = "phase-a-"+uuid.uuid4().hex
+              argv = ["/usr/bin/python3.12","-IBS","/probe.py",seal,core]
+              variables = ["PATH=/toolchain/bin:/bin:/usr/bin","HOME=/tmp","LANG=C.UTF-8",
+                           "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+              opts = "rw,exec,nodev,nosuid,size=3221225472,mode=1777"
+              def control(*args,seconds=6):
+                  return docker(tmp,"container",*args,seconds=seconds)
+              def info(identity,*fields):
+                  fmt = "\n".join("{{json ."+field+"}}" for field in fields)
+                  r = control("inspect","--format",fmt,identity)
+                  need(r.returncode==0 and not r.stderr and len(r.stdout)<8192)
+                  values = [json.loads(line) for line in r.stdout.splitlines()]
+                  need(len(values)==len(fields))
+                  return values
+              def recover():
+                  for attempt in range(2):
+                      try:
+                          key,name,source = info(nonce,"Id","Name","Image")
+                          need(re.fullmatch("[a-f0-9]{64}",key) and name=="/"+nonce and source==image)
+                          return key
+                      except (ValueError,TypeError,OSError,subprocess.TimeoutExpired):
+                          if not attempt:
+                              time.sleep(1)
+                  raise ValueError()
+              def remove(key):
+                  need(re.fullmatch("[a-f0-9]{64}",key))
+                  for _ in range(2):
+                      try:
+                          control("rm","--force",key)
+                      except (ValueError,OSError,subprocess.TimeoutExpired):
+                          pass
+                      try:
+                          left = control("ls","-aq","--no-trunc","--filter","id="+key)
+                          if left.returncode==0 and not left.stderr and not left.stdout.strip():
+                              return
+                      except (ValueError,OSError,subprocess.TimeoutExpired):
+                          continue
+                  raise ValueError()
+              cleaning = interrupted = False
+              def interrupt(*_):
+                  nonlocal interrupted
+                  interrupted = True
+                  if not cleaning:
+                      raise KeyboardInterrupt()
+              cid = code = None
+              previous = {sig:signal.signal(sig,interrupt) for sig in (signal.SIGTERM,signal.SIGINT)}
+              try:
+                  stage = "create"
+                  created = control("create","--name",nonce,"--network=none","--pull=never","--read-only",
+                      "--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                      "--pids-limit=256","--cpus=3","--ipc=none","--memory=8g","--memory-swap=8g","--workdir=/tmp",
+                      "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables),image,*argv,seconds=20)
+                  stage = "identity"
+                  cid = recover()
+                  need(created.returncode==0 and not created.stderr and created.stdout.strip()==cid.encode())
+                  stage = "restrictions"
+                  fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                            "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                            "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                            "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                            "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                            "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                            "HostConfig.DeviceRequests","Mounts")
+                  got = info(cid,*fields)
+                  expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                              True,False,256,8*G,8*G,3000000000,"none",False,["ALL"],["no-new-privileges"],
+                              "none",{"/tmp":opts}]
+                  need(encode(got[:len(expected)])==encode(expected))
+                  need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+                  stage = "start"
+                  result = docker(tmp,"container","start","-a",cid,seconds=680,limit=262144)
+                  code = result.returncode
+              finally:
+                  cleaning = True
+                  checkpoint = stage
+                  try:
+                      if cid is None:
+                          stage = "recovery"
+                          cid = recover()
+                      try:
+                          stage = "state"
+                          state,oom,exitcode = info(cid,"State.Status","State.OOMKilled","State.ExitCode")
+                          need(type(oom) is bool and type(exitcode) is int)
+                          print("Probe state: exited",state=="exited","OOM",oom,"exit",exitcode,flush=True)
+                          if code is not None:
+                              need(state=="exited" and not oom and code==exitcode)
+                          stage = checkpoint
+                      finally:
+                          saved = stage
+                          stage = "cleanup"
+                          remove(cid)
+                          stage = saved
+                  finally:
+                      for sig,handler in previous.items():
+                          signal.signal(sig,handler)
+                  need(not interrupted)
+              stage = "output"
+              lines = result.stdout.decode("ascii").splitlines()
+              expected = ["verified:policy-cache-unicode","verified:venv-without-pip"]
+              if lines[:1] == expected[:1]:
+                  print("Measured: 8891 policy lines, 16384 prefix entries, one Unicode invocation per driver",flush=True)
+              if lines and re.fullmatch(r"stop:(inventory|sandbox|compiler|policy|cache|fixture|(?:reference|product)_(?:link|invoke)|recheck|venv):(command|timeout|missing|invalid)",lines[-1]):
+                  print(lines[-1],flush=True)
+              if result.stderr:
+                  tags = [label for token,label in [(b"collect2","collect2"),(b"ld.lld","lld"),(b"error[E0463]","crate"),
+                          (b"not found","missing"),(b"undefined reference","symbol"),(b"shared libraries","loader"),
+                          (b"Permission denied","permission"),(b"cannot find -l","link-input")] if token in result.stderr]
+                  print("stderr categories",sorted(set(tags)),flush=True)
+              need(code==0 and not result.stderr and lines==expected)
+              print("Phase A only: frozen probe feasibility; no SDK, matrix, HTTP or release gate result.")
+          PY
+      - name: Prepare frozen link smoke probe.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/probe.py" <<'PY'
+          """Isolated link feasibility only; never run the release gate or import the SDK."""
+          import contextlib, hashlib, io, json, os, runpy, socket, ssl, sqlite3
+          import stat, subprocess, sys, tempfile
+          from pathlib import Path
+
+          stage = "inventory"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(file):
+              with file.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def inventory():
+              file = Path("/inventory.json")
+              need(sha(file) == sys.argv[1])
+              for name, origin, mode, size, digest in json.loads(file.read_bytes()):
+                  p = Path(name)
+                  st = p.lstat()
+                  need(p.is_absolute() and p.resolve(strict=True) == p and stat.S_ISREG(st.st_mode))
+                  need(st.st_mode & 0o7777 == mode and st.st_uid == st.st_gid == 0)
+                  need(st.st_size == size and sha(p) == digest)
+
+          def probe():
+              global stage
+              inventory()
+              stage = "sandbox"
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+              need(sys.version_info[:3] == (3, 12, 3) and sys.executable == "/usr/bin/python3.12")
+              need(os.getuid() == os.getgid() == 65534 and os.statvfs("/").f_flag & os.ST_RDONLY)
+              need([name for _, name in socket.if_nameindex()] == ["lo"])
+              need(os.defpath == "/bin:/usr/bin" and os.environ["PATH"] == "/toolchain/bin:/bin:/usr/bin")
+              need(Path.cwd() == Path("/tmp") and tempfile.gettempdir() == "/tmp")
+              need(ssl.OPENSSL_VERSION.startswith("OpenSSL 3.0.13 ") and sqlite3.sqlite_version)
+              def lines(*cmd):
+                  p = subprocess.run(cmd, capture_output=True, timeout=15, check=True, text=True)
+                  need(not p.stderr)
+                  return p.stdout.splitlines()
+              need(lines("/usr/bin/openssl", "version")[0].startswith("OpenSSL 3.0.13 "))
+              stage = "compiler"
+              compiler = Path("/toolchain/bin/rustc")
+              need(lines(compiler, "--print", "sysroot") == ["/toolchain"])
+              need({"host: x86_64-unknown-linux-gnu", "release: 1.100.1",
+                    "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"} <= set(lines(compiler, "-Vv")))
+              need(lines("cc", "-dumpversion") == ["13"])
+              need(lines("cc", "-dumpmachine") == ["x86_64-linux-gnu"])
+              for option in ("-print-prog-name=collect2", "-print-file-name=liblto_plugin.so",
+                             "-print-file-name=crtbeginS.o", "-print-file-name=Scrt1.o"):
+                  file, = lines("cc", option)
+                  need(Path(file).is_absolute() and Path(file).is_file())
+              def load(name):
+                  return runpy.run_path("/port/scripts/" + name + "_046.py")
+              a, b = [Path("/") / prefix / "debug/libheadroom_core.rlib" for prefix in ("oracle", "candidate")]
+              need(sha(a) == sys.argv[2] and sha(b) == "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203")
+              stage = "policy"
+              policy = load("verify_auth_mode")["compare_vectors"](compiler, a, b)
+              need(policy == {"counts": {"class": 780, "gain": 8100, "mode": 3, "ttl": 8},
+                              "sha256": "2e6af444df153c090f545d42f0f068c247f747368d5fc6ba11313f5d521fdd77"})
+              stage = "cache"
+              cache = load("verify_cache_control")["compare_vectors"](compiler, a, b)
+              need(cache == {"counts": {"0": 2500, "1": 1500, "2": 2400, "3": 3840, "4": 6144},
+                             "exact": 16384, "sha256": "6946cd6126c7fb50b84b27de52fad9728cad2eac60233b8de8658c0ad19619f0"})
+              stage = "fixture"
+              native = load("compare_native")
+              root = Path("/official")
+              cases = native["fixtures"](root)
+              kind, stem, fixture = next(x for x in cases if x[:2] == ("text_crusher", "unicode_d46b3fb761b1"))
+              need(len(cases) == 53 and sha(root / "tests/parity/fixtures" / kind / (stem + ".json")) ==
+                   "9407416a13dc3c544e607bfbe84973b2a14a8f634e07cf9e536d3b8fb28e2301")
+              results = []
+              with tempfile.TemporaryDirectory() as d:
+                  for label, lib, reference in (("reference", a, True), ("product", b, False)):
+                      stage = label + "_link"
+                      exe = Path(d) / label
+                      with contextlib.redirect_stdout(io.StringIO()):
+                          native["compile_probe"](lib, exe, reference)
+                      stage = label + "_invoke"
+                      result, elapsed = native["invoke"](exe, kind, fixture["input"])
+                      need(type(elapsed) is int and elapsed >= 0)
+                      need(result.keys() == fixture["output"].keys() and not native["mismatch"](result, fixture["output"]))
+                      results.append(result)
+              need(not native["mismatch"](*results))
+              stage = "recheck"
+              inventory()
+              print("verified:policy-cache-unicode", flush=True)
+              stage = "venv"
+              with tempfile.TemporaryDirectory() as d:
+                  lines(sys.executable, "-IB", "-m", "venv", "--without-pip", "--copies", d)
+                  lines(Path(d) / "bin/python", "-IB", "-c",
+                        "import sys,ssl,sqlite3,ensurepip; assert sys.prefix != sys.base_prefix")
+              print("verified:venv-without-pip", flush=True)
+
+          try:
+              probe()
+          except BaseException as exc:
+              reason = "command" if isinstance(exc, subprocess.CalledProcessError) else (
+                  "timeout" if isinstance(exc, subprocess.TimeoutExpired) else
+                  "missing" if isinstance(exc, (FileNotFoundError, ImportError)) else "invalid")
+              print("stop:" + stage + ":" + reason, flush=True)
+              sys.exit(2)
+          PY
+      - name: Prepare frozen link smoke main.py
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/phase-a/main.py" <<'PY'
+          """Trusted, bounded construction on one pinned GitHub-hosted runner."""
+          import hashlib, json, os, re, runpy, shutil, subprocess, sys, time
+          from pathlib import Path as P
+
+          deadline = time.monotonic()+1650
+          root = P.cwd()
+          tmp, tool = map(P,sys.argv[1:3])
+          trial = sys.argv[3]
+          ci = root/".github/ci"
+          tools = tool/"bin"
+          cargo = tools/"cargo"
+          work = tmp/"dense-work"
+          scratch = tmp/"phase-a"
+          official = scratch/"official"
+          py = P("/usr/bin/python3.12")
+          tree = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+          rust = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+          release = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+          upstream = "64d70561e911eae65e87b7532b8942c4ae2cc030"
+          lock = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
+          cli = "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"
+          example = "fd55a6eb459eaab52cfdcb05991ae355c6ba9fa8a1d97dba610e397e8297378e"
+          core = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
+          history = {
+              "a503264dc554fc556438b018ccbafa32d3c7bd7a":"1e3a310e488503ec9163b38b45bb021327debba6d36009a8889dcb3861bdea99",
+              "fe8ef74cccd144948a0f9a91e97a974c9c8f89ad":"314dd42498ae4a8f2af87be155b118064842105ce72d6febd159bddaa70f4e39",
+          }
+          pins = {
+              "scripts/compat_046.py": "03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d",
+              "scripts/verify_auth_mode_046.py": "5d76449c5ea6893cf74ce1a31a8a14999d16ac793ad1fcdcea25c04471a24659",
+              "scripts/verify_cache_control_046.py": "22f29ecffde90acffcf82a4c903340fab5bd267d750e56db486a32fed5e510d9",
+              "scripts/compare_native_046.py": "66e37430046687bd5f53e67121acb7568da02d27010451962fdc78175bfc6d26",
+              "scripts/policy_vector_046.rs": "c260c2b63a6da490b8d06da3533f85c25eefd0396313ef708b619b4b4cb40acc",
+              "scripts/cache_control_vectors_046.rs": "942d6ac5cca96cf3d6e66bbb2c4063851f556f78b9e8605a5e6ece65d7506282",
+              "scripts/native_046.rs": "4ad51d268a2ee8d2d2319d016624408fcdefe5e8b40f0592070ae5a2765d24be",
+              ".github/ci/strict_native_046.py": "cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329",
+              "Cargo.lock": "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251",
+              ".github/ci/verify_dense_raw_046.py": "58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c",
+              ".github/ci/verify_icu046.py": "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+              ".github/ci/verify_icu046_git.py": "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+              ".github/ci/verify_dense_cargo_046.py": "aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43"
+          }
+          stage = "inputs"
+          G = 1024**3
+          plain = {"HOME":str(scratch/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                   "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(p):
+              need(p.is_file() and p.resolve(strict=True)==p)
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+
+          def execute(*args,cwd=root,env=plain,timeout=60,stream=None):
+              if stream:
+                  with stream.open("xb") as f:
+                      subprocess.run(args,env=env,cwd=cwd,timeout=timeout,stdin=subprocess.DEVNULL,
+                                     stdout=f,stderr=subprocess.DEVNULL,check=True)
+              else:
+                  return subprocess.run(args,env=env,cwd=cwd,timeout=timeout,stdin=subprocess.DEVNULL,
+                                        capture_output=True,check=True).stdout.strip()
+
+          def product():
+              data = execute("git","ls-tree","-r","-z","HEAD")
+              proof, count = [], 0
+              for record in data.removesuffix(b"\x00").split(b"\x00"):
+                  mode,kind,item = record.split(b"\t",1)[0].split()
+                  key = record.split(b"\t",1)[1].decode("ascii")
+                  p = root/key
+                  need(mode in (b"100644",b"100755") and kind == b"blob" and p.resolve(strict=True) == p)
+                  raw = p.read_bytes()
+                  actual = hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\x00"+raw).hexdigest()
+                  need(actual.encode() == item and bool(p.stat().st_mode & 0o111) == (mode == b"100755"))
+                  count += not key.startswith(".github/")
+                  if key.startswith(("scripts/","adapters/python-compat/")):
+                      proof.append(f"{mode.decode()}\t{actual}\t{len(raw)}\t{key}\n")
+              need(count == 300 and len(proof) == 57)
+              need(hashlib.sha256("".join(sorted(proof,key=lambda l:l.split("\t")[3])).encode()).hexdigest() ==
+                   "eb1738d31349b0d2e441b30c6b3c548d4a671d7c5d1a9a180cbe016c76579374")
+              for key,pin in pins.items():
+                  need(sha(root/key)==pin)
+              need(sha(root/"Cargo.lock")==lock)
+
+          def clean(repo,home):
+              for d in [home/"cargo-home",*(p/".cargo" for p in (repo,*repo.parents))]:
+                  for name in ("config","config.toml","credentials","credentials.toml"):
+                      need(not os.path.lexists(d/name))
+              return plain | {"PATH":str(tools)+":/usr/bin:/bin","HOME":str(home/"home"),
+                  "CARGO_HOME":str(home/"cargo-home"),"CARGO_NET_OFFLINE":"true","CARGO_INCREMENTAL":"0",
+                  "CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0","CARGO_TERM_COLOR":"never",
+                  "AWS_EC2_METADATA_DISABLED":"true","HEADROOM_OFFLINE":"1","HF_HUB_OFFLINE":"1"}
+
+          def reference():
+              need(sha(official/"Cargo.lock")=="a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5")
+              need(sha(official/"uv.lock")=="362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804")
+              gate = runpy.run_path(str(root/"scripts/compat_046.py"))
+              need(gate["RELEASE"]==release and gate["TREE"]==upstream and not (official/".git").exists())
+              need(gate["source_tree"](official)==(upstream,2973))
+              need(sum(p.stat().st_size for p in official.rglob("*") if p.is_file())==78991509)
+
+          def setup():
+              global stage
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(re.fullmatch("[a-f0-9]{40}",trial) and tmp.resolve(strict=True)==tmp and not tmp.is_relative_to(root))
+              need(tool.resolve(strict=True)==tool and tool.is_relative_to(scratch) and not (root/"target").exists())
+              for binary,rev in (("rustc",rust),("cargo","3acc79c0c841844675bc53a605922dbfc441e750")):
+                  path = tools/binary
+                  need(path.resolve(strict=True)==path)
+                  lines = execute(path,"-Vv").decode().splitlines()
+                  need(lines[0].startswith(binary+" 1.100.1 (") and "commit-hash: "+rev in lines and
+                       "host: x86_64-unknown-linux-gnu" in lines)
+              product()
+              need(shutil.disk_usage(tmp).free >= 8*G)
+              stage = "candidate-fetch"
+              work.mkdir(mode=0o700)
+              clean(root,work)
+              execute(py,"-IBS",ci/"verify_dense_cargo_046.py","prepare","1.100.1",work,tools,timeout=840)
+              product()
+              stage = "official-fetch"
+              objects = scratch/"reference-objects"
+              official.mkdir()
+              execute("git","init","-q",objects)
+              def git(*args):
+                  return execute("git","-C",objects,*args,timeout=180)
+              git("fetch","--no-tags","--depth=1","https://github.com/headroomlabs-ai/headroom.git",release)
+              need(git("rev-parse","FETCH_HEAD")==release.encode() and git("rev-parse","FETCH_HEAD^{tree}")==upstream.encode())
+              git("read-tree",release)
+              need(git("write-tree")==upstream.encode())
+              rows = git("ls-files","--stage","-z").split(b"\x00")
+              need(len(rows)==2974 and not rows[-1] and all(x.startswith((b"100644 ",b"100755 ")) for x in rows[:-1]))
+              git("checkout-index","--all","--prefix="+str(official)+"/")
+              reference()
+              (scratch/"cargo-home").mkdir(mode=0o700)
+              online = clean(official,scratch)
+              del online["CARGO_NET_OFFLINE"]
+              execute(cargo,"fetch","--locked",env=online,cwd=official,timeout=300)
+              reference()
+              print("Authenticated product",tree,"trial",trial,"official",upstream,"locked source setup",flush=True)
+
+          def build():
+              global stage
+              stage = "candidate-build"
+              def port(*args,stream=None):
+                  execute(cargo,*args,env=clean(root,work),stream=stream,timeout=480)
+                  need(sha(root/"Cargo.lock")==lock)
+              port("build","--locked","--offline","-p","headroom-cli","--bin","headroom","--example","headroom-proxy")
+              port("build","--locked","--offline","-p","headroom-core","--lib","--example","verify_046","--example","sdk_046")
+              out = tmp/"headroom-ci"
+              out.mkdir(mode=0o700)
+              for path,pin in (("headroom",cli),("examples/headroom-proxy",example)):
+                  p = root/"target/debug"/path
+                  need(sha(p)==pin and os.access(p,os.X_OK))
+                  shutil.copy(p,out/p.name)
+                  need(sha(out/p.name)==pin)
+              (out/"fingerprint.txt").write_text(f"commit={trial}\nsource_tree={tree}\nrust=1.100.1\ncompiler={rust}\n"
+                                                f"lock_sha256={lock}\n{cli}  headroom\n{example}  headroom-proxy\n")
+              stage = "workspace-no-run"
+              port("test","--locked","--offline","--workspace","--no-run")
+              stage = "strict-build"
+              need(not os.path.lexists(tmp/"strict-core"))
+              port("build","--locked","--offline","-p","headroom-core","--lib","--target-dir",tmp/"strict-core",
+                   "--message-format=json-render-diagnostics",stream=tmp/"strict-core.jsonl")
+              port("test","--locked","--offline","-p","headroom-proxy","--test","sse_contract_046","--no-run",
+                   "--message-format=json-render-diagnostics",stream=tmp/"strict-sse.jsonl")
+              product()
+              execute(py,"-IBS",ci/"strict_native_046.py","stage",env=plain|{"RUNNER_TEMP":str(tmp),"GITHUB_SHA":trial})
+              stage = "strict-seal"
+              staged = tmp/"strict-inputs"
+              prov = staged/"provenance.json"
+              meta = json.loads(prov.read_bytes())
+              files = meta["sha256"]
+              need(meta=={"trial":trial,"source_tree":tree,"rust":"1.100.1","compiler":rust,"cli_sha256":cli,"sha256":files})
+              def seal(identity):
+                  return hashlib.sha256((json.dumps(meta|{"trial":identity},sort_keys=True,indent=2)+"\n").encode()).hexdigest()
+              need(sha(prov)==seal(trial) and len(files)==92 and files["debug/libheadroom_core.rlib"]==core)
+              for prior,pin in history.items():
+                  need(seal(prior)==pin)
+              all_files = [f for f in staged.rglob("*") if f.is_file() or f.is_symlink()]
+              need({p.relative_to(staged).as_posix() for p in all_files} == set(files)|{"provenance.json"})
+              need(sum(f.stat().st_size for f in all_files)<=256*1024**2)
+              for key,h in files.items():
+                  p = staged/key
+                  mode = 0o555 if key.startswith("debug/examples/") or key == "debug/sse_contract_046" else 0o444
+                  need(sha(p)==h and p.stat().st_mode & 0o7777 == mode)
+              print("Staged 92 inputs; historical seals verified",sha(prov),"core",core,flush=True)
+              stage = "official-core"
+              need(shutil.disk_usage(tmp).free >= 2*G and not os.path.lexists(scratch/"oracle"))
+              reference()
+              execute(cargo,"build","--frozen","--lib","-p","headroom-core","--target-dir",scratch/"oracle",
+                      "--message-format=json-render-diagnostics",env=clean(official,scratch),cwd=official,timeout=480,
+                      stream=scratch/"oracle.jsonl")
+              reference()
+              product()
+              return files
+
+          def artifacts(image,label,repo,target,stream,files=None):
+              rows = [json.loads(line) for line in stream.read_bytes().splitlines()]
+              need(rows[-1] == {"reason":"build-finished","success":True})
+              builds = [r for r in rows if r["reason"] == "compiler-artifact"]
+              prod = files is not None
+              seg, = [r for r in builds if r["target"]["name"]=="icu_segmenter"]
+              wanted = {"compiled_data"} if prod else {"compiled_data","default","auto","lstm"}
+              need(set(seg["features"])==wanted)
+              home = repo/"crates/headroom-core"
+              found = {}
+              for row in builds:
+                  t = row["target"]
+                  for path in map(P,row["filenames"]):
+                      if path.suffix not in (".rlib",".so"):
+                          continue
+                      rel = path.relative_to(target).as_posix()
+                      need(rel not in found and not row["profile"]["test"])
+                      if t["name"]=="headroom_core":
+                          need(t["kind"]==t["crate_types"]==["lib"] and row["fresh"] is False)
+                          need(row["manifest_path"]==str(home/"Cargo.toml") and t["src_path"]==str(home/"src/lib.rs"))
+                          need(row["features"]==([] if prod else ["default","ml"]) and rel=="debug/libheadroom_core.rlib")
+                      else:
+                          need(re.fullmatch(r"debug/(?:deps|build/[\w.-]+/[\w.-]+/out)/lib\w+(?:-[a-f0-9]+)?\.(?:rlib|so)",rel))
+                          need(path.suffix != ".so" or t["kind"]==["proc-macro"])
+                          need(path.name.split("-")[0].split(".")[0]=="lib"+t["name"].replace("-","_"))
+                      found[rel] = sha(path)
+                      if prod:
+                          path = tmp/"strict-inputs"/rel
+                          need(sha(path)==found[rel]==files[rel])
+                      image["add"]("/"+label+"/"+rel,path,label)
+              need(sum(P(k).match("libhttp-*.rlib") for k in found)==1)
+              need(any(P(k).match("libserde_json-*.rlib") for k in found))
+              if prod:
+                  need(set(found)=={k for k in files if k.endswith((".rlib",".so"))})
+              else:
+                  need(len(found)<=1024 and sum((target/k).stat().st_size for k in found)<=1200*1024**2)
+              result = found["debug/libheadroom_core.rlib"]
+              print(label,"abi",len(found),hashlib.sha256(image["encode"](found)).hexdigest(),"core",result,flush=True)
+              return result
+
+          def package(files):
+              global stage
+              stage = "abi"
+              image = runpy.run_path(str(scratch/"image.py"))
+              need(artifacts(image,"candidate",root,tmp/"strict-core",tmp/"strict-core.jsonl",files)==core)
+              oracle = artifacts(image,"oracle",official,scratch/"oracle",scratch/"oracle.jsonl")
+              add = image["add"]
+              for key in sorted(k for k in pins if k.startswith("scripts/")):
+                  add("/port/"+key,root/key,"port")
+              add("/official/Cargo.lock",official/"Cargo.lock","release")
+              for group in ("text_crusher","log_compressor","diff_compressor"):
+                  for p in (official/"tests/parity/fixtures"/group).glob("*.json"):
+                      add("/official/"+p.relative_to(official).as_posix(),p,"release")
+              add("/probe.py",scratch/"probe.py","phase-a")
+              stage = "root"
+              try:
+                  image["python"]()
+                  image["linker"]()
+                  image["toolchain"](tool)
+                  image["closure"]()
+                  ident, seal = image["create"](scratch)
+                  image["run"](scratch,ident,seal,oracle,deadline)
+              finally:
+                  stage = image["status"]()
+
+          try:
+              setup()
+              files = build()
+              package(files)
+              stage = "post"
+              reference()
+              product()
+          except BaseException as e:
+              reason = "timeout" if isinstance(e,subprocess.TimeoutExpired) else (
+                  "command" if isinstance(e,subprocess.CalledProcessError) else
+                  "missing" if isinstance(e,(FileNotFoundError,ImportError,KeyError)) else "invalid")
+              print("Phase A stopped:",stage,reason,flush=True)
+              sys.exit(2)
+          PY
+      - name: Prepare isolated compiler and locked inputs; test only inside scratch
+        timeout-minutes: 33
+        run: |
+          set -euo pipefail
+          umask 022
+          tmp="$RUNNER_TEMP/phase-a"
+          (
+            cd "$tmp"
+            sha256sum --check --strict <<'SHA'
+          e64defd5322adfb3f682453d135118df0b2b4a2549ca5ad9c4caa9781c992fd5  image.py
+          8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
+          8b426331b668c81ffd312154d99e5603f4c8304175c6ec927dc8ffbe6879ef78  main.py
+          SHA
+          )
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 1
+          clean=(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$tmp/home")
+          "${clean[@]}" RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/bootstrap" \
+            /usr/bin/timeout -k 5s 150s "$setup" toolchain install 1.100.1 --profile minimal --no-self-update \
+            > /dev/null 2>&1 || { echo "Pinned rustup setup failed"; exit 2; }
+          tools="$tmp/rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+          "${clean[@]}" /usr/bin/timeout -k 70s 1680s /usr/bin/python3.12 -IBS \
+            "$tmp/main.py" "$RUNNER_TEMP" "$tools" "$GITHUB_SHA"
+          git diff --quiet HEAD --
