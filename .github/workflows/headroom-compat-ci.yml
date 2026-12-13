@@ -17,7 +17,9 @@ jobs:
       ${{ !(github.event.before == 'd763ecd597cf738173614d166c91b8cc30ff101d' &&
             github.event.head_commit.message == 'ci: trial phase B three sealed tag pairs 7c4cc479 d763ecd5 f6753179') &&
          !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
-           github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') }}
+           github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') &&
+         !(github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
+           github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -5332,3 +5334,1878 @@ jobs:
           test -z "$(git -C B status --porcelain --untracked-files=all)" || exit 2
           test ! -e "$tmp" && test ! -L "$tmp" || exit 2
           case "$rc" in 0|1) exit "$rc";; *) exit 2;; esac
+
+  sdk_calibrate:
+    name: SDK native 046 / calibrate CLI from frozen scratch patch
+    outputs:
+      receipt: ${{ steps.trust.outputs.receipt }}
+    if: >-
+      github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
+      github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the exact SDK job shape
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Require exactly one workflow-only child; preserve the public product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
+          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
+          parent=9729bd9d9eca579471e70e5a34f2dccc449c7682
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574'
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = 0a4894458019a060d5ce641731a13dacaf89bf65
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 2615d56fd7fc1461230a89e8ddc5eb0c0b721a6c2e23c45e62ba71be9b3e30e9
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum "$workflow"
+      - name: Frozen SDK source patch 1 of 2 (ctx marks blank context)
+        run: |
+          set -euo pipefail
+          : <<'SDK_PATCH_A'
+          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
+          index 6e61eee208a1ea2e3a4eefb003d3cb1176e12297..5c4e22ffa428c2898e629190c1b6689cb84fbcc5 100644
+          --- a/adapters/python-compat/README.md
+          +++ b/adapters/python-compat/README.md
+          @@ -46,6 +46,51 @@
+           # Register callback using your application's normal LiteLLM configuration.
+           ```
+          =ctx=
+          +## Explicit native expansion (Linux, Python 3.11+)
+          +
+          +Use the **normal workspace CLI** from a trusted installation. The standalone
+          +`headroom_codec.py` adapter needs no Python SDK. Supply the executable's
+          +canonical absolute path and SHA-256 obtained independently from the operator
+          +or trusted build manifest, not an on-the-fly digest of an unknown file.
+          +
+          +```python
+          +from headroom_codec import bind_cli
+          +
+          +sdk = bind_cli(executable=installed_path, sha256=trusted_sha256)
+          +rows = sdk.expand_compacted(text="[1]{id:int}\n7\n")
+          +assert rows == [{"id": 7}]
+          +```
+          +
+          +The operator must keep the installation immutable, including any underlying
+          +mount. This profile requires a regular Linux ELF (at most 256 MiB) on a
+          +read-only executable filesystem, no symlinks, set-ID or group/world write,
+          +and descriptor execution via procfs. Binding verifies the pin and probes
+          +a zero-row table before accepting caller data. Each call opens, rechecks,
+          +hashes and executes that same file by descriptor, with fresh pipes and a
+          +five-second exchange deadline. No PATH lookup, service or upstream fallback.
+          +This explicit process cost is for occasional local recovery, not a hot path.
+          +
+          +`headroom expand-compacted-046` reads one UTF-8 render (up to 64 KiB) from
+          +stdin through EOF without adding or stripping a newline. It uses the strict
+          +decoder, not a marker store. Successful stdout is one LF-terminated JSON
+          +record (up to 4 MiB) with format `headroom.csv-schema/0.46.0:1` and
+          +`rows`: an array of objects or null. Exit 3 indicates a profile size limit.
+          +The Python result is a fresh list (possibly empty) or `None` for an invalid
+          +render. Numbers follow Python JSON types and object key order is preserved.
+          +`CodecUnavailable` means the installation cannot be trusted or run,
+          +`CodecLimit` means the local profile was exceeded, and `CodecTransport`
+          +means no complete valid reply. All derive from `CodecError`. This is not a
+          +replacement for `headroom_rust_sdk` or its independent Python verification.
+          +
+          +From this adapter directory, compare both public entry points separately
+          +against the original v0.46.0 `tests/parity/fixtures/compaction_codec/cases.json`.
+          +Use the pinned offline SDK interpreter for the reference only.
+          +
+          +```sh
+          +python3 -IBS verify_codec.py "$CASES" --candidate "$CLI" --sha256 "$TRUSTED_CLI_SHA256"
+          +"$SDK_PY" -IB verify_codec.py "$CASES" --reference
+          +```
+          +
+           ## Standalone counters and waste signals
+          =ctx=
+           `headroom_local.py` is independent of the Python SDK. It implements the
+          diff --git a/adapters/python-compat/headroom_codec.py b/adapters/python-compat/headroom_codec.py
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..2aeca5dcc8108c71e14db23e7186230a628aa212
+          --- /dev/null
+          +++ b/adapters/python-compat/headroom_codec.py
+          @@ -0,0 +1,229 @@
+          +"""Explicit offline codec for a trusted read-only Linux Headroom installation."""
+          +from __future__ import annotations
+          +
+          +import hashlib
+          +import json
+          +import os
+          +import re
+          +import selectors
+          +import stat
+          +import subprocess
+          +import sys
+          +import time
+          +from dataclasses import dataclass
+          +from typing import Any
+          +
+          +__all__ = ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"]
+          +
+          +_INPUT = 64 * 1024
+          +_OUTPUT = 4 * 1024 * 1024
+          +_PREFIX = b'{"format":"headroom.csv-schema/0.46.0:1","rows":'
+          +
+          +
+          +class CodecError(RuntimeError):
+          +    """A setup or operational failure, never a decoder rejection."""
+          +
+          +
+          +class CodecUnavailable(CodecError):
+          +    """The pinned executable cannot be safely used on this installation."""
+          +
+          +
+          +class CodecLimit(CodecError):
+          +    """The request or result exceeds this local profile."""
+          +
+          +
+          +class CodecTransport(CodecError):
+          +    """No complete, valid protocol response was received."""
+          +
+          +
+          +def _reject(_):
+          +    raise CodecTransport()
+          +
+          +
+          +def _object(pairs):
+          +    result = dict(pairs)
+          +    if len(result) != len(pairs):
+          +        raise CodecTransport()
+          +    return result
+          +
+          +
+          +def _rows(data):
+          +    if (len(data) > _OUTPUT or not data.startswith(_PREFIX) or not data.endswith(b"}\n")
+          +            or data.count(b"\n") != 1 or b"\r" in data):
+          +        raise CodecTransport()
+          +    body = data[len(_PREFIX):-2]
+          +    if body == b"null":
+          +        return None
+          +    if not body.startswith(b"[") or not body.endswith(b"]"):
+          +        raise CodecTransport()
+          +    try:
+          +        rows = json.loads(body.decode("utf-8"), object_pairs_hook=_object, parse_constant=_reject)
+          +        if type(rows) is not list or any(type(item) is not dict for item in rows):
+          +            raise CodecTransport()
+          +        # json.loads accepts escaped lone surrogates. Rust strings cannot contain them.
+          +        stack = [rows]
+          +        while stack:
+          +            item = stack.pop()
+          +            if isinstance(item, str):
+          +                item.encode("utf-8")
+          +            elif isinstance(item, list):
+          +                stack.extend(item)
+          +            elif isinstance(item, dict):
+          +                stack.extend(item)
+          +                stack.extend(item.values())
+          +    except (ValueError, RecursionError, OverflowError):
+          +        raise CodecTransport() from None
+          +    return rows
+          +
+          +
+          +def _remaining(deadline):
+          +    seconds = deadline - time.monotonic()
+          +    if seconds <= 0:
+          +        raise CodecTransport()
+          +    return seconds
+          +
+          +
+          +def _exchange(process, data, deadline):
+          +    # A child may close early. Never block writing before draining both output pipes.
+          +    source = memoryview(data)
+          +    reply = bytearray()
+          +    with selectors.DefaultSelector() as events:
+          +        for stream in (process.stdin, process.stdout, process.stderr):
+          +            os.set_blocking(stream.fileno(), False)
+          +            if stream is process.stdin and not source:
+          +                stream.close()
+          +            else:
+          +                events.register(stream, selectors.EVENT_WRITE if stream is process.stdin
+          +                                else selectors.EVENT_READ)
+          +        while events.get_map():
+          +            for key, _ in events.select(_remaining(deadline)):
+          +                stream = key.fileobj
+          +                try:
+          +                    if stream is process.stdin:
+          +                        n = os.write(key.fd, source)
+          +                        if not n:
+          +                            raise CodecTransport()
+          +                        source = source[n:]
+          +                        if not source:
+          +                            events.unregister(stream)
+          +                            stream.close()
+          +                        continue
+          +                    size = 4096 if stream is process.stderr else min(65536, _OUTPUT + 1 - len(reply))
+          +                    block = os.read(key.fd, size)
+          +                except BlockingIOError:
+          +                    continue
+          +                if not block:
+          +                    events.unregister(stream)
+          +                elif stream is process.stderr or len(reply) + len(block) > _OUTPUT:
+          +                    raise CodecTransport()
+          +                else:
+          +                    reply.extend(block)
+          +    status = process.wait(timeout=_remaining(deadline))
+          +    if status == 3 and not reply:
+          +        raise CodecLimit()
+          +    if status != 0:
+          +        raise CodecTransport()
+          +    return _rows(bytes(reply))
+          +
+          +
+          +def _open_binary(path, pin):
+          +    # The operator controls the immutable installation and the independent pin.
+          +    # Hold the same open regular file for hashing and exec; never resolve PATH.
+          +    if (sys.platform != "linux" or not os.path.isabs(path)
+          +            or os.path.realpath(path, strict=True) != path
+          +            or not stat.S_ISREG(os.stat(path, follow_symlinks=False).st_mode)):
+          +        raise CodecUnavailable()
+          +
+          +    def opener(name, flags):
+          +        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+          +
+          +    binary = open(path, "rb", opener=opener)
+          +    try:
+          +        fd = binary.fileno()
+          +        info = os.fstat(fd)
+          +        mount = os.fstatvfs(fd).f_flag
+          +        if (not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or info.st_mode & 0o6022
+          +                or not mount & os.ST_RDONLY or mount & os.ST_NOEXEC
+          +                or not 0 < info.st_size <= 256 * 1024 * 1024):
+          +            raise CodecUnavailable()
+          +        os.set_blocking(fd, True)
+          +        proc_path = f"/proc/self/fd/{fd}"
+          +        if os.readlink(proc_path) != path or binary.read(4) != b"\x7fELF":
+          +            raise CodecUnavailable()
+          +        binary.seek(0)
+          +        if hashlib.file_digest(binary, "sha256").hexdigest() != pin:
+          +            raise CodecUnavailable()
+          +        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+          +        return binary, proc_path, stamp
+          +    except BaseException:
+          +        binary.close()
+          +        raise
+          +
+          +
+          +@dataclass(frozen=True, slots=True, repr=False)
+          +class _Codec:
+          +    path: str
+          +    pin: str
+          +    stamp: tuple
+          +
+          +    def expand_compacted(self, text: str) -> list[dict[str, Any]] | None:
+          +        """Decode a single render. None means not decodable, never an I/O error."""
+          +        if not isinstance(text, str) or str.__len__(text) > 64 << 20:
+          +            return None
+          +        # Count bytes without allocating a second large string.
+          +        data = bytearray()
+          +        size = 0
+          +        try:
+          +            for pos in range(0, str.__len__(text), _INPUT):
+          +                chunk = str.__getitem__(text, slice(pos, pos + _INPUT)).encode("utf-8")
+          +                size += len(chunk)
+          +                if size > 64 << 20:
+          +                    return None
+          +                if size <= _INPUT:
+          +                    data.extend(chunk)
+          +        except UnicodeEncodeError:
+          +            return None
+          +        if size > _INPUT:
+          +            raise CodecLimit()
+          +
+          +        try:
+          +            binary, proc_path, stamp = _open_binary(self.path, self.pin)
+          +            with binary:
+          +                if stamp != self.stamp:
+          +                    raise CodecUnavailable()
+          +                deadline = time.monotonic() + 5.0
+          +                process = subprocess.Popen(
+          +                    [self.path, "expand-compacted-046"], executable=proc_path,
+          +                    shell=False, close_fds=True, pass_fds=(binary.fileno(),),
+          +                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+          +                    cwd="/", env={"TOKIO_WORKER_THREADS": "1"}, bufsize=0,
+          +                )
+          +        except (OSError, ValueError, NotImplementedError, AttributeError):
+          +            raise CodecUnavailable() from None
+          +        try:
+          +            with process:
+          +                try:
+          +                    return _exchange(process, data, deadline)
+          +                finally:
+          +                    if process.poll() is None:
+          +                        process.kill()
+          +        except (OSError, subprocess.SubprocessError):
+          +            raise CodecTransport() from None
+          +
+          +
+          +def bind_cli(*, executable: str | os.PathLike[str], sha256: str) -> _Codec:
+          +    """Bind a trusted installation explicitly. No global state or upstream fallback."""
+          +    if type(sha256) is not str or not re.fullmatch("[0-9a-f]{64}", sha256):
+          +        raise CodecUnavailable()
+          +    try:
+          +        path = os.fspath(executable)
+          +        if type(path) is not str:
+          +            raise CodecUnavailable()
+          +        binary, _, stamp = _open_binary(path, sha256)
+          +        binary.close()
+          +    except (OSError, ValueError, TypeError, NotImplementedError, AttributeError):
+          +        raise CodecUnavailable() from None
+          +    sdk = _Codec(path, sha256, stamp)
+          +    if sdk.expand_compacted("[0]{a:int}\n") != []:
+          +        raise CodecTransport()
+          +    return sdk
+          SDK_PATCH_A
+      - name: Frozen SDK source patch 2 of 2
+        run: |
+          set -euo pipefail
+          : <<'SDK_PATCH_B'
+          diff --git a/adapters/python-compat/verify_codec.py b/adapters/python-compat/verify_codec.py
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..ec382a3f1587aad6cb24268bf0dbd90e22924841
+          --- /dev/null
+          +++ b/adapters/python-compat/verify_codec.py
+          @@ -0,0 +1,184 @@
+          +"""Offline public SDK codec checks. Run native and pinned reference separately."""
+          +from __future__ import annotations
+          +
+          +import argparse
+          +import hashlib
+          +import inspect
+          +import json
+          +import os
+          +import sys
+          +import tempfile
+          +import time
+          +from contextlib import ExitStack
+          +from pathlib import Path
+          +from types import SimpleNamespace
+          +from unittest.mock import patch
+          +
+          +FIXTURE = "0605811eeb3e36438feb816002300158c1adbb4a723d6d9c7163d25230fc0ba7"
+          +PREFIX = b'{"format":"headroom.csv-schema/0.46.0:1","rows":'
+          +
+          +
+          +def check(ok):
+          +    if not ok:
+          +        raise AssertionError("codec check failed")
+          +
+          +
+          +def expect(error, fn, *args, **kwargs):
+          +    try:
+          +        fn(*args, **kwargs)
+          +    except error:
+          +        return
+          +    raise AssertionError("missing codec error")
+          +
+          +
+          +def same(a, b):
+          +    if type(a) is not type(b):
+          +        return False
+          +    if isinstance(a, dict):
+          +        return list(a) == list(b) and all(same(a[k], b[k]) for k in a)
+          +    if isinstance(a, list):
+          +        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+          +    if isinstance(a, float):
+          +        return repr(a) == repr(b)
+          +    return a == b
+          +
+          +
+          +def public(decode, cases):
+          +    check(str(inspect.signature(decode)) == "(text: 'str') -> 'list[dict[str, Any]] | None'")
+          +    arrays = rejected = exact = 0
+          +    for case in cases:
+          +        actual = decode(text=case["render"])
+          +        if case["expected"] is None:
+          +            check(actual is None)
+          +            rejected += 1
+          +        else:
+          +            check(same(actual, json.loads(case["expected"])))
+          +            arrays += 1
+          +        if case.get("lossless") and case["input"] is not None:
+          +            check(same(actual, json.loads(case["input"])))
+          +            exact += 1
+          +    check((arrays, rejected, exact) == (109, 84, 43))
+          +
+          +    for raw in (None, b"[]", "", "plain prose", "[]", "\ud800", "[1]{a:int}\n1",
+          +                "[２]{a:int}\n1\n2\n", "[1]{a:int}\r\n1\r\n"):
+          +        check(decode(raw) is None)
+          +    for marker in ("<<ccr:", "__dropped:", "_ccr_dropped", "Retrieve more: hash="):
+          +        check(decode("[1]{k:string}\n" + marker + "\n") is None)
+          +    check(decode("[0]{a:int}\n") == [])
+          +    raw = "[1]{z:float,a:int,b:float}\n1e+400,18446744073709551616,-0.0\n"
+          +    expected = [{"z": float("inf"), "a": 18446744073709551616, "b": -0.0}]
+          +    first = decode(raw)
+          +    check(same(first, expected))
+          +    first[0].clear()
+          +    check(same(decode(json.dumps(raw)), expected))
+          +    check(same(decode(raw), expected))
+          +    return arrays, rejected, exact
+          +
+          +
+          +def protocol(codec):
+          +    empty = PREFIX + b"[]}\n"
+          +    check(codec._rows(empty) == [])
+          +    check(codec._rows(PREFIX + b"null}\n") is None)
+          +    for bad in (b"", empty[:-1], empty + empty, empty + b"\n", empty.replace(b":1", b":2"),
+          +                PREFIX + b"true}\n", PREFIX + b"[0]}\n", PREFIX + b"[{}],\"rows\":[]}\n",
+          +                PREFIX + b'[{"a":1,"a":2}]}\n', PREFIX + b'[{"v":NaN}]}\n',
+          +                PREFIX + b'[{"v":"\xff"}]}\n', PREFIX + b'[{"v":"\\ud800"}]}\n'):
+          +        expect(codec.CodecTransport, codec._rows, bad)
+          +    start, end = PREFIX + b'[{"v":"', b'"}]}\n'
+          +    n = 4 * 1024 * 1024 - len(start) - len(end)
+          +    check(len(codec._rows(start + b"x" * n + end)[0]["v"]) == n)
+          +    expect(codec.CodecTransport, codec._rows, start + b"x" * (n + 1) + end)
+          +
+          +    # Small anonymous pipe peers: no fault-injection executable, files or network.
+          +    def exchange(status, stdout, stderr=b"", seconds=1):
+          +        with ExitStack() as stack:
+          +            def pipe(data):
+          +                r, w = os.pipe()
+          +                reader = stack.enter_context(os.fdopen(r, "rb", buffering=0))
+          +                with os.fdopen(w, "wb", buffering=0) as writer:
+          +                    writer.write(data)
+          +                return reader
+          +
+          +            child = SimpleNamespace(stdin=pipe(b""), stdout=pipe(stdout), stderr=pipe(stderr),
+          +                                    wait=lambda timeout: status)
+          +            return codec._exchange(child, b"", time.monotonic() + seconds)
+          +
+          +    check(exchange(0, empty) == [])
+          +    expect(codec.CodecLimit, exchange, 3, b"")
+          +    expect(codec.CodecTransport, exchange, 3, empty)
+          +    expect(codec.CodecTransport, exchange, 1, empty)
+          +    expect(codec.CodecTransport, exchange, 0, empty, b"diagnostic")
+          +    expect(codec.CodecTransport, exchange, 0, empty, b"", -1)
+          +
+          +
+          +def native(args, cases):
+          +    import headroom_codec as codec
+          +
+          +    check("headroom" not in sys.modules)
+          +    protocol(codec)
+          +    with patch.object(codec.subprocess, "Popen", side_effect=AssertionError("unexpected exec")):
+          +        for path in ("headroom", "/proc/self/exe", "/no/such/headroom", "/tmp"):
+          +            expect(codec.CodecUnavailable, codec.bind_cli, executable=path, sha256=args.sha256)
+          +        for flag in (0, os.ST_RDONLY | os.ST_NOEXEC):
+          +            with patch.object(codec.os, "fstatvfs", return_value=SimpleNamespace(f_flag=flag)):
+          +                expect(codec.CodecUnavailable, codec.bind_cli, executable=args.candidate, sha256=args.sha256)
+          +        with patch.object(codec.os, "readlink", side_effect=OSError):
+          +            expect(codec.CodecUnavailable, codec.bind_cli, executable=args.candidate, sha256=args.sha256)
+          +        wrong = ("0" if args.sha256[:1] != "0" else "1") + args.sha256[1:]
+          +        expect(codec.CodecUnavailable, codec.bind_cli, executable=args.candidate, sha256=wrong)
+          +
+          +    sdk = codec.bind_cli(executable=args.candidate, sha256=args.sha256)
+          +    measured = public(sdk.expand_compacted, cases)
+          +    header = "[1]{v:string}\n"
+          +    value = "x" * (65536 - len(header) - 1)
+          +    check(sdk.expand_compacted(header + value + "\n") == [{"v": value}])
+          +    with patch.object(codec.subprocess, "Popen", side_effect=AssertionError("unexpected exec")):
+          +        expect(codec.CodecLimit, sdk.expand_compacted, header + value + "x\n")
+          +        expect(codec.CodecLimit, sdk.expand_compacted, "界" * 21846)
+          +        swapped = codec._Codec(sdk.path, sdk.pin, ())
+          +        expect(codec.CodecUnavailable, swapped.expand_compacted, "")
+          +    # A legitimate 18 KiB legend render whose JSON-escaped rows exceed 4 MiB.
+          +    legend = json.dumps(["\x01" * 500, "x" * 12000])
+          +    large = "[1600]{v:string} __dict:1\n@v=" + legend + "\n" + "0\n" * 1600
+          +    expect(codec.CodecLimit, sdk.expand_compacted, large)
+          +    check("headroom" not in sys.modules)
+          +    return measured
+          +
+          +
+          +def main():
+          +    check(sys.flags.isolated and sys.dont_write_bytecode)
+          +    parser = argparse.ArgumentParser()
+          +    parser.add_argument("cases", type=Path)
+          +    mode = parser.add_mutually_exclusive_group(required=True)
+          +    mode.add_argument("--reference", action="store_true")
+          +    mode.add_argument("--candidate")
+          +    parser.add_argument("--sha256")
+          +    args = parser.parse_args()
+          +    check(args.reference == (args.sha256 is None))
+          +    with args.cases.open("rb") as source:
+          +        sealed = source.read(498469)
+          +    check(len(sealed) == 498468 and hashlib.sha256(sealed).hexdigest() == FIXTURE)
+          +    cases = json.loads(sealed)
+          +    check(len(cases) == len({c["name"] for c in cases}) == 193)
+          +    sys.path.insert(0, str(Path(__file__).resolve().parent))
+          +    if args.reference:
+          +        from headroom_reference import isolate_worker, verify_runtime
+          +
+          +        with tempfile.TemporaryDirectory() as tmp:
+          +            blocked = isolate_worker(tmp)
+          +            check(verify_runtime() == 611)
+          +            import headroom
+          +            measured = public(headroom.expand_compacted, cases)
+          +            check(not blocked)
+          +    else:
+          +        measured = native(args, cases)
+          +    arrays, rejected, exact = measured
+          +    print("reference" if args.reference else "native", FIXTURE,
+          +          f"cases={len(cases)} arrays={arrays} null={rejected} exact={exact}")
+          +
+          +
+          +if __name__ == "__main__":
+          +    try:
+          +        main()
+          +    except Exception:
+          +        raise SystemExit("codec verification failed") from None
+          diff --git a/crates/headroom-cli/src/expand_046.rs b/crates/headroom-cli/src/expand_046.rs
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..5c6cb361f8f93f12362f969a60a0bb11308e72dc
+          --- /dev/null
+          +++ b/crates/headroom-cli/src/expand_046.rs
+          @@ -0,0 +1,96 @@
+          +//! One render per process. No store, marker resolution, or alternate decoder.
+          +use headroom_core::compaction::expand_compacted;
+          +use std::io::{self, Read, Write};
+          +
+          +const INPUT: usize = 64 * 1024;
+          +const OUTPUT: usize = 4 * 1024 * 1024;
+          +const PREFIX: &[u8] = b"{\"format\":\"headroom.csv-schema/0.46.0:1\",\"rows\":";
+          +
+          +#[derive(Debug, PartialEq)]
+          +enum Failure {
+          +    Limit,
+          +    Invalid,
+          +}
+          +
+          +// Bound serialization itself. Never publish a prefix of an oversized result.
+          +struct Reply(Vec<u8>);
+          +
+          +impl Write for Reply {
+          +    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+          +        if bytes.len() > OUTPUT - self.0.len() {
+          +            return Err(io::Error::other("codec reply limit"));
+          +        }
+          +        self.0.extend_from_slice(bytes);
+          +        Ok(bytes.len())
+          +    }
+          +
+          +    fn flush(&mut self) -> io::Result<()> {
+          +        Ok(())
+          +    }
+          +}
+          +
+          +fn reply(input: impl Read) -> Result<Vec<u8>, Failure> {
+          +    let mut bytes = Vec::new();
+          +    input
+          +        .take(INPUT as u64 + 1)
+          +        .read_to_end(&mut bytes)
+          +        .map_err(|_| Failure::Invalid)?;
+          +    if bytes.len() > INPUT {
+          +        return Err(Failure::Limit);
+          +    }
+          +    let text = std::str::from_utf8(&bytes).map_err(|_| Failure::Invalid)?;
+          +    let rows = expand_compacted(text);
+          +    let mut out = Reply(PREFIX.to_vec());
+          +    // The workspace's ordered, arbitrary-precision Value must not pass through f64.
+          +    serde_json::to_writer(&mut out, &rows).map_err(|e| {
+          +        if e.is_io() {
+          +            Failure::Limit
+          +        } else {
+          +            Failure::Invalid
+          +        }
+          +    })?;
+          +    out.write_all(b"}\n").map_err(|_| Failure::Limit)?;
+          +    Ok(out.0)
+          +}
+          +
+          +pub(crate) fn run() -> anyhow::Result<()> {
+          +    let bytes = match reply(io::stdin().lock()) {
+          +        Ok(bytes) => bytes,
+          +        Err(Failure::Limit) => std::process::exit(3),
+          +        Err(Failure::Invalid) => anyhow::bail!("invalid codec input or encoding"),
+          +    };
+          +    let mut stdout = io::stdout().lock();
+          +    stdout.write_all(&bytes)?;
+          +    stdout.flush()?;
+          +    Ok(())
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +
+          +    #[test]
+          +    fn exact_wire_and_numeric_tokens() {
+          +        let data = b"[1]{z:float,a:int,b:float}\n1e+400,18446744073709551616,-0.0\n";
+          +        let json = br#"[{"z":1e+400,"a":18446744073709551616,"b":-0.0}]"#;
+          +        for (input, rows) in [
+          +            (data.as_slice(), json.as_slice()),
+          +            (b"[0]{n:int}\n".as_slice(), b"[]".as_slice()),
+          +            (b"[]".as_slice(), b"null".as_slice()),
+          +            (b"[1]{n:int}\n1".as_slice(), b"null".as_slice()),
+          +        ] {
+          +            assert_eq!(reply(input).unwrap(), [PREFIX, rows, b"}\n"].concat());
+          +        }
+          +    }
+          +
+          +    #[test]
+          +    fn byte_limits_and_framing() {
+          +        assert_eq!(reply(&[0xff][..]), Err(Failure::Invalid));
+          +        assert!(reply(vec![b'x'; INPUT].as_slice()).is_ok());
+          +        assert_eq!(reply(vec![b'x'; INPUT + 1].as_slice()), Err(Failure::Limit));
+          +        let mut out = Reply(vec![0; OUTPUT - 2]);
+          +        out.write_all(b"}\n").unwrap();
+          +        assert!(out.write_all(b"x").is_err());
+          +        assert_eq!(out.0.len(), OUTPUT);
+          +    }
+          +}
+          diff --git a/crates/headroom-cli/src/main.rs b/crates/headroom-cli/src/main.rs
+          index 118a3a6aea1e26294e17102d1436079eb73cef9f..4c69d056d56b96b6d31d3bd838007bc2953af3f4 100644
+          --- a/crates/headroom-cli/src/main.rs
+          +++ b/crates/headroom-cli/src/main.rs
+          @@ -13,6 +13,8 @@
+           use headroom_store::ccr::{CompressionStore, StoreConfig};
+           use headroom_store::ledger::SavingsLedger;
+          =ctx=
+          +mod expand_046;
+          +
+           /// Restore default SIGPIPE handling so `headroom savings | head` exits
+           /// quietly instead of panicking on a closed pipe (the ripgrep pattern).
+           #[cfg(unix)]
+          @@ -34,6 +36,9 @@
+          =ctx=
+           #[derive(Subcommand)]
+           enum Commands {
+          +    /// Decode one v0.46.0 csv-schema render from raw UTF-8 stdin (64 KiB).
+          +    #[command(name = "expand-compacted-046")]
+          +    ExpandCompacted046,
+               /// Relay HTTP and WebSockets to one trusted origin, without compression.
+               NativeProxy(headroom_cli::native_proxy::Options),
+               /// Start the optimization proxy server.
+          @@ -474,6 +479,7 @@
+               reset_sigpipe();
+               let cli = Cli::parse();
+               match cli.command {
+          +        Commands::ExpandCompacted046 => expand_046::run(),
+                   Commands::NativeProxy(options) => options.run().await,
+                   Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, lossless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
+                       run_proxy(ProxyOptions {
+          SDK_PATCH_B
+      - name: Read-only build driver literal
+        run: |
+          set -euo pipefail
+          : <<'SDK_BUILD'
+          """Build only a fresh, authenticated scratch product. Never run the candidate on the host."""
+          import hashlib, os, re, shutil, stat, sys
+          from pathlib import Path as P
+
+          W = P("/home/runner/work/headroom/headroom")
+          T = P("/home/runner/work/_temp")
+          S,D = T/"phase-a",T/"dense-work"
+          R = S/"product"
+          PY = P("/usr/bin/python3.12")
+          TOOL = S/"rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+          BIN = TOOL/"bin"
+          BASE = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+          TREE = "ab80f4d3c40e6b49c1eed3dc2b5598505bba971d"
+          PATCH = "587df574983d056d37c791cb7a956f75961c2953f5d6200d98c9e132ea95f73a"
+          LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
+          CHANGES = {
+              "adapters/python-compat/README.md":"5c4e22ffa428c2898e629190c1b6689cb84fbcc5",
+              "adapters/python-compat/headroom_codec.py":"2aeca5dcc8108c71e14db23e7186230a628aa212",
+              "adapters/python-compat/verify_codec.py":"ec382a3f1587aad6cb24268bf0dbd90e22924841",
+              "crates/headroom-cli/src/expand_046.rs":"5c6cb361f8f93f12362f969a60a0bb11308e72dc",
+              "crates/headroom-cli/src/main.rs":"4c69d056d56b96b6d31d3bd838007bc2953af3f4",
+          }
+          CI = {
+              "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
+              "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+              "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+              "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
+              "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
+              "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
+          }
+          REVS = {"rustc":"20ddd01716a87c0fcf06ae4752d85a4abc15bcdf","cargo":"3acc79c0c841844675bc53a605922dbfc441e750"}
+          PLAIN = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C.UTF-8",
+                       GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
+          stage = "setup"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def digest(p):
+              need(p.resolve(strict=True)==p and p.is_file())
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
+
+          def gitobj(label,data):
+              return hashlib.sha1(label+b" "+str(len(data)).encode()+b"\0"+data).digest()
+
+          def invoke(*args,cwd=R,env=PLAIN,timeout=30,collect=False):
+              return roots.execute(args,cwd,env,timeout,collect)
+
+          def checked(rev,copy=False):
+              need(invoke("git","rev-parse","HEAD",cwd=W,collect=True)==(rev+"\n").encode())
+              data = invoke("git","ls-tree","-rz","HEAD",cwd=W,collect=True)
+              for row in data.removesuffix(b"\0").split(b"\0"):
+                  desc,path = row.split(b"\t",1)
+                  mode,kind,oid = desc.split()
+                  key = path.decode("ascii")
+                  p = W/key
+                  need(not P(key).is_absolute() and ".." not in P(key).parts and p.resolve(strict=True)==p)
+                  need(p.is_file() and kind==b"blob" and mode in (b"100644",b"100755"))
+                  need(gitobj(b"blob",p.read_bytes()).hex().encode()==oid)
+                  need(bool(p.stat().st_mode&0o100)==(mode==b"100755"))
+                  if copy and (not key.startswith(".github/") or key.removeprefix(".github/ci/") in CI):
+                      dst = R/key
+                      dst.parent.mkdir(parents=True,exist_ok=True)
+                      need(not os.path.lexists(dst))
+                      shutil.copy(p,dst)
+
+          def source(patched=True,built=False,base=R):
+              need(base.resolve(strict=True)==base)
+              seen,proof,ci = {},[],{}
+              def scan(d):
+                  rows = []
+                  for p in d.iterdir():
+                      st = p.lstat()
+                      name = p.name.encode("ascii")
+                      rel = p.relative_to(base).as_posix()
+                      if rel=="target":
+                          need(built and stat.S_ISDIR(st.st_mode))
+                          continue
+                      if stat.S_ISDIR(st.st_mode):
+                          mode,key,oid = b"40000",name+b"/",scan(p)
+                          if rel==".github":
+                              continue
+                      else:
+                          need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o6022 and st.st_size<=8<<20)
+                          if rel.startswith(".github/"):
+                              need(rel.startswith(".github/ci/"))
+                              ci[rel[11:]] = digest(p)
+                              continue
+                          raw = p.read_bytes()
+                          mode = b"100755" if st.st_mode&0o100 else b"100644"
+                          key,oid = name,gitobj(b"blob",raw)
+                          seen[rel] = (mode,oid.hex())
+                          if rel.startswith(("scripts/","adapters/python-compat/")):
+                              proof.append((rel,f"{mode.decode()}\t{oid.hex()}\t{len(raw)}\t{rel}\n"))
+                      rows.append((key,mode+b" "+name+b"\0"+oid))
+                  return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
+              need(scan(base).hex()==(TREE if patched else BASE) and ci==CI and digest(base/"Cargo.lock")==LOCK)
+              need(len(seen)==(303 if patched else 300) and len(proof)==(59 if patched else 57))
+              expected = ("3a08de44048c05cbff19653a201f0f44067852e6e18f53f1a56277b3911557ed" if patched else
+                          "eb1738d31349b0d2e441b30c6b3c548d4a671d7c5d1a9a180cbe016c76579374")
+              need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
+              return seen
+
+          def clean(repo=R):
+              for d in (D/"cargo-home",*(q/".cargo" for q in (repo,*repo.parents))):
+                  for name in ("config","config.toml","credentials","credentials.toml"):
+                      need(not os.path.lexists(d/name))
+              return PLAIN|dict(PATH=str(BIN)+":/usr/bin:/bin",HOME=str(D/"home"),CARGO_HOME=str(D/"cargo-home"),
+                  CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
+                  CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
+
+          def build(owner,encoded,rev,run,mode,pin,setup):
+              global stage,roots
+              roots = owner
+              roots.both()
+              need(mode in ("calibrate","measure") and re.fullmatch("[a-f0-9]{40}",rev) and re.fullmatch("[0-9]{1,20}",run))
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(os.getuid()!=0 and P(sys.executable)==PY and P.cwd()==W and S.resolve(strict=True)==S)
+              need(S.stat().st_mode&0o777==0o700 and shutil.disk_usage(T).free>=10*1024**3)
+              need(not os.path.lexists(W/"target") and not list(D.iterdir()))
+              R.mkdir(mode=0o700)
+              checked(rev,True)
+              stage = "patch"
+              old = source(False)
+              need(encoded.count(b"\n=ctx=\n")==4)
+              data = encoded.replace(b"\n=ctx=\n",b"\n \n")
+              need(len(data)==24666 and hashlib.sha256(data).hexdigest()==PATCH)
+              patch = S/"codec.patch"
+              with patch.open("xb") as f:
+                  f.write(data)
+              for flags in (["--check"],[]):
+                  need(digest(patch)==PATCH)
+                  invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
+              updated = source()
+              need(old.keys()<=updated.keys())
+              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
+              stage = "rustup"
+              need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
+              invoke(setup,"toolchain","install","1.100.1","--profile","minimal","--no-self-update",timeout=150,
+                     cwd=S,env=dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C.UTF-8",
+                                    RUSTUP_HOME=str(S/"rustup"),CARGO_HOME=str(S/"bootstrap")))
+              stage = "compiler"
+              need(TOOL.resolve(strict=True)==TOOL)
+              for name,commit in REVS.items():
+                  exe = BIN/name
+                  need(exe.resolve(strict=True)==exe and os.access(exe,os.X_OK))
+                  lines = invoke(exe,"-Vv",collect=True).decode().splitlines()
+                  need(lines[0].startswith(name+" 1.100.1 (") and "commit-hash: "+commit in lines and
+                       "host: x86_64-unknown-linux-gnu" in lines)
+              stage = "locked-graph"
+              # Metadata uses an identical clean source copy and cannot populate the actual build target.
+              probe = S/"graph"
+              shutil.copytree(R,probe,symlinks=True,copy_function=shutil.copy)
+              source(base=probe)
+              clean(probe)
+              invoke(PY,"-IBS",probe/".github/ci/verify_dense_cargo_046.py","prepare","1.100.1",D,BIN,
+                     timeout=840,cwd=probe)
+              source(base=probe,built=True)
+              source()
+              need(not os.path.lexists(R/"target"))
+              stage = "normal-build"
+              invoke(BIN/"cargo","build","--locked","--offline","-p","headroom-cli","--bin","headroom",
+                     "--example","headroom-proxy",env=clean(),timeout=480)
+              source(built=True)
+              checked(rev)
+              stage = "receipt"
+              binary = R/"target/debug/headroom"
+              st = binary.lstat()
+              need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=256<<20 and st.st_mode&0o111 and not st.st_mode&0o6022)
+              with binary.open("rb") as f:
+                  need(f.read(6)==b"\x7fELF\x02\x01")
+              sha = digest(binary)
+              receipt = ":".join(("sdk046",run,"1",rev,BASE,TREE,PATCH,LOCK,*REVS.values(),str(st.st_size),sha))
+              if mode=="measure":
+                  need(pin==receipt and pin.rsplit(":",1)[1]==sha)
+              else:
+                  need(not pin)
+              roots.both()
+              return receipt
+          SDK_BUILD
+      - name: Read-only offline verifier literal
+        run: |
+          set -euo pipefail
+          : <<'SDK_MEASURE'
+          """Immutable CPython/normal-CLI capsule. Host preflight never executes the candidate."""
+          import contextlib, hashlib, io, os, re, shutil, sys, tarfile
+          from pathlib import Path as P
+          from types import ModuleType
+
+          S = P("/home/runner/work/_temp/phase-a")
+          G = 1024**3
+          WF = ".github/workflows/headroom-compat-ci.yml"
+          PARENT = "9729bd9d9eca579471e70e5a34f2dccc449c7682"
+          PRE = "2615d56fd7fc1461230a89e8ddc5eb0c0b721a6c2e23c45e62ba71be9b3e30e9"
+          CODE = "07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df"
+          HOST = "5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b"
+          RELEASE = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+          FIX = "0605811eeb3e36438feb816002300158c1adbb4a723d6d9c7163d25230fc0ba7"
+          PORT = {"headroom_codec.py":"3cd3601f5d3c46498e18d80f3b719a7e23ac6b4b03f77e08deb057fb3d6d70de",
+                  "verify_codec.py":"462f142cb038fd36c6513d15b5b61f1d6a8e9d76cfd64674bddef3f6dbf52e59"}
+          stage = "identity"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def load_helper(b):
+              wf = b.invoke("git","show",PARENT+":"+WF,cwd=b.W,collect=True)
+              need(len(wf)==306876 and sha(wf)==PRE)
+              lines,parts = wf.decode().splitlines(),[]
+              for redirect in (">",">>"):
+                  key = "          cat "+redirect+" \"$RUNNER_TEMP/phase-a/image.py\" <<'PY'"
+                  need(lines.count(key)==1)
+                  i = lines.index(key)+1
+                  for line in lines[i:lines.index("          PY",i)]:
+                      need(not line or line.startswith(" "*10))
+                      parts.append(line[10:]+"\n")
+              code = "".join(parts).encode()
+              need(len(code)==30480 and sha(code)==CODE)
+              img = ModuleType("phase_b_image")
+              exec(compile(code,"image.py","exec"),img.__dict__)
+              return img
+
+          def fixture(b):
+              url = ("https://raw.githubusercontent.com/headroomlabs-ai/headroom/"+RELEASE+
+                     "/tests/parity/fixtures/compaction_codec/cases.json")
+              path = S/"cases.json"
+              need(not os.path.lexists(path))
+              out = b.invoke("/usr/bin/curl","--disable","--noproxy","*","--proto","=https","--max-redirs","0",
+                             "--connect-timeout","8","--max-time","27","--fail","--silent","--max-filesize","498468",
+                             "--write-out","%{http_code}","--output",path,url,collect=True,timeout=30)
+              need(out==b"200" and path.resolve(strict=True)==path and path.is_file() and path.stat().st_size==498468)
+              raw = path.read_bytes()
+              need(sha(raw)==FIX and b.gitobj(b"blob",raw).hex()=="16db5d9690417b6f3a4cfbc2b4583de7123a127a")
+              return path
+
+          def capsule(b,img,pin,fixtures):
+              global stage
+              stage = "baseline"
+              img.python()
+              img.linker()
+              img.toolchain(b.TOOL)
+              with contextlib.redirect_stdout(io.StringIO()):
+                  img.closure()
+              host = [img.records[k] for k in sorted(img.records)]
+              need(len(host)==660 and sha(img.encode(host))==HOST)
+              stage = "runtime"
+              py = str(b.PY)
+              exe = "/usr/bin/headroom"
+              loader = "/lib64/ld-linux-x86-64.so.2"
+              files = {}
+              def take(name,path,mode,h):
+                  need(name not in files and mode in (0o444,0o555) and b.digest(path)==h)
+                  need(not path.stat().st_mode&0o6022 and (mode==0o444 or path.stat().st_mode&0o111))
+                  files[name] = (path,mode,h)
+              def apt(name):
+                  _,label,mode,_,h = img.records[name]
+                  need(label.startswith("apt:"))
+                  take(name,img.members[name],mode,h)
+              lib = "/usr/lib/python3.12/"
+              scripts = {k for k in img.records if k.startswith(lib) and k.endswith(".py")
+                         and k[len(lib):].split("/",1)[0] not in {"ensurepip","venv","distutils","site-packages","dist-packages"}}
+              extensions = {k for k in img.records if k.startswith(lib+"lib-dynload/") and k.endswith(".so")}
+              need(len(scripts)>100 and extensions)
+              for key in sorted(scripts|extensions|{py,loader}):
+                  apt(key)
+              fixed = {exe,"/codec/cases.json",*("/codec/"+n for n in PORT)}
+              need(len(fixed)==4 and not files.keys()&fixed)
+              take(exe,b.R/"target/debug/headroom",0o555,pin)
+              take("/codec/cases.json",fixtures,0o444,FIX)
+              for leaf,h in PORT.items():
+                  take("/codec/"+leaf,b.R/"adapters/python-compat"/leaf,0o444,h)
+              pending = list(sorted(extensions|{py,exe,loader}))
+              seen = set()
+              while pending:
+                  key = pending.pop()
+                  path = files[key][0]
+                  with path.open("rb") as f:
+                      magic = f.read(20)
+                  need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
+                  details = img.invoke("/usr/bin/readelf","-Wd",path)
+                  need(not any("("+tag+")" in details for tag in ("RPATH","RUNPATH","FILTER","AUXILIARY","AUDIT","DEPAUDIT")))
+                  if key in (exe,py):
+                      info = img.invoke("/usr/bin/readelf","-Wl",path)
+                      need(re.findall(r"Requesting program interpreter: ([^\]]+)\]",info)==[loader])
+                  if P(key).parent==img.M or key==loader:
+                      need(re.findall(r"\(SONAME\).*?\[([^]]+)\]",details)==[P(key).name])
+                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",details)
+                  need(len(libs)==details.count("(NEEDED)"))
+                  for so in libs:
+                      need(re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[\w.-]+)?|ld-linux-x86-64\.so\.2",so))
+                      target = str(img.M/so)
+                      if target not in files:
+                          apt(target)
+                          pending.append(target)
+                  need(key not in seen)
+                  seen.add(key)
+              plan = scripts|fixed|seen
+              need(files.keys()==plan and len(plan)==len(scripts)+len(seen)+3 and len(files)<=664)
+              stage = "archive"
+              inventory = [[key,files[key][1],files[key][2]] for key in sorted(files)]
+              seal = sha(img.encode(inventory))
+              dirs = {str(d) for f in files for d in P(f).parents if str(d)!="/"}
+              need(not dirs.intersection(files) and "/lib" not in dirs|files.keys())
+              total = sum(p.stat().st_size for p,_,_ in files.values())
+              need(total<=480*1024**2 and shutil.disk_usage(S).free>=3*G)
+              tar = S/"codec.tar"
+              with tarfile.open(tar,"x",format=tarfile.GNU_FORMAT) as archive:
+                  for key in sorted(dirs|files.keys()|{"/lib"}):
+                      t = tarfile.TarInfo(key[1:])
+                      if key=="/lib":
+                          t.type,t.linkname,t.mode = tarfile.SYMTYPE,"usr/lib",0o777
+                      elif key in dirs:
+                          t.type,t.mode = tarfile.DIRTYPE,0o555
+                      else:
+                          path,t.mode,h = files[key]
+                          raw = path.read_bytes()
+                          need(sha(raw)==h)
+                          t.size = len(raw)
+                          archive.addfile(t,io.BytesIO(raw))
+                          continue
+                      archive.addfile(t)
+              need(tar.stat().st_size<512*1024**2 and tar.resolve(strict=True)==tar)
+              return tar,seal
+
+          def measure(b,transport,commit,run_id,receipt):
+              global stage
+              b.roots.both()
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(S==b.S and P.cwd()==b.W and S.resolve(strict=True)==S)
+              fields = receipt.split(":")
+              need(fields[:-2]==["sdk046",run_id,"1",commit,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS.values()])
+              pin = fields[-1]
+              binary = b.R/"target/debug/headroom"
+              need(re.fullmatch("[a-f0-9]{64}",pin) and b.digest(binary)==pin and str(binary.stat().st_size)==fields[-2])
+              b.checked(commit)
+              b.source(built=True)
+              runtime = load_helper(b)
+              stage = "fixture"
+              cases = fixture(b)
+              b.roots.both()
+              archive,seal = capsule(b,runtime,pin,cases)
+              b.roots.both()
+              stage = "import"
+              image = transport.import_tar(archive)
+              stage = "create"
+              argv = ["/usr/bin/python3.12","-IBS","/codec/verify_codec.py","/codec/cases.json",
+                      "--candidate","/usr/bin/headroom","--sha256",pin]
+              variables = ["PATH=/usr/bin","HOME=/tmp","LANG=C.UTF-8",
+                           "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+              opts = "rw,noexec,nodev,nosuid,size=33554432,mode=1777"
+              restrictions = ["--network=none","--pull=never","--read-only","--user=65534:65534",
+                  "--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                  "--pids-limit=64","--cpus=2","--ipc=none","--memory=2g","--memory-swap=2g","--workdir=/tmp",
+                  "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables)]
+              cid = transport.create(restrictions,argv)
+              def secure(d):
+                  nonce = d.nonce
+                  fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                            "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                            "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                            "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                            "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                            "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                            "HostConfig.DeviceRequests","Mounts")
+                  got = d.details("container",cid,*fields)
+                  expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                              True,False,64,2*G,2*G,2000000000,"none",False,["ALL"],["no-new-privileges"],
+                              "none",{"/tmp":opts}]
+                  need(len(got)==30 and runtime.encode(got[:22])==runtime.encode(expected))
+                  need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+              stage = "transport"
+              expected = f"native {FIX} cases=193 arrays=109 null=84 exact=43\n"
+              transport.start(secure,expected.encode("ascii"))
+              stage = "post"
+              b.source(built=True)
+              b.checked(commit)
+              b.roots.both()
+              need(b.digest(binary)==pin and b.digest(cases)==FIX)
+              return " ".join(("SDK-NATIVE-046/1",expected.strip(),"trial",commit,"scratch",b.TREE,
+                               "cli",pin,"inventory",seal,"image",image))
+          SDK_MEASURE
+      - name: Build standard CLI only; issue run-specific receipt after teardown
+        id: trust
+        timeout-minutes: 33
+        run: |
+          set -euo pipefail
+          umask 022
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
+            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          rc=0
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
+            /usr/bin/timeout -k 70s 1850s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "" 2>/dev/null <<'SDK_CONTROLLER'
+          import os, shutil, signal, stat, time, sys, re, hashlib, tempfile, subprocess as sp
+          from types import ModuleType
+          from pathlib import Path
+
+          T = Path("/home/runner/work/_temp")
+          S,D = T/"phase-a",T/"dense-work"
+          OPEN = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+          SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
+          class Deadline(BaseException):
+              pass
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def stamp(st):
+              need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid())
+              return st.st_dev,st.st_ino
+
+          class Roots:
+              def __init__(self):
+                  self.held = {}
+                  self.writer = None
+                  need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0 and T.resolve(strict=True)==T)
+                  self.fd = os.open(T,OPEN)
+                  self.anchor = stamp(os.fstat(self.fd))
+                  self.parent()
+
+              def parent(self):
+                  need(T.resolve(strict=True)==T and stamp(T.lstat())==self.anchor==stamp(os.fstat(self.fd)))
+
+              def verify(self,p):
+                  self.parent()
+                  fd,key = self.held[p]
+                  current = os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                  need(stamp(current)==key==stamp(os.fstat(fd)) and key[0]==self.anchor[0])
+                  need(stat.S_IMODE(current.st_mode)==0o700 and p.resolve(strict=True)==p)
+
+              def create(self,p):
+                  need(p in (S,D) and p.parent==T and p not in self.held)
+                  old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      self.parent()
+                      os.mkdir(p.name,mode=0o700,dir_fd=self.fd)  # pre-existing => never adopt
+                      fd = os.open(p.name,OPEN,dir_fd=self.fd)
+                      self.held[p] = (fd,stamp(os.fstat(fd)))
+                      self.verify(p)
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,old)
+
+              def both(self):
+                  self.verify(S)
+                  self.verify(D)
+
+              def settle(self):
+                  p = self.writer
+                  if p is None:
+                      return
+                  if p.poll() is None:
+                      need(os.getpgid(p.pid)==p.pid)
+                      try:
+                          os.killpg(p.pid,signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      p.wait(timeout=3)
+                  for _ in range(40):
+                      try:
+                          os.killpg(p.pid,0)
+                      except ProcessLookupError:
+                          self.writer = None
+                          return
+                      time.sleep(.05)
+                  raise ValueError()
+
+              def execute(self,args,cwd,env,timeout,collect):
+                  self.both()
+                  need(self.writer is None)
+                  with tempfile.TemporaryFile(dir=S) as out:
+                      old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                      try:
+                          self.writer = sp.Popen(args,cwd=cwd,env=env,start_new_session=True,stdin=sp.DEVNULL,
+                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,old),
+                              stdout=out if collect else sp.DEVNULL,stderr=sp.DEVNULL)
+                      finally:
+                          signal.pthread_sigmask(signal.SIG_SETMASK,old)
+                      rc = self.writer.wait(timeout=timeout)
+                      self.settle()
+                      self.both()
+                      need(rc==0 and out.tell()<1<<20)
+                      out.seek(0)
+                      return out.read()
+
+              def erase(self,end):
+                  failures = 0
+                  try:
+                      self.settle()
+                      for p in (D,S):
+                          if p not in self.held:
+                              continue
+                          fd,_ = self.held[p]
+                          try:
+                              need(time.monotonic()<end)
+                              self.verify(p)
+                              shutil.rmtree(p.name,dir_fd=self.fd)
+                              self.parent()
+                              try:
+                                  os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                              except FileNotFoundError:
+                                  need(os.fstat(fd).st_nlink==0)
+                              else:
+                                  raise ValueError()
+                          except Exception:
+                              failures += 1
+                          finally:
+                              os.close(fd)
+                  finally:
+                      os.close(self.fd)
+                  need(not failures and time.monotonic()<end)
+
+          def guarded(role,make_transport,work):
+              # Single-use owner in the step's main thread. No untrusted child or file before this point.
+              global cleanup_error
+              need(role in ("calibrate","measure"))
+              start = time.monotonic()
+              work_end = start+(1650 if role=="calibrate" else 2330)
+              phase,until,interrupted = "work",work_end,False
+              roots = transport = None
+              def alarm(sig,_):
+                  nonlocal interrupted
+                  if sig==signal.SIGALRM:
+                      if time.monotonic()<until:  # stale timer during transition
+                          signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                          return
+                      raise Deadline()
+                  interrupted = True
+                  if phase=="work":
+                      raise KeyboardInterrupt()
+              for signum in SIGS:
+                  signal.signal(signum,alarm)
+              def arm(label,end):
+                  nonlocal phase,until
+                  prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      phase,until = label,end
+                      signal.setitimer(signal.ITIMER_REAL,max(.001,end-time.monotonic()))
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+              arm("work",work_end)
+              try:
+                  roots = Roots()
+                  roots.create(S)
+                  roots.create(D)
+                  if role=="measure":
+                      transport = make_transport(work_end,roots)  # constructor: NO Docker operations
+                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
+                  need(time.monotonic()<work_end and not interrupted)
+                  roots.both()
+              finally:
+                  try:
+                      arm("transport",min(time.monotonic()+100,work_end+100))
+                      if transport is not None:
+                          transport.purge(until)
+                      need(time.monotonic()<until)
+                  except BaseException:
+                      cleanup_error = "transport-cleanup"
+                      raise
+                  finally:
+                      try:
+                          arm("local",min(time.monotonic()+45,work_end+145))
+                          if roots is not None:
+                              roots.erase(until)
+                          need(time.monotonic()<until)
+                          signal.setitimer(signal.ITIMER_REAL,0)
+                          phase = "work"
+                      except BaseException:
+                          cleanup_error = "local-cleanup"
+                          raise
+              need(not interrupted)
+              return result
+
+          # The immutable checkout holds transparent data blocks only; each job re-extracts and authenticates its own.
+          role = "calibrate"
+          WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
+          PINS = {
+              "SDK_PATCH_A":"1afd6b4da1d031bff6a373095bec660c93d4d21f93ad84d5ed357e1168f84b52",
+              "SDK_PATCH_B":"45e5cc55a0642aefd819016c1ec723af792823d7f4987785d9b1e3c4a1c8f75c",
+              "SDK_BUILD":"841d2329816ecc85184defa24c34a9b6605ca02d8e5f17695fdd94d545133938",
+              "SDK_MEASURE":"7889d58477e7c18fff027a5b47bf05a10ed3ecbcaa58a65ed8a237f3086493d0",
+          }
+          stage = "preflight"
+          driver = cleanup_error = None
+
+          def payloads():
+              need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<524288)
+              lines = WF.read_bytes().split(b"\n")
+              data = {}
+              for block,pin in PINS.items():
+                  mark = ("          : <<'"+block+"'").encode("ascii")
+                  stop = ("          "+block).encode("ascii")
+                  need(lines.count(mark)==lines.count(stop)==1)
+                  start = lines.index(mark)+1
+                  rows = lines[start:lines.index(stop,start)]
+                  need(rows and all(not l or l.startswith(b" "*10) for l in rows))
+                  raw = b"".join(l[10:]+b"\n" for l in rows)
+                  need(hashlib.sha256(raw).hexdigest()==pin)
+                  data[block] = raw
+              return data
+
+          def module(name,raw):
+              need(hashlib.sha256(raw).hexdigest()==PINS[name])
+              m = ModuleType(name)
+              exec(compile(raw,name,"exec"),m.__dict__)
+              return m
+
+          def work(roots,transport,end):
+              global stage,driver
+              stage = "sources"
+              roots.both()
+              data = payloads()
+              build = driver = module("SDK_BUILD",data["SDK_BUILD"])
+              need(build.W==Path.cwd() and build.S==S and build.D==D)
+              need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
+              need((role=="calibrate" and not previous) or
+                   (role=="measure" and 300<len(previous)<1024 and re.fullmatch(r"sdk046:[a-f0-9:]+",previous)))
+              (S/"home").mkdir(mode=0o700)
+              (S/"bootstrap").mkdir(mode=0o700)
+              roots.both()
+              encoded = data["SDK_PATCH_A"]+data["SDK_PATCH_B"]
+              receipt = build.build(roots,encoded,commit,runid,role,previous,Path(setup))
+              roots.both()
+              need(len(receipt)<1024 and re.fullmatch(r"sdk046:[a-f0-9:]+",receipt))
+              if role=="calibrate":
+                  need(transport is None)
+                  return receipt
+              need(transport is not None and previous==receipt)
+              driver = module("SDK_MEASURE",data["SDK_MEASURE"])
+              report = driver.measure(build,transport,commit,runid,previous)
+              need(len(report)<1024 and re.fullmatch(r"SDK-NATIVE-046/1 [a-z0-9:= ]+",report))
+              return report
+
+          try:
+              _,commit,runid,setup,previous = sys.argv
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(Path(sys.executable)==Path("/usr/bin/python3.12"))
+              receipt = guarded(role,None,work)
+          except BaseException as error:
+              label = cleanup_error or getattr(driver,"stage",stage)
+              if label not in ("preflight","sources","setup","patch","rustup","compiler","locked-graph",
+                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
+                               "create","transport","post","transport-cleanup","local-cleanup"):
+                  label = "invalid"
+              kind = "timeout" if isinstance(error,(Deadline,sp.TimeoutExpired)) else "invalid"
+              print("SDK stop:"+label+":"+kind)
+              sys.exit(2)
+          print(receipt)
+          SDK_CONTROLLER
+          ) || rc=$?
+          if [[ "$rc" != 0 ]]; then
+            if [[ "$report" =~ ^SDK\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+              printf '%s\n' "$report"
+            else
+              echo 'SDK guard failed'
+            fi
+            exit 2
+          fi
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
+            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          done
+          [[ "$report" =~ ^sdk046:[a-f0-9:]+$ ]] || exit 2
+          printf 'SDK build only %s\n' "$report"
+          printf 'receipt=%s\n' "$report" >> "$GITHUB_OUTPUT"
+
+  sdk_measure:
+    name: SDK native 046 / rebuild, seal and verify 193 synthetic cases
+    needs: sdk_calibrate
+    if: >-
+      github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
+      github.event.head_commit.message == 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574'
+    env:
+      APPROVED_SHAPE: >-
+        ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
+        github.event.created == false && github.event.deleted == false &&
+        github.event.forced == false && github.run_attempt == '1' &&
+        github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
+        github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
+      REFERENCE_RECEIPT: ${{ needs.sdk_calibrate.outputs.receipt }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the exact SDK job shape
+        run: |
+          set -euo pipefail
+          test "$APPROVED_SHAPE" = true
+          test "$GITHUB_REPOSITORY" = sahenjp/headroom
+          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_ACTOR" = sahenjp
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$ImageOS" = ubuntu24
+          test "$ImageVersion" = 20261129.29.1
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          set-safe-directory: false
+          fetch-depth: 2
+          ref: ${{ github.sha }}
+      - name: Require exactly one workflow-only child; preserve the public product
+        run: |
+          set -euo pipefail
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
+          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
+          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
+          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
+          parent=9729bd9d9eca579471e70e5a34f2dccc449c7682
+          workflow=.github/workflows/headroom-compat-ci.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial SDK native 7c4cc479 ab80f4d3 9729bd9d 587df574'
+          test "$(git show -s --format=%P HEAD)" = "$parent"
+          test "$(git rev-parse "$parent^{tree}")" = 0a4894458019a060d5ce641731a13dacaf89bf65
+          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 2615d56fd7fc1461230a89e8ddc5eb0c0b721a6c2e23c45e62ba71be9b3e30e9
+          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
+          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sha256sum "$workflow"
+      - name: Independently rebuild, verify public SDK opt-in offline and require teardown
+        timeout-minutes: 44
+        run: |
+          set -euo pipefail
+          umask 022
+          setup=$(command -v rustup)
+          test -f "$setup" && test -x "$setup" || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
+            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          rc=0
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
+            /usr/bin/timeout -k 70s 2540s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "$REFERENCE_RECEIPT" 2>/dev/null <<'SDK_CONTROLLER'
+          import os, shutil, signal, stat, time, sys, re, hashlib, tempfile, subprocess as sp
+          from types import ModuleType
+          from pathlib import Path
+
+          T = Path("/home/runner/work/_temp")
+          S,D = T/"phase-a",T/"dense-work"
+          OPEN = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
+          SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
+          class Deadline(BaseException):
+              pass
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def stamp(st):
+              need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid())
+              return st.st_dev,st.st_ino
+
+          class Roots:
+              def __init__(self):
+                  self.held = {}
+                  self.writer = None
+                  need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0 and T.resolve(strict=True)==T)
+                  self.fd = os.open(T,OPEN)
+                  self.anchor = stamp(os.fstat(self.fd))
+                  self.parent()
+
+              def parent(self):
+                  need(T.resolve(strict=True)==T and stamp(T.lstat())==self.anchor==stamp(os.fstat(self.fd)))
+
+              def verify(self,p):
+                  self.parent()
+                  fd,key = self.held[p]
+                  current = os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                  need(stamp(current)==key==stamp(os.fstat(fd)) and key[0]==self.anchor[0])
+                  need(stat.S_IMODE(current.st_mode)==0o700 and p.resolve(strict=True)==p)
+
+              def create(self,p):
+                  need(p in (S,D) and p.parent==T and p not in self.held)
+                  old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      self.parent()
+                      os.mkdir(p.name,mode=0o700,dir_fd=self.fd)  # pre-existing => never adopt
+                      fd = os.open(p.name,OPEN,dir_fd=self.fd)
+                      self.held[p] = (fd,stamp(os.fstat(fd)))
+                      self.verify(p)
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,old)
+
+              def both(self):
+                  self.verify(S)
+                  self.verify(D)
+
+              def settle(self):
+                  p = self.writer
+                  if p is None:
+                      return
+                  if p.poll() is None:
+                      need(os.getpgid(p.pid)==p.pid)
+                      try:
+                          os.killpg(p.pid,signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      p.wait(timeout=3)
+                  for _ in range(40):
+                      try:
+                          os.killpg(p.pid,0)
+                      except ProcessLookupError:
+                          self.writer = None
+                          return
+                      time.sleep(.05)
+                  raise ValueError()
+
+              def execute(self,args,cwd,env,timeout,collect):
+                  self.both()
+                  need(self.writer is None)
+                  with tempfile.TemporaryFile(dir=S) as out:
+                      old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                      try:
+                          self.writer = sp.Popen(args,cwd=cwd,env=env,start_new_session=True,stdin=sp.DEVNULL,
+                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,old),
+                              stdout=out if collect else sp.DEVNULL,stderr=sp.DEVNULL)
+                      finally:
+                          signal.pthread_sigmask(signal.SIG_SETMASK,old)
+                      rc = self.writer.wait(timeout=timeout)
+                      self.settle()
+                      self.both()
+                      need(rc==0 and out.tell()<1<<20)
+                      out.seek(0)
+                      return out.read()
+
+              def erase(self,end):
+                  failures = 0
+                  try:
+                      self.settle()
+                      for p in (D,S):
+                          if p not in self.held:
+                              continue
+                          fd,_ = self.held[p]
+                          try:
+                              need(time.monotonic()<end)
+                              self.verify(p)
+                              shutil.rmtree(p.name,dir_fd=self.fd)
+                              self.parent()
+                              try:
+                                  os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
+                              except FileNotFoundError:
+                                  need(os.fstat(fd).st_nlink==0)
+                              else:
+                                  raise ValueError()
+                          except Exception:
+                              failures += 1
+                          finally:
+                              os.close(fd)
+                  finally:
+                      os.close(self.fd)
+                  need(not failures and time.monotonic()<end)
+
+          def guarded(role,make_transport,work):
+              # Single-use owner in the step's main thread. No untrusted child or file before this point.
+              global cleanup_error
+              need(role in ("calibrate","measure"))
+              start = time.monotonic()
+              work_end = start+(1650 if role=="calibrate" else 2330)
+              phase,until,interrupted = "work",work_end,False
+              roots = transport = None
+              def alarm(sig,_):
+                  nonlocal interrupted
+                  if sig==signal.SIGALRM:
+                      if time.monotonic()<until:  # stale timer during transition
+                          signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                          return
+                      raise Deadline()
+                  interrupted = True
+                  if phase=="work":
+                      raise KeyboardInterrupt()
+              for signum in SIGS:
+                  signal.signal(signum,alarm)
+              def arm(label,end):
+                  nonlocal phase,until
+                  prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                  try:
+                      phase,until = label,end
+                      signal.setitimer(signal.ITIMER_REAL,max(.001,end-time.monotonic()))
+                  finally:
+                      signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+              arm("work",work_end)
+              try:
+                  roots = Roots()
+                  roots.create(S)
+                  roots.create(D)
+                  if role=="measure":
+                      transport = make_transport(work_end,roots)  # constructor: NO Docker operations
+                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
+                  need(time.monotonic()<work_end and not interrupted)
+                  roots.both()
+              finally:
+                  try:
+                      arm("transport",min(time.monotonic()+100,work_end+100))
+                      if transport is not None:
+                          transport.purge(until)
+                      need(time.monotonic()<until)
+                  except BaseException:
+                      cleanup_error = "transport-cleanup"
+                      raise
+                  finally:
+                      try:
+                          arm("local",min(time.monotonic()+45,work_end+145))
+                          if roots is not None:
+                              roots.erase(until)
+                          need(time.monotonic()<until)
+                          signal.setitimer(signal.ITIMER_REAL,0)
+                          phase = "work"
+                      except BaseException:
+                          cleanup_error = "local-cleanup"
+                          raise
+              need(not interrupted)
+              return result
+
+          import json, resource, uuid
+
+          class Transient(Exception):
+              pass
+
+          class OwnedDocker:
+              def __init__(self,end,roots):
+                  self.roots = roots
+                  self.end = end
+                  self.nonce = "sdk046-"+uuid.uuid4().hex
+                  self.selector = "sdk_native046="+self.nonce
+                  self.tags = {"sdk_native046":self.nonce}
+                  self.image = self.cid = None
+                  self.importing = self.creating = self.started = False
+                  self.import_pending = self.create_pending = False
+
+              def rpc(self,*args,seconds=6,stdin=sp.DEVNULL,cap=8192):
+                  self.roots.both()
+                  def bound():
+                      resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap))
+                  wait = min(seconds,self.end-time.monotonic())
+                  need(wait>.05)
+                  env = dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C")
+                  with tempfile.TemporaryFile(dir=S) as a, tempfile.TemporaryFile(dir=S) as b:
+                      r = sp.run(["/usr/bin/docker",*args],stdin=stdin,cwd=S,env=env,stdout=a,stderr=b,
+                                 preexec_fn=bound,timeout=wait)
+                      need(a.tell()<cap and b.tell()<cap)
+                      a.seek(0)
+                      b.seek(0)
+                      return r.returncode,a.read(cap),b.read(cap)
+
+              def ok(self,*args,**kwargs):
+                  code,out,err = self.rpc(*args,**kwargs)
+                  if code:
+                      raise Transient()
+                  need(not err)
+                  return out
+
+              def exact(self,kind,val):
+                  need(kind in ("image","container") and isinstance(val,str))
+                  need(re.fullmatch(("sha256:" if kind=="image" else "")+"[0-9a-f]{64}",val))
+                  return val
+
+              def one(self,kind,query):
+                  rows = self.ok(kind,"ls","-aq","--no-trunc","--filter",query,seconds=5).decode("ascii").splitlines()
+                  need(len(rows)<=1)
+                  return self.exact(kind,rows[0]) if rows else None
+
+              def locate(self,kind):
+                  key = self.one(kind,"label="+self.selector)
+                  if kind=="container" and key!=self.one(kind,"name=^/"+self.nonce+"$"):
+                      raise Transient()
+                  return key
+
+              def details(self,kind,key,*fields):
+                  fmt = "\n".join("{{json ."+x+"}}" for x in fields)
+                  raw = self.ok(kind,"inspect","--format",fmt,self.exact(kind,key))
+                  rows = [json.loads(line) for line in raw.splitlines()]
+                  need(len(rows)==len(fields))
+                  return rows
+
+              def own_image(self,key):
+                  need(self.importing and self.image in (None,key))
+                  ident,labels,tags,digests = self.details("image",key,"Id","Config.Labels","RepoTags","RepoDigests")
+                  need((ident,labels)==(key,self.tags) and tags in (None,[]) and digests in (None,[]))
+
+              def own_container(self,key):
+                  need(self.creating and self.cid in (None,key) and self.image)
+                  need(self.details("container",key,"Id","Name","Image","Config.Labels")==
+                       [key,"/"+self.nonce,self.image,self.tags])
+
+              def import_tar(self,archive):
+                  need(not self.importing and self.end-time.monotonic()>600)
+                  need(self.ok("info","--format","{{.DockerRootDir}}",seconds=15).strip()==b"/var/lib/docker")
+                  need(os.stat("/var/lib/docker").st_dev==S.stat().st_dev)
+                  need(archive==S/"codec.tar" and archive.resolve(strict=True)==archive and archive.is_file())
+                  need(archive.stat().st_size<512*1024**2 and shutil.disk_usage(S).free>3*archive.stat().st_size+1024**3)
+                  need(not self.locate("image") and not self.locate("container"))
+                  with archive.open("rb") as source:
+                      self.importing = self.import_pending = True
+                      out = self.ok("image","import","--change","LABEL "+self.selector,"-",seconds=120,stdin=source)
+                  self.image = self.exact("image",out.strip().decode("ascii"))
+                  need(self.locate("image")==self.image)
+                  self.own_image(self.image)
+                  self.import_pending = False
+                  return self.image
+
+              def create(self,restrictions,argv):
+                  # restrictions is the literal, reviewed SDK security/env vector, no caller input.
+                  need(self.image and not self.import_pending and not self.creating)
+                  self.creating = self.create_pending = True
+                  out = self.ok("container","create","--name",self.nonce,"--label",self.selector,
+                                *restrictions,self.image,*argv,seconds=20)
+                  self.cid = self.exact("container",out.strip().decode("ascii"))
+                  need(self.locate("container")==self.cid)
+                  self.own_container(self.cid)
+                  self.create_pending = False
+                  return self.cid
+
+              def start(self,inspect_restrictions,expected):
+                  need(self.cid and not self.create_pending and not self.started)
+                  inspect_restrictions(self)   # all original exact 30 fields, now self.details(...)
+                  need(self.end-time.monotonic()>370)
+                  self.started = True
+                  rc,out,err = self.rpc("container","start","-a",self.cid,seconds=360,cap=4096)
+                  status = self.details("container",self.cid,"State.Status","State.OOMKilled","State.ExitCode")
+                  need(json.dumps(status,separators=(",",":"))=='["exited",false,0]')
+                  need(rc==0 and not err and out==expected)
+
+              def absent_image(self):
+                  key = self.exact("image",self.image)
+                  rc,out,err = self.rpc("image","inspect","--format","{{json .Id}}",key,seconds=5)
+                  if rc==0:
+                      need(not err and json.loads(out)==key)
+                      return False
+                  if (rc==1 and out.strip() in (b"",b"[]") and
+                      re.fullmatch(rb"(?:Error response from daemon: |Error: )No such (?:image|object): "+
+                                   re.escape(key.encode()),err.strip())):
+                      return True
+                  raise Transient()
+
+              def purge(self,end):
+                  if not self.importing:
+                      return
+                  self.end = end
+                  settle = time.monotonic()+(30 if self.import_pending or self.create_pending else 0)
+                  quiet = 0
+                  for _ in range(96):
+                      need(time.monotonic()<end)
+                      try:
+                          found = self.locate("container")
+                          if found:
+                              self.own_container(found)
+                              self.cid = found
+                              self.ok("container","rm","--force",self.cid,seconds=10)
+                              quiet = 0
+                          elif self.cid and self.one("container","id="+self.cid) is not None:
+                              raise Transient()
+                          elif self.create_pending and time.monotonic()<settle:
+                              quiet = 0  # never drop image under delayed create
+                          else:
+                              found = self.locate("image")
+                              if found:
+                                  self.own_image(found)
+                                  self.image = found
+                                  self.ok("image","rm",self.image,seconds=15)
+                                  quiet = 0
+                              elif self.image and not self.absent_image():
+                                  raise Transient()
+                              elif time.monotonic()>=settle:
+                                  quiet += 1
+                                  if quiet==3:
+                                      return
+                              else:
+                                  quiet = 0
+                      except (Transient,sp.TimeoutExpired,OSError):
+                          quiet = 0
+                      time.sleep(min(1,max(0,end-time.monotonic())))
+                  raise ValueError()
+
+          # The immutable checkout holds transparent data blocks only; each job re-extracts and authenticates its own.
+          role = "measure"
+          WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
+          PINS = {
+              "SDK_PATCH_A":"1afd6b4da1d031bff6a373095bec660c93d4d21f93ad84d5ed357e1168f84b52",
+              "SDK_PATCH_B":"45e5cc55a0642aefd819016c1ec723af792823d7f4987785d9b1e3c4a1c8f75c",
+              "SDK_BUILD":"841d2329816ecc85184defa24c34a9b6605ca02d8e5f17695fdd94d545133938",
+              "SDK_MEASURE":"7889d58477e7c18fff027a5b47bf05a10ed3ecbcaa58a65ed8a237f3086493d0",
+          }
+          stage = "preflight"
+          driver = cleanup_error = None
+
+          def payloads():
+              need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<524288)
+              lines = WF.read_bytes().split(b"\n")
+              data = {}
+              for block,pin in PINS.items():
+                  mark = ("          : <<'"+block+"'").encode("ascii")
+                  stop = ("          "+block).encode("ascii")
+                  need(lines.count(mark)==lines.count(stop)==1)
+                  start = lines.index(mark)+1
+                  rows = lines[start:lines.index(stop,start)]
+                  need(rows and all(not l or l.startswith(b" "*10) for l in rows))
+                  raw = b"".join(l[10:]+b"\n" for l in rows)
+                  need(hashlib.sha256(raw).hexdigest()==pin)
+                  data[block] = raw
+              return data
+
+          def module(name,raw):
+              need(hashlib.sha256(raw).hexdigest()==PINS[name])
+              m = ModuleType(name)
+              exec(compile(raw,name,"exec"),m.__dict__)
+              return m
+
+          def work(roots,transport,end):
+              global stage,driver
+              stage = "sources"
+              roots.both()
+              data = payloads()
+              build = driver = module("SDK_BUILD",data["SDK_BUILD"])
+              need(build.W==Path.cwd() and build.S==S and build.D==D)
+              need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
+              need((role=="calibrate" and not previous) or
+                   (role=="measure" and 300<len(previous)<1024 and re.fullmatch(r"sdk046:[a-f0-9:]+",previous)))
+              (S/"home").mkdir(mode=0o700)
+              (S/"bootstrap").mkdir(mode=0o700)
+              roots.both()
+              encoded = data["SDK_PATCH_A"]+data["SDK_PATCH_B"]
+              receipt = build.build(roots,encoded,commit,runid,role,previous,Path(setup))
+              roots.both()
+              need(len(receipt)<1024 and re.fullmatch(r"sdk046:[a-f0-9:]+",receipt))
+              if role=="calibrate":
+                  need(transport is None)
+                  return receipt
+              need(transport is not None and previous==receipt)
+              driver = module("SDK_MEASURE",data["SDK_MEASURE"])
+              report = driver.measure(build,transport,commit,runid,previous)
+              need(len(report)<1024 and re.fullmatch(r"SDK-NATIVE-046/1 [a-z0-9:= ]+",report))
+              return report
+
+          try:
+              _,commit,runid,setup,previous = sys.argv
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
+              need(Path(sys.executable)==Path("/usr/bin/python3.12"))
+              receipt = guarded(role,OwnedDocker,work)
+          except BaseException as error:
+              label = cleanup_error or getattr(driver,"stage",stage)
+              if label not in ("preflight","sources","setup","patch","rustup","compiler","locked-graph",
+                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
+                               "create","transport","post","transport-cleanup","local-cleanup"):
+                  label = "invalid"
+              kind = "timeout" if isinstance(error,(Deadline,sp.TimeoutExpired)) else "invalid"
+              print("SDK stop:"+label+":"+kind)
+              sys.exit(2)
+          print(receipt)
+          SDK_CONTROLLER
+          ) || rc=$?
+          if [[ "$rc" != 0 ]]; then
+            if [[ "$report" =~ ^SDK\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+              printf '%s\n' "$report"
+            else
+              echo 'SDK guard failed'
+            fi
+            exit 2
+          fi
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
+            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          done
+          [[ "$report" =~ ^SDK-NATIVE-046/1\ [a-z0-9:=\ ]+$ ]] || exit 2
+          printf '%s\n' "$report"
