@@ -149,6 +149,85 @@ a complete parser or provider certification. Contracts adapted from
 and [utils.py](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/utils.py),
 © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
 
+## Preview provider cache policies locally
+
+`headroom_cache_policy.py` and `headroom_google_cache.py` use only the
+standard library. Run these planners on JSON messages, including
+the output of a verified Rust call. This
+is a **preview**, not a lossless compressor: normalizing whitespace,
+moving dates or proposing cache breakpoints can change meaning or cost.
+The bridge never applies these plans or sends them to a provider.
+
+```python
+from headroom_cache_policy import AnthropicCacheOptimizer, OptimizationContext
+
+planner = AnthropicCacheOptimizer()
+plan = planner.optimize(messages, OptimizationContext())
+print(plan.metrics.cacheable_tokens, plan.metrics.breakpoints_inserted)
+```
+
+- `AnthropicCacheOptimizer` ranks system, tools and example sections and
+  proposes up to four breakpoints. It will not overwrite a conflicting
+  block policy. Constructor limits are clamped on a private config copy;
+  per-call overrides outside zero to four breakpoints raise `ValueError`.
+- `OpenAICacheOptimizer` previews the SDK's regex, label and entropy
+  detection, whitespace normalization and chunk-aligned prefix estimates.
+  Neither planner accepts custom patterns, NER or semantic caching.
+- The returned `CacheResult` holds proposed messages, not a record of a
+  cache write. An enabled plan works on a copy. A disabled plan returns the
+  original list unchanged. The planner keeps just the last metrics and a
+  short prefix hash. Use one instance per conversation.
+- Hashes, token estimates, hit flags, TTLs and cost multipliers are SDK
+  v0.46.0 conventions, not real usage, current prices or proof of a hit.
+  No model, semantic lookup or provider client is started.
+
+For a local Google CachedContent preview:
+
+```python
+from headroom_google_cache import GoogleCacheOptimizer
+from headroom_cache_policy import OptimizationContext
+
+planner = GoogleCacheOptimizer()
+analysis = planner.analyze_cacheability(messages, OptimizationContext())
+print(analysis.is_cacheable, analysis.tokens_below_minimum)
+```
+
+Google estimates use the v0.46 threshold of 32,768 tokens and a text
+length heuristic. As in that version, `optimize` analyzes even a disabled
+config, leaves the original messages unchanged and looks up only explicitly
+registered metadata. `register_cache`, TTL changes, cleanup and import/export
+operate **only in that instance**, never on a Google resource. Use one
+instance per model and conversation. Unknown IDs, expired entries and
+conflicting ID/hash registrations cannot substitute another prefix.
+Metadata snapshots are copied, not shared mutable objects. Keep secrets
+and conversation data out of metadata.
+
+The optional creation and request helpers return **drafts**, not verified
+provider payloads. To avoid silently omitting parts, limit drafts to one
+leading plain system message without annotations. A request draft also
+requires matching metadata, token estimate and at least 60 seconds of TTL.
+The upstream helper is more permissive. A short prefix hash or a reported
+hit does **not** prove provider-side content, identity, price or availability.
+Never forward a draft without independently checking its prefix and scope.
+
+In the pinned SDK environment, compare complete plans, prefixes, warnings
+and estimates against 15 OpenAI, nine Anthropic and five Google histories:
+
+```sh
+python -IB adapters/python-compat/verify_cache_policy.py /path/to/headroom/tests
+```
+
+The runner checks all three test-file digests, reads bounded literal fixtures
+without executing test code and blocks network and subprocess calls.
+The full `--reference` suite additionally compares plans on actual local
+Rust JSON results. Adapted from the pinned
+[cache contracts](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/base.py),
+[Anthropic](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/anthropic.py),
+[OpenAI](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/openai.py),
+[Google](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/google.py)
+and [dynamic detection](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/cache/dynamic_detector.py)
+modules, © 2025 Headroom Contributors, [Apache-2.0](../../crates/headroom-core/LICENSE-APACHE).
+
 ## Independent relevance scoring (Python only)
 
 `headroom_relevance.py` is a standard-library implementation of the
@@ -464,14 +543,14 @@ The first command checks the installed SDK manifest and emits JSON:
 every [public export](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/__init__.py),
 its signature (if callable), dataclass fields and bridge status. It also
 checks the parameter names, binding and defaults on the supported
-compression, simulation, shared-context, counter, scoring, hook and cache
-detector methods.
+compression, simulation, shared-context, counter, scoring, hook,
+cache-detector and cache-policy methods.
 Changed signatures, missing exports or a mismatching SDK fail the check.
 A successful inventory is **not**
 a compatibility verdict. Of 88 exports, six delegate to Python unchanged,
-31 have partial support (including five counter/waste APIs, six local
-scoring interfaces, seven hook/lifecycle exports and nine parser, cache
-and diagnostic records or interfaces), and 51 are absent.
+40 have partial support (including five counter/waste APIs, six local
+scoring interfaces, seven hook/lifecycle exports, nine parser, cache
+and diagnostic interfaces, and nine cache-policy exports), and 42 are absent.
 No entire export is counted as proven native parity (`matches`).
 `gaps` includes delegated and partial APIs. This inventory covers the
 top-level SDK, not every CLI, extension, nested method or provider.

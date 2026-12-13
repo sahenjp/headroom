@@ -1,11 +1,10 @@
-//! Deterministic extractive prose compressor.
+//! Extractive prose compression, with no I/O or implicit worker.
 //!
-//! [`TextCrusher::compress`] splits text into sentences, scores each segment
-//! by context relevance (BM25), recency and salience, then keeps segments in
-//! score order until the requested character budget is reached. Kept text is
-//! emitted verbatim — nothing is ever paraphrased — and near-duplicate
-//! segments (word 4-shingle Jaccard) are suppressed so repeated phrasing does
-//! not consume the budget.
+//! The non-CJK path uses the v0.46.0 byte budget, BM25 scoring and
+//! global word trigrams. CJK prose retains the port's local bigram
+//! fallback; it is not the release's dictionary-based segmentation.
+
+mod preview;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -30,7 +29,7 @@ const SALIENCE_LENGTH_BASIS: f64 = 200.0;
 /// Configuration for [`TextCrusher`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextCrusherConfig {
-    /// Fraction of the original characters to keep (0.0 - 1.0).
+    /// Target fraction to keep (non-CJK: UTF-8 bytes, clamped to 0.05–1.0).
     pub target_ratio: f64,
     /// Weight of segment recency (later segments score higher).
     pub w_recency: f64,
@@ -38,9 +37,9 @@ pub struct TextCrusherConfig {
     pub w_relevance: f64,
     /// Weight of cue-word salience.
     pub w_salience: f64,
-    /// Segments shorter than this are merged into the previous one.
+    /// Short segments are downweighted; the CJK fallback merges them.
     pub min_segment_chars: usize,
-    /// Word 4-shingle Jaccard similarity at which two segments are near-duplicates.
+    /// Fraction of previously seen shingles at which to skip a segment.
     pub near_dup_threshold: f64,
     /// Inputs with fewer segments are returned unchanged.
     pub min_segments_for_crush: usize,
@@ -72,15 +71,15 @@ pub struct TextCrusher {
 pub struct TextCrusherResult {
     /// Compressed text: kept segments trimmed and joined with `\n`.
     pub compressed: String,
-    /// Token estimate (~chars/4) of the input.
+    /// Input whitespace words (CJK fallback: estimated tokens).
     pub original_tokens: usize,
-    /// Token estimate (~chars/4) of the output.
+    /// Output whitespace words (CJK fallback: estimated tokens).
     pub compressed_tokens: usize,
     /// `compressed_tokens / original_tokens` (1.0 when nothing was crushed).
     pub compression_ratio: f64,
     /// Number of segments kept.
     pub kept_segments: usize,
-    /// Number of segments the input split into.
+    /// Number of segments, or zero if rejected before segmentation.
     pub total_segments: usize,
 }
 
@@ -90,13 +89,29 @@ impl TextCrusher {
         Self { config }
     }
 
-    /// Crushes `content`, keeping roughly `target_ratio` (or the configured
-    /// default) of its characters.
+    /// Keep selected sentences in input order. This preview is lossy:
+    /// callers forwarding results must first provide reliable recovery.
     ///
-    /// The input is returned unchanged when it splits into fewer than
-    /// [`TextCrusherConfig::min_segments_for_crush`] segments or when every
-    /// segment survives selection.
+    /// Preserve inputs larger than 128 KiB, queries larger than 1 KiB,
+    /// non-finite ratios, and inputs that already contain recovery markers.
+    /// Non-CJK prose over 8,192 segments also passes through unchanged.
     pub fn compress(
+        &self,
+        content: &str,
+        context: &str,
+        target_ratio: Option<f64>,
+    ) -> TextCrusherResult {
+        let ratio = target_ratio.unwrap_or(self.config.target_ratio);
+        if let Some(result) = preview::refused(content, context, ratio) {
+            return result;
+        }
+        if !content.chars().any(preview::dense) {
+            return preview::compress(&self.config, content, context, ratio);
+        }
+        self.compress_dense(content, context, target_ratio)
+    }
+
+    fn compress_dense(
         &self,
         content: &str,
         context: &str,
@@ -448,10 +463,19 @@ mod tests {
     }
 
     #[test]
-    fn short_segments_merge_with_previous() {
+    fn short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback() {
         let content = "Hi there. Ok. This is a much longer sentence with details inside.";
         let result = crusher().compress(content, "", Some(0.5));
-        assert_eq!(result.total_segments, 2, "Hi there. + Ok. must merge");
+        assert_eq!(
+            result.total_segments, 3,
+            "v0.46.0 penalizes but does not merge"
+        );
+        let dense = crusher().compress_dense(content, "", Some(0.5));
+        assert_eq!(
+            dense.total_segments, 2,
+            "dense fallback still merges short segments"
+        );
+        assert_eq!(dense.compressed, content);
         assert_eq!(result.compressed, content);
     }
 

@@ -48,18 +48,19 @@ class Capture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.connection.settimeout(4)
+        limit = getattr(self.server, "body_limit", 8192)
         n = int(self.headers.get("Content-Length", 0))
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             payload = bytearray()
             while True:
                 length = int(self.rfile.readline(64).split(b";")[0], 16)
-                check(0 <= length <= 8192 - len(payload), "bad fixture chunk size")
+                check(0 <= length <= limit - len(payload), "bad fixture chunk size")
                 payload.extend(self.rfile.read(length))
                 check(self.rfile.read(2) == b"\r\n", "bad fixture delimiter")
                 if length == 0:
                     break
         else:
-            check(0 < n <= 8192, "invalid mock body length")
+            check(0 < n <= limit, "invalid mock body length")
             payload = self.rfile.read(n)
         self.server.fields = tuple(tuple(self.headers.get_all(name, [])) for name in (
             "Accept", "Cache-Control", "Pragma", "X-Request-Id"))
@@ -91,12 +92,17 @@ class Capture(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def launch(exe, profile, server):
+def launch(exe, profile, server, *, tables=False, wide=False):
+    if tables:
+        check(profile in ("oracle", "candidate"), "bad tables profile")
+        wide = True
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     if profile == "oracle":
         args = [exe, str(port), str(server.server_port)]
+        if tables:
+            args.append("live_zone")
     else:
         args = [exe]
         if profile in ("stock", "transparent"):
@@ -107,9 +113,12 @@ def launch(exe, profile, server):
         else:
             args += ["native-proxy", "--vertex-caller-project", PROJECT,
                      "--vertex-region", REGION, "--vertex-loopback-fixture"]
+            if tables:
+                args.extend(["--compression", "--compression-mode", "tables-046"])
         args += ["--listen", f"{HOST}:{port}", "--upstream", f"http://{HOST}:{server.server_port}",
-                 "--stats", "true", "--max-body-bytes", "8KiB",
-                 "--compression-max-body-bytes", "4KiB", "--graceful-shutdown-timeout", "1s"]
+                 "--stats", "true", "--max-body-bytes", "256KiB" if wide else "8KiB",
+                 "--compression-max-body-bytes", "192KiB" if wide else "4KiB",
+                 "--graceful-shutdown-timeout", "1s"]
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as output:
         env = BASE["environment"](home)
         env["HEADROOM_PROXY_TOKEN"] = "listener-example"
@@ -139,7 +148,7 @@ def launch(exe, profile, server):
             recorded = output.read() + b"".join(
                 p.read_bytes() for p in Path(home).rglob("*.json") if p.is_file())
             for private in (b"listener-example", b"fixture-only.", b"private-fixture",
-                            PROJECT.encode(), b"request-046", b"opaque"):
+                            PROJECT.encode(), b"request-046", b"opaque", b"table-private-046"):
                 check(private not in recorded, "private value in candidate logs or ledger")
 
 

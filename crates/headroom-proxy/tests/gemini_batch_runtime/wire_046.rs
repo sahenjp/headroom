@@ -573,3 +573,149 @@ async fn extended_annotations_are_bounded_and_cannot_authorize_retrieval() {
     assert_eq!(take(&provider).len(), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn two_switch_arrays_keep_consent_eligibility_and_row_scope() {
+    let _settings = SETTINGS.lock().await;
+    let (mut item, text, compact) = fixture();
+    let alias = ccr_hash12(&compact);
+    let full = ccr_hash(&text);
+    let wire = status(&alias).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS");
+    let only_cont = Proxy::start(false, false, None).await;
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+    let neither = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let only_arrays = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_CONTINUATION", "1");
+    let app = Proxy::start(false, false, None).await;
+    std::env::set_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS", "4");
+    let invalid_cap = Proxy::start(false, false, None).await;
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS");
+    let body = create(json!([item]));
+    for refused in [
+        neither,
+        only_arrays,
+        only_cont,
+        invalid_cap,
+        Proxy::start(true, false, None).await,
+        Proxy::start(false, true, None).await,
+    ] {
+        assert_eq!(refused.create(&body).await, ACCEPTED);
+        assert_eq!(take(&provider)[0].data, body.as_bytes());
+        verify_passthrough(refused.poll(), &wire, &provider).await;
+    }
+    let mut sibling = item.clone();
+    sibling["metadata"]["key"] = json!("other");
+    sibling["request"]["contents"][0]["parts"][0]["text"] = json!(compact);
+    let duplicate_alias = create(json!([item, sibling]));
+    sibling["request"]["contents"][0]["parts"][0]["text"] = json!(r#"["short"]"#);
+    for refused in [
+        duplicate_alias,
+        create(json!([item, sibling])),
+        create(json!([native_row("fixture", &text)])),
+        body.replace(
+            r#""key":"fixture""#,
+            r#""key":"fixture","api_key":"synthetic""#,
+        ),
+        body.replace("input_config", "inputConfig"),
+        body.replace("Example 1:", "<<ccr:abcdef123456>>"),
+    ] {
+        assert_ne!(refused, body);
+        assert_eq!(app.create(&refused).await, ACCEPTED);
+        assert_eq!(take(&provider)[0].data.as_ref(), refused.as_bytes());
+        verify_passthrough(app.poll(), &wire, &provider).await;
+    }
+    item["metadata"]["synthetic"] = json!(true);
+    item["request"]["contents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("role");
+    let body = create(json!([item]));
+    assert_eq!(app.create(&body).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    let request = &sent["batch"]["input_config"]["requests"]["requests"][0]["request"];
+    let turn = &request["contents"][0];
+    assert_eq!(turn["role"], "user");
+    let reduced = turn["parts"][0]["text"].as_str().unwrap();
+    assert_eq!(reduced.matches(&alias).count(), 1);
+    assert!(!reduced.contains(&full));
+    for key in [&alias, &full] {
+        assert!(app.state.store.as_ref().unwrap().retrieve(key).is_none());
+    }
+    for denied in [
+        app.request(Method::GET, POLL)
+            .header("x-goog-api-key", "other"),
+        app.request(Method::GET, &POLL.replace("run-1", "run-2"))
+            .header("x-goog-api-key", KEY),
+        app.poll().header("x-goog-user-project", "other"),
+    ] {
+        verify_passthrough(denied, &wire, &provider).await;
+    }
+    let bad_metadata = wire.replace(r#""key":"fixture""#, r#""key":"fixture","secret":true"#);
+    for bad in [
+        bad_metadata.clone(),
+        wire.replace(&alias, &full),
+        wire.replace("fixture", "other"),
+        wire.replace(MODEL, "gemini-other"),
+    ] {
+        assert_ne!(bad, wire);
+        provider.lock().unwrap().result = bad.clone();
+        verify_passthrough(app.poll(), &bad, &provider).await;
+    }
+    provider.lock().unwrap().result = wire.clone();
+    assert!(start_poll(&app).await.unwrap().contains("Restored."));
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 2);
+    let replay: Value = serde_json::from_slice(&calls[1].data).unwrap();
+    assert_eq!(replay["contents"][0]["parts"][0]["text"], text);
+    assert_eq!(
+        replay["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"hash":alias,"original_content":compact,"original_item_count":0})
+    );
+    assert_eq!(replay["tools"], request["tools"]);
+    assert!(replay.get("metadata").is_none());
+    provider.lock().unwrap().result = bad_metadata.clone();
+    verify_passthrough(app.poll(), &bad_metadata, &provider).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn two_switch_default_is_one_round_and_does_not_relabel_model_history() {
+    let _settings = SETTINGS.lock().await;
+    let (item, _, compact) = fixture();
+    let alias = ccr_hash12(&compact);
+    let wire = status(&alias).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_MAX_ROUNDS");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    assert_eq!(app.create(&create(json!([item]))).await, ACCEPTED);
+    assert_eq!(take(&provider).len(), 1);
+    queue(&provider, &[candidate(json!([retrieve(&alias)]))]);
+    assert_eq!(start_poll(&app).await.unwrap(), wire);
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].method, Method::POST);
+    verify_passthrough(app.poll(), &wire, &provider).await;
+
+    let history = source("history");
+    let request = create(json!([row("fixture", &history, &source("second"))]));
+    assert_eq!(app.create(&request).await, ACCEPTED);
+    let sent: Value = serde_json::from_slice(&take(&provider)[0].data).unwrap();
+    assert!(sent.to_string().contains(&ccr_hash(&history)));
+    provider.lock().unwrap().result = status(&ccr_hash(&history)).to_string();
+    assert!(start_poll(&app).await.unwrap().contains("Restored."));
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 2);
+    let replay: Value = serde_json::from_slice(&calls[1].data).unwrap();
+    let last = replay["contents"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["parts"][0]["functionResponse"]["response"]["original_content"],
+        history
+    );
+    server.abort();
+}

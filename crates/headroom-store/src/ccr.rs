@@ -438,6 +438,20 @@ impl CompressionStore {
         Ok(())
     }
 
+    /// Verify a freshly written marker without treating the check as a
+    /// retrieval. Exact key only; expired, malformed or missing rows fail.
+    pub fn matches_original(&self, hash: &str, original: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let Some((_, json, created_at, ttl)) = fetch_exact(&conn, hash) else {
+            return false;
+        };
+        now_unix() - created_at <= ttl as f64
+            && serde_json::from_str::<CompressionEntry>(&json)
+                .is_ok_and(|e| e.hash == hash && e.original_content == original)
+    }
+
     /// Check a set of exact keys without updating access counters. A single
     /// request can insert several originals; capacity limits may have evicted
     /// its earliest pointers before the response is published.
@@ -622,6 +636,30 @@ mod tests {
             search_queries: vec![],
             last_accessed: None,
         }
+    }
+
+    #[test]
+    fn checking_an_original_does_not_record_a_retrieval() {
+        let store = CompressionStore::open_memory().unwrap();
+        let key = store
+            .store_original("original", "short", 3, 1, None, None)
+            .unwrap();
+        let row = || fetch_exact(&store.conn.lock().unwrap(), &key).unwrap();
+        let before = row();
+        assert!(store.matches_original(&key, "original"));
+        assert!(!store.matches_original(&key[..12], "original"));
+        assert!(!store.matches_original(&key, "different"));
+        assert_eq!(row(), before);
+        let read = store.retrieve(&key).unwrap();
+        assert_eq!(read.retrieval_count, 1);
+        assert!(read.last_accessed.is_some());
+
+        let mut old = entry(&key, "original");
+        old.created_at -= old.ttl as f64 + 10.0;
+        store.store(old).unwrap();
+        let expired = row();
+        assert!(!store.matches_original(&key, "original"));
+        assert_eq!(row(), expired);
     }
 
     #[test]

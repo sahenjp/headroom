@@ -78,6 +78,8 @@ async fn native_200_record_input_preserves_each_upstream_tool_profile() {
     let wire = status.to_string();
     let (base, provider, server) = start_mock(&wire).await;
     configure(&base, "3");
+    // Explicit opt-out keeps the original 24-hex and exact-text contract.
+    std::env::set_var("HEADROOM_GEMINI_BATCH_WIRE_046", "0");
     let request = |tools: &Value| {
         create(json!([{"metadata":{"key":"request"},"request":{
             "contents":[{"role":"user","parts":[{"text":text}]}],"tools":tools

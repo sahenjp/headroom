@@ -55,3 +55,8 @@ src/fixed_observability.rs, src/fixed_origin.rs and src/fixed_compression.rs
 adapt the policy selection in the same revision's crates/headroom-proxy/
 src/{proxy,config}.rs (Apache-2.0). Trace records omit request identifiers
 and paths. Metadata edits still require separate listener admission.
+
+src/fixed_cache_control.rs adapts the same revision's
+crates/headroom-core/src/cache_control.rs and crates/headroom-proxy/src/
+compression/anthropic.rs (Apache-2.0). Per-marker and request details
+are omitted; the warning scope and final boundary remain observable.

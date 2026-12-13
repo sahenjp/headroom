@@ -5,8 +5,11 @@
 // The off interceptor does not run a compressor. It still has a body admission
 // policy, Anthropic CLI model normalization and OpenAI cache metadata.
 
+#[path = "fixed_cache_control.rs"]
+mod fixed_cache_control;
 #[path = "fixed_tables.rs"]
 mod fixed_tables;
+pub(super) use fixed_tables::table as reversible_table;
 #[path = "fixed_tool_text.rs"]
 pub(super) mod fixed_tool_text;
 
@@ -32,7 +35,8 @@ pub enum Interceptor {
 pub(super) struct Policy {
     pub(super) max: usize,
     ceiling: usize,
-    pub(super) local_tables: bool,
+    local_tables: bool,
+    frozen: Option<fixed_cache_control::Frozen>,
     sessions: Option<Arc<Mutex<VecDeque<Session>>>>,
 }
 
@@ -57,8 +61,18 @@ impl Policy {
             max,
             ceiling,
             local_tables: false,
+            frozen: None,
             sessions: beta_header_sticky.then(Default::default),
         })
+    }
+
+    pub(super) fn tables_enabled(&self) -> bool {
+        self.local_tables
+    }
+
+    pub(super) fn configure_local(&mut self, tables: bool, auto_frozen: bool, level: &str) {
+        self.local_tables = tables;
+        self.frozen = Some(fixed_cache_control::Frozen::new(auto_frozen, level));
     }
 
     pub(super) fn select(method: &Method, path: &str, headers: &HeaderMap) -> Option<Lane> {
@@ -195,6 +209,8 @@ impl Policy {
         cache.push_back(Session { key, union });
     }
 
+    /// Returns the wire, admitted model, and whether the final slot is outside
+    /// the frozen prefix. Unknown, skipped or protected bodies are never live.
     pub(super) fn apply(
         &self,
         lane: Lane,
@@ -202,7 +218,11 @@ impl Policy {
         outgoing: &mut HeaderMap,
         original: Bytes,
         mode: headroom_core::auth_mode::AuthMode,
-    ) -> (Bytes, Option<super::fixed_observability::RequestModel>) {
+    ) -> (
+        Bytes,
+        Option<super::fixed_observability::RequestModel>,
+        bool,
+    ) {
         // Admission above and parsing are deliberately different limits.
         // Don't multiply the global ceiling by the cost of constructing a
         // JSON tree for every concurrent upload, or break integrity schemes.
@@ -225,15 +245,17 @@ impl Policy {
                     )
             })
         {
-            return (original, None);
+            return (original, None, false);
         }
         let Some(payg) = payg(incoming, mode) else {
-            return (original, None);
+            return (original, None, false);
         };
         let Some(mut body) = super::super::parse_provider_body(&original).filter(Value::is_object)
         else {
-            return (original, None);
+            return (original, None, false);
         };
+        let live_tail =
+            lane != Lane::Anthropic || !self.frozen.is_some_and(|gate| gate.freezes_tail(&body));
         let changed = match lane {
             Lane::Anthropic => {
                 if let Some(Value::String(model)) = body.get_mut("model") {
@@ -258,8 +280,10 @@ impl Policy {
                 }
             }
         };
-        let transformed =
-            self.local_tables && original.len() <= 196_608 && fixed_tables::apply(lane, &mut body);
+        let transformed = live_tail
+            && self.local_tables
+            && original.len() <= 196_608
+            && fixed_tables::apply(lane, &mut body);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -267,13 +291,13 @@ impl Policy {
         let bytes = if changed || transformed {
             match serde_json::to_vec(&body) {
                 Ok(wire) if wire.len() <= self.ceiling => Bytes::from(wire),
-                _ => return (original, None),
+                _ => return (original, None, false),
             }
         } else {
             original
         };
         self.merge(lane, incoming, outgoing);
-        (bytes, model)
+        (bytes, model, live_tail)
     }
 }
 
@@ -403,7 +427,7 @@ mod tests {
     }
     fn apply(p: &Policy, lane: Lane, h: &HeaderMap, body: &[u8]) -> (Bytes, HeaderMap) {
         let mut out = super::super::filtered(h);
-        let (wire, _) = p.apply(
+        let (wire, _, _) = p.apply(
             lane,
             h,
             &mut out,

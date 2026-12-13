@@ -42,8 +42,15 @@ pub(in crate::server) struct BatchRuntime {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WireProfile {
     Off,
+    EnrolledArrays,
     Single,
     Extended,
+}
+
+impl WireProfile {
+    fn explicit(self) -> bool {
+        matches!(self, Self::Single | Self::Extended)
+    }
 }
 
 struct Pool {
@@ -66,6 +73,7 @@ struct Submission {
     created: Instant,
     model: String,
     keys: HashSet<String>,
+    check_annotations: bool,
     _slot: OwnedSemaphorePermit,
     // Serialize only requests for this principal + batch, never hold the
     // registry lock over a network operation or while waiting for another poll.
@@ -172,7 +180,10 @@ impl BatchRuntime {
         // Do not turn previously unsupported rows into billable calls on
         // existing =1 deployments. A misspelled profile also fails closed.
         let wire = match std::env::var("HEADROOM_GEMINI_BATCH_WIRE_046").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("" | "0") => WireProfile::Off,
+            // Only the on-wire representation may change for previously
+            // eligible arrays. Neither user arrays nor calls are opt-out.
+            Err(std::env::VarError::NotPresent) => WireProfile::EnrolledArrays,
+            Ok("" | "0") => WireProfile::Off,
             Ok("1") => WireProfile::Single,
             Ok("extended") => WireProfile::Extended,
             _ => {
@@ -184,7 +195,7 @@ impl BatchRuntime {
         };
         Self {
             pool: Self::enable(state, wire),
-            wire_only: wire != WireProfile::Off,
+            wire_only: wire.explicit(),
         }
     }
 
@@ -222,7 +233,7 @@ impl BatchRuntime {
             _ => return None,
         };
         pool.user_arrays = std::env::var("HEADROOM_GEMINI_BATCH_USER_ARRAYS").as_deref() == Ok("1");
-        if wire != WireProfile::Off && !pool.user_arrays {
+        if wire.explicit() && !pool.user_arrays {
             return None;
         }
         pool.wire = wire;
@@ -413,6 +424,11 @@ impl Candidate {
         {
             return None;
         }
+        // Classify this submission, never the whole listener. A normal
+        // model-history batch keeps its existing full-key replay contract.
+        let enrolled = self.pool.wire == WireProfile::EnrolledArrays
+            && self.pool.user_arrays
+            && source.values().all(|r| Wire046::single_user(r));
         let mut sent = value.clone();
         let batch = sent.get_mut("batch")?;
         let field = if batch.get("input_config").is_some() {
@@ -444,28 +460,37 @@ impl Candidate {
         if summary.ccr_hashes.is_empty() || !summary.markers_available(Some(&store)) {
             return None;
         }
-        let sent = serde_json::to_vec(&sent).ok()?;
         let counter = EstimatingTokenCounter::default();
         summary.tokens_before = counter.count_text(std::str::from_utf8(original).ok()?) as i64;
-        summary.tokens_after = counter.count_text(std::str::from_utf8(&sent).ok()?) as i64;
-        if sent.len() >= original.len() || summary.tokens_saved() == 0 {
-            return None;
+        let mut encode = |payload: &Value| {
+            let bytes = serde_json::to_vec(payload).ok()?;
+            summary.tokens_after = counter.count_text(std::str::from_utf8(&bytes).ok()?) as i64;
+            (bytes.len() < original.len() && summary.tokens_saved() > 0).then_some(bytes)
+        };
+        let mut bytes = encode(&sent)?;
+        if enrolled {
+            // Every legacy size, token, store and shape gate already passed.
+            // A shorter label must never make an additional row billable.
+            Wire046::promote(value, &mut sent)?;
+            bytes = encode(&sent)?;
         }
-        let wire = if self.pool.wire != WireProfile::Off {
+        let check_annotations = enrolled || self.pool.wire == WireProfile::Extended;
+        let wire = if enrolled || self.pool.wire.explicit() {
             Some(Box::new(Wire046::capture(
                 value,
                 original,
-                &sent,
-                self.pool.wire == WireProfile::Extended,
+                &bytes,
+                check_annotations,
             )?))
         } else {
             None
         };
-        let sent = Bytes::from(sent.into_boxed_slice());
+        let sent = Bytes::from(bytes.into_boxed_slice());
         let submission = Arc::new(Submission {
             created: Instant::now(),
             model: model.into(),
             keys: source.keys().map(|k| k.to_string()).collect(),
+            check_annotations,
             _slot: reserved._slot,
             phase: tokio::sync::Mutex::new(Phase::Pending {
                 original: Bytes::copy_from_slice(original),
@@ -530,7 +555,7 @@ fn prepare_row(
     }
     let mut request = original.clone();
     let mut local = CompressionSummary::default();
-    if pool.wire == WireProfile::Off {
+    if !pool.wire.explicit() {
         compact_history(
             state,
             &mut request,
@@ -541,13 +566,7 @@ fn prepare_row(
         )?;
     }
     if local.ccr_hashes.is_empty() && pool.user_arrays {
-        compact_user_array(
-            state,
-            &mut request,
-            store,
-            &mut local,
-            pool.wire != WireProfile::Off,
-        )?;
+        compact_user_array(state, &mut request, store, &mut local, pool.wire.explicit())?;
     }
     if local.ccr_hashes.is_empty() {
         return None;
@@ -575,7 +594,7 @@ fn prepare_row(
             }
         }
     }
-    let description = if pool.wire != WireProfile::Off {
+    let description = if pool.wire.explicit() {
         Wire046::TOOL_DESCRIPTION
     } else {
         "Retrieve the original content using a hash from a compression marker."
@@ -660,8 +679,8 @@ fn compact_user_array(
     if dropped == 0 || *marker != scalar_sentinel(dropped, result.cache_key.as_deref()?, dropped) {
         return None;
     }
-    // Never index storage or the summary under a short alias. Only an
-    // explicitly selected wire profile keeps the canonical marker.
+    // Never index storage or the summary under a short alias. The
+    // two-switch enrollment must first qualify with the full marker.
     let hash = ccr_hash(source);
     if !wire_only {
         *marker = Value::String(scalar_sentinel(dropped, &hash, dropped));
@@ -801,8 +820,7 @@ impl Transaction {
             // Providers may omit or echo optional annotations. Reject an
             // unsupported map before a new call *or* a cached substitution.
             if !key(row).is_some_and(|k| sub.keys.contains(k) && observed.insert(k))
-                || (self.request.pool.wire == WireProfile::Extended
-                    && !Wire046::valid_annotations(&row["metadata"]))
+                || (sub.check_annotations && !Wire046::valid_annotations(&row["metadata"]))
                 || ![row, &row["metadata"], &row["response"]]
                     .iter()
                     .all(|v| model_matches(v, &sub.model))
@@ -1114,6 +1132,7 @@ mod tests {
                 created: Instant::now(),
                 model: "gemini-test".into(),
                 keys: HashSet::new(),
+                check_annotations: false,
                 _slot: reserved._slot,
                 phase: tokio::sync::Mutex::new(phase),
             });
@@ -1140,6 +1159,7 @@ mod tests {
             created: Instant::now(),
             model: "gemini-test".into(),
             keys: HashSet::new(),
+            check_annotations: false,
             _slot: pool.reserve(1).unwrap()._slot,
             phase: tokio::sync::Mutex::new(Phase::Spent),
         });

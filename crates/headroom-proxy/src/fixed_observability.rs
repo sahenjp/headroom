@@ -51,6 +51,51 @@ pub(super) struct Observability {
     warn: bool,
 }
 
+/// Static subset of the v0.46.0 proxy's RUST_LOG-style filter. A bare
+/// target selects TRACE only for that prefix. Ignore span/field directives:
+/// this listener emits bounded events and does not collect arbitrary fields.
+pub(super) fn level_for(level: &str, target: &str) -> u8 {
+    fn rank(name: &str) -> Option<u8> {
+        ["off", "error", "warn", "info", "debug", "trace"]
+            .iter()
+            .position(|level| level.eq_ignore_ascii_case(name))
+            .map(|i| i as u8)
+            .or_else(|| name.parse::<u8>().ok().filter(|n| *n <= 5))
+    }
+
+    let mut selected = 0;
+    let mut specificity = 0;
+    for rule in level.split(',').filter(|rule| !rule.is_empty()) {
+        if rule.contains('[') {
+            continue;
+        }
+        // The official binary falls back to INFO on an invalid filter,
+        // even if the malformed directive targeted another module.
+        if !rule
+            .trim_start()
+            .starts_with(|c: char| c.is_alphanumeric() || "-_:".contains(c))
+        {
+            return 3;
+        }
+        let (prefix, value) = match rule.split_once('=') {
+            Some((prefix, _)) if prefix.starts_with(char::is_whitespace) => return 3,
+            Some((prefix, "")) => (prefix, 5),
+            Some((prefix, name)) => match rank(name) {
+                Some(value) => (prefix, value),
+                None => return 3,
+            },
+            None => rank(rule).map_or((rule, 5), |value| ("", value)),
+        };
+        // Prefixes need not end at a module boundary. The last directive
+        // wins ties; an unrelated directive never enables a global level.
+        if target.starts_with(prefix) && prefix.len() >= specificity {
+            specificity = prefix.len();
+            selected = value;
+        }
+    }
+    selected
+}
+
 impl Observability {
     pub(super) fn new(
         stats: bool,
@@ -58,35 +103,7 @@ impl Observability {
         conversations: bool,
         level: &str,
     ) -> io::Result<Self> {
-        let level_for = |target: &str| -> u8 {
-            let mut result = None;
-            let mut specificity = 0;
-            for rule in level.split(',') {
-                let (prefix, value) = rule.trim().split_once('=').unwrap_or(("", rule.trim()));
-                if !prefix.is_empty()
-                    && target != prefix
-                    && !target
-                        .strip_prefix(prefix)
-                        .is_some_and(|s| s.starts_with("::"))
-                {
-                    continue;
-                }
-                let rank = match value.trim().to_ascii_lowercase().as_str() {
-                    "off" => 0,
-                    "error" => 1,
-                    "warn" => 2,
-                    "info" => 3,
-                    "debug" => 4,
-                    "trace" => 5,
-                    _ => 3,
-                };
-                if prefix.len() >= specificity {
-                    specificity = prefix.len();
-                    result = Some(rank);
-                }
-            }
-            result.unwrap_or(0)
-        };
+        let level_for = |target: &str| level_for(level, target);
         if stats && path.as_ref().is_some_and(|p| p.file_name().is_none()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1216,6 +1233,33 @@ mod tests {
         p.decoder = Decoder::Json(Vec::new());
         for chunk in body.chunks(7) {
             p.feed(chunk);
+        }
+    }
+
+    #[test]
+    fn static_log_targets_and_numeric_levels() {
+        const PROXY: &str = "headroom_proxy::compression::anthropic";
+        const CORE: &str = "headroom_core::cache_control";
+        for (filter, proxy, core) in [
+            ("headroom_proxy", 5, 0),
+            ("headroom_core::cache=", 0, 5),
+            ("unrelated", 0, 0),
+            ("headroom=4", 4, 4),
+            ("debug,,headroom_proxy::=off,", 0, 4),
+            ("headroom_proxy=5,headroom_proxy=0", 0, 0),
+            (
+                "off,headroom_proxy::compression=trace,headroom_proxy=info",
+                5,
+                0,
+            ),
+            ("0,headroom_proxy::compression::anth=DeBuG", 4, 0),
+            ("warn,headroom_core::cache=1", 2, 1),
+            ("debug,elsewhere=invalid", 3, 3),
+            ("error,headroom_proxy[span]=debug", 1, 1),
+            ("", 0, 0),
+        ] {
+            assert_eq!(level_for(filter, PROXY), proxy, "{filter}");
+            assert_eq!(level_for(filter, CORE), core, "{filter}");
         }
     }
 

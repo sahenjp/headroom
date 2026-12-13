@@ -23,6 +23,8 @@ def inventory():
     package_files = verify_runtime()
     import headroom
     import headroom_analysis as analysis
+    import headroom_cache_policy as policy
+    import headroom_google_cache as google
     import headroom_hooks as hooks
     import headroom_parser as parser
     import headroom_local as standalone
@@ -31,7 +33,7 @@ def inventory():
     from headroom.client import ChatCompletions, Messages
     from headroom_reference import ReferenceSDK
 
-    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser)
+    independent = {name: module for module in (standalone, ranking, hooks, analysis, parser, policy, google)
                    for name in module.__all__}
     entries = []
     for name in sorted(headroom.__all__):
@@ -59,6 +61,9 @@ def inventory():
             if name in ("HeadroomMode", "PipelineStage"):
                 if list(binding.__members__) != list(upstream.__members__) or list(binding) != list(upstream):
                     raise RuntimeError("independent SDK enum changed: " + name)
+            if name == "CacheStrategy":
+                if [(k.name, k.value) for k in binding] != [(k.name, k.value) for k in upstream]:
+                    raise RuntimeError("cache strategies changed")
             if name == "create_scorer":
                 # The public factory returns a local ABC, never an upstream
                 # instance. Check resolved parameter types and both return types.
@@ -86,6 +91,17 @@ def inventory():
                        "RelevanceScorer": ("score", "score_batch", "is_available"),
                        "BM25Scorer": ("score", "score_batch", "is_available"),
                        "HybridScorer": ("score", "score_batch", "is_available", "has_embedding_support")}
+            if name in ("BaseCacheOptimizer", "AnthropicCacheOptimizer", "OpenAICacheOptimizer",
+                        "GoogleCacheOptimizer"):
+                methods[name] = ("name", "provider", "strategy", "optimize", "estimate_savings", "get_metrics")
+                if name == "AnthropicCacheOptimizer":
+                    methods[name] += ("get_cache_write_cost_multiplier", "get_cache_read_cost_multiplier",
+                                      "get_cache_ttl_seconds")
+                if name == "GoogleCacheOptimizer":
+                    methods[name] += ("analyze_cacheability", "register_cache", "get_reusable_cache", "get_cache_by_id",
+                                      "extend_cache_ttl", "remove_cache", "cleanup_expired_caches", "list_caches",
+                                      "get_statistics", "prepare_cache_creation", "build_request_with_cache",
+                                      "export_cache_registry", "import_cache_registry")
             for method in methods.get(name, ()):
                 ours, theirs = getattr(binding, method), getattr(upstream, method)
                 if isinstance(theirs, property):

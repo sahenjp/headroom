@@ -93,7 +93,7 @@ pub(super) fn slot(lane: Lane, v: &mut Value) -> Option<&mut Value> {
     }
 }
 
-fn table(text: &str) -> Option<String> {
+pub(in crate::server::fixed_origin) fn table(text: &str) -> Option<String> {
     if !(512..=131_072).contains(&text.len()) || !text.starts_with('[') || !parses_faithfully(text)
     {
         return None;

@@ -21,6 +21,7 @@ use super::{
     StatusCode,
 };
 use axum::extract::State;
+use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::{middleware, Extension, Router};
 use reqwest::{Client, Url};
@@ -47,25 +48,51 @@ pub struct FixedOrigin {
 /// Opt-in controls for one listener. Old constructors remain stable.
 pub struct FixedProfile {
     rollout: Rollout,
+    listener_key: Option<super::ListenerKey>,
+    local_diagnostics: bool,
     interceptor: Option<Interceptor>,
     tables: bool,
     tools: Option<std::path::PathBuf>,
     vertex: Option<VertexCaller>,
     preserve_host: bool,
     enforce_auth_mode_policy: bool,
+    cache_control_auto_frozen: bool,
 }
 
 impl FixedProfile {
     pub fn new(rollout: Rollout, interceptor: Option<Interceptor>) -> Self {
         Self {
             rollout,
+            listener_key: None,
+            local_diagnostics: false,
             interceptor,
             tables: false,
             tools: None,
             vertex: None,
             preserve_host: false,
             enforce_auth_mode_policy: true,
+            cache_control_auto_frozen: true,
         }
+    }
+
+    /// Override only this listener's token. Validate before bind and keep
+    /// the verifier out of all public observations.
+    pub fn with_proxy_token(mut self, raw: &str) -> std::io::Result<Self> {
+        if !(1..=4096).contains(&raw.len())
+            || raw.starts_with("--")
+            || !raw.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(invalid("invalid listener token"));
+        }
+        self.listener_key = Some(super::ListenerKey::new(raw));
+        Ok(self)
+    }
+
+    /// Diagnostic hint replay to a literal loopback HTTP peer only.
+    /// Listener credentials and arbitrary internal fields still cannot pass.
+    pub fn with_local_diagnostics(mut self) -> Self {
+        self.local_diagnostics = true;
+        self
     }
 
     pub fn with_local_tables(mut self) -> Self {
@@ -76,6 +103,13 @@ impl FixedProfile {
     /// Local only. Persist selected originals to a fresh, private archive.
     pub fn with_archived_tools(mut self, directory: std::path::PathBuf) -> Self {
         self.tools = Some(directory);
+        self
+    }
+
+    /// Only active local profiles derive an Anthropic frozen prefix.
+    /// Disabling this benchmark gate does not authorize other mutations.
+    pub fn with_cache_control_auto_frozen(mut self, enabled: bool) -> Self {
+        self.cache_control_auto_frozen = enabled;
         self
     }
 
@@ -92,7 +126,8 @@ impl FixedProfile {
         self
     }
 
-    /// Dedicated caller-bearer scope; no generic relay, rewriting or ADC.
+    /// Dedicated caller-bearer scope; no generic relay or ADC. Only
+    /// synthetic loopback fixtures can opt in to reversible tables.
     pub fn with_vertex_caller(mut self, config: VertexCaller) -> Self {
         self.vertex = Some(config);
         self
@@ -102,6 +137,7 @@ impl FixedProfile {
 #[derive(Clone)]
 struct Target {
     base: Url,
+    local_diagnostics: bool,
     client: Client,
     max_body: usize,
     interceptor: Option<Policy>,
@@ -188,12 +224,15 @@ impl FixedOrigin {
     {
         let FixedProfile {
             rollout,
+            listener_key,
+            local_diagnostics,
             interceptor,
             tables,
             tools,
             vertex,
             preserve_host,
             enforce_auth_mode_policy,
+            cache_control_auto_frozen,
         } = profile;
         if rollout.responses_enabled() != self.enable_responses_streaming {
             return Err(invalid("listener and rollout streaming decisions differ"));
@@ -209,15 +248,21 @@ impl FixedOrigin {
         let vertex = vertex
             .map(|config| fixed_vertex::Scope::new(config, &self.upstream, self.max_body_bytes))
             .transpose()?;
-        if vertex.is_some()
-            && (interceptor.is_some()
-                || tables
+        if let Some(scope) = &vertex {
+            let local_tables = tables
+                && interceptor.is_some()
+                && scope.is_fixture()
+                && listener_key.is_none()
+                && super::configured_proxy_token()
+                    .is_some_and(|t| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_graphic()));
+            if ((interceptor.is_some() || tables) && !local_tables)
                 || tools.is_some()
-                || std::env::var_os("HEADROOM_CA_BUNDLE").is_some_and(|s| !s.is_empty()))
-        {
-            return Err(invalid(
-                "the Vertex caller profile does not allow interceptors or custom trust roots",
-            ));
+                || std::env::var_os("HEADROOM_CA_BUNDLE").is_some_and(|s| !s.is_empty())
+            {
+                return Err(invalid(
+                    "Vertex rejects custom trust roots and non-fixture interceptors; tables require a protected loopback fixture",
+                ));
+            }
         }
         let mut interceptor = interceptor
             .map(|config| Policy::new(config, self.max_body_bytes))
@@ -225,6 +270,16 @@ impl FixedOrigin {
         if preserve_host && (vertex.is_some() || !literal_http_loopback(&self.upstream)) {
             return Err(invalid(
                 "preserving Host requires a literal loopback HTTP origin without Vertex",
+            ));
+        }
+        if local_diagnostics
+            && (vertex.is_some() || preserve_host || !literal_http_loopback(&self.upstream))
+        {
+            return Err(invalid("header diagnostics require a literal loopback HTTP origin without Vertex or Host preservation"));
+        }
+        if tools.is_some() && listener_key.is_some() {
+            return Err(invalid(
+                "tool-text-046 requires an environment-only listener token",
             ));
         }
         let ws = websocket::Settings::fixed(self.max_body_bytes, &self.upstream)
@@ -248,7 +303,7 @@ impl FixedOrigin {
             interceptor
                 .as_mut()
                 .ok_or_else(|| invalid("local compression requires an interceptor"))?
-                .local_tables = tables;
+                .configure_local(tables, cache_control_auto_frozen, &self.log_level);
         }
         if tools.is_some()
             && (tables
@@ -258,6 +313,21 @@ impl FixedOrigin {
         {
             return Err(invalid("tool-text-046 requires a private HEADROOM_PROXY_TOKEN (16+ visible ASCII bytes) and HEADROOM_STATELESS unset"));
         }
+        // Pin the verifier for modes that require it throughout their
+        // lifetime. A later environment change cannot silently remove it.
+        let listener_key = if local_diagnostics || tools.is_some() || (vertex.is_some() && tables) {
+            let verifier = listener_key.or_else(|| {
+                super::configured_proxy_token().map(|token| super::ListenerKey::new(&token))
+            });
+            if !verifier.is_some_and(|key| key.private) {
+                return Err(invalid(
+                    "a private listener token (16+ visible ASCII bytes) is required",
+                ));
+            }
+            verifier
+        } else {
+            listener_key
+        };
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -305,6 +375,7 @@ impl FixedOrigin {
             .add("proxy_service_tier_count_total", &[("tier", "__init__")], 0);
         let target = Target {
             base,
+            local_diagnostics,
             client,
             max_body: self.max_body_bytes,
             interceptor,
@@ -353,6 +424,11 @@ impl FixedOrigin {
             .layer(Extension(target))
             .layer(Extension(ws))
             .with_state(state);
+        let app = if let Some(key) = listener_key {
+            app.layer(Extension(key))
+        } else {
+            app
+        };
         obs.announce(listen);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let server = axum::serve(
@@ -479,7 +555,8 @@ async fn local_only(
     // The Anthropic SDK reachability probe cannot send the listener token.
     // Answer it locally; neither its headers nor its body can reach a provider.
     if matches!(*req.method(), Method::GET | Method::HEAD)
-        && super::configured_proxy_token().is_some()
+        && (req.extensions().get::<super::ListenerKey>().is_some()
+            || super::configured_proxy_token().is_some())
         && (path == "/api/hello"
             || path
                 .strip_prefix("/p/")
@@ -518,6 +595,31 @@ async fn healthz_upstream(Extension(t): Extension<Target>) -> Response {
 }
 
 fn filtered(headers: &HeaderMap) -> HeaderMap {
+    filtered_for(headers, false)
+}
+
+// Keep a finite vocabulary even in diagnostic mode. User, session, project,
+// routing and credential fields are never copied into this local exception.
+fn diagnostic_hint(headers: &HeaderMap, name: &str) -> bool {
+    let values = headers.get_all(name);
+    let mut it = values.iter();
+    let Some(raw) = it.next().and_then(|s| s.to_str().ok()) else {
+        return false;
+    };
+    if it.next().is_some() {
+        return false;
+    }
+    let words: &[&str] = match name {
+        "x-headroom-bypass" | "x-headroom-no-store" => {
+            &["0", "1", "true", "false", "yes", "no", "on", "off"]
+        }
+        "x-headroom-mode" => &["cache", "token", "passthrough"],
+        _ => return false,
+    };
+    words.iter().any(|word| word.eq_ignore_ascii_case(raw))
+}
+
+fn filtered_for(headers: &HeaderMap, diagnostics: bool) -> HeaderMap {
     let mut out = HeaderMap::new();
     let nominated: Vec<_> = headers
         .get_all("connection")
@@ -528,7 +630,8 @@ fn filtered(headers: &HeaderMap) -> HeaderMap {
         .collect();
     for (name, val) in headers {
         if crate::upstream::is_hop_by_hop(name.as_str(), &nominated)
-            || name.as_str().starts_with("x-headroom-")
+            || (name.as_str().starts_with("x-headroom-")
+                && !(diagnostics && diagnostic_hint(headers, name.as_str())))
             || name.as_str().starts_with("x-forwarded-")
             || matches!(
                 name.as_str(),
@@ -590,7 +693,6 @@ async fn forward(
     let (parts, body) = req.into_parts();
     let max = selected.map_or(t.max_body, |(policy, _, _)| policy.max);
     let reject = || {
-        use axum::response::IntoResponse;
         if selected.is_some() {
             (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -614,7 +716,26 @@ async fn forward(
     let Ok(bytes) = axum::body::to_bytes(body, max).await else {
         return reject();
     };
-    let mut outgoing = filtered(&parts.headers);
+    let diagnostics = t.local_diagnostics
+        && parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback())
+        && parts.uri.query().is_none()
+        && !super::immutable_body(&parts.headers)
+        && !parts.headers.keys().any(|name| {
+            matches!(
+                name.as_str(),
+                "origin" | "cookie" | "upgrade" | "x-signature" | "x-api-signature"
+            ) || name.as_str().starts_with("x-amz-")
+                || name.as_str().starts_with("x-goog-")
+        })
+        && parts
+            .headers
+            .get_all("connection")
+            .iter()
+            .all(|h| h.to_str().is_ok());
+    let mut outgoing = filtered_for(&parts.headers, diagnostics);
     if t.preserve_host {
         outgoing.insert(
             axum::http::header::HOST,
@@ -623,11 +744,13 @@ async fn forward(
     }
     let (bytes, model) = match selected {
         Some((policy, lane, mode)) if !fixed_compression::protected_query(parts.uri.query()) => {
-            let (wire, model) = policy.apply(lane, &parts.headers, &mut outgoing, bytes, mode.auth);
+            let (wire, model, live_tail) =
+                policy.apply(lane, &parts.headers, &mut outgoing, bytes, mode.auth);
             // No model on rejected, signed, bypassed or ambiguous bodies.
             // Never give the archive headers, query strings or browser traffic.
             let wire = if let Some(archive) = t.tool_archive.as_ref().filter(|_| {
-                model.is_some()
+                live_tail
+                    && model.is_some()
                     && mode.policy.live_zone_compression_enabled()
                     && parts.uri.query().is_none()
                     && !parts.headers.keys().any(|h| {
@@ -677,11 +800,71 @@ async fn forward(
             out
         }
         Ok(r) => build_upstream_response(state, r, None, "fixed", "fixed", None, None),
-        Err(e) if e.is_timeout() => error_response(StatusCode::GATEWAY_TIMEOUT, "upstream timeout"),
-        Err(_) => error_response(StatusCode::BAD_GATEWAY, "upstream unavailable"),
+        // Match the native transport contract before response headers.
+        // Never interpolate the request URL, upstream or reqwest error.
+        Err(e) if e.is_timeout() => {
+            (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response()
+        }
+        Err(e) if e.is_connect() => {
+            (StatusCode::BAD_GATEWAY, "upstream connection failed").into_response()
+        }
+        Err(_) => (StatusCode::BAD_GATEWAY, "upstream request failed").into_response(),
     };
     if let Some(model) = model {
         response.extensions_mut().insert(model);
     }
     response
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn hint_exceptions_are_narrow_and_singular() {
+        let mut headers = HeaderMap::new();
+        for (key, value, allow) in [
+            ("x-headroom-bypass", "YES", true),
+            ("x-headroom-no-store", "off", true),
+            ("x-headroom-mode", "passthrough", true),
+            ("x-headroom-mode", "true", false),
+            ("x-headroom-bypass", "yes, true", false),
+            ("x-headroom-user-id", "yes", false),
+            ("x-headroom-token", "yes", false),
+            ("x-headroom-proxy-token", "true", false),
+        ] {
+            headers.clear();
+            headers.insert(key, HeaderValue::from_static(value));
+            assert!(!filtered(&headers).contains_key(key));
+            assert_eq!(filtered_for(&headers, true).contains_key(key), allow);
+            headers.append(key, HeaderValue::from_static(value));
+            assert!(!filtered_for(&headers, true).contains_key(key));
+        }
+        headers.clear();
+        headers.insert(
+            "connection",
+            HeaderValue::from_static("Keep-Alive, X-Headroom-Bypass"),
+        );
+        headers.insert("x-headroom-bypass", HeaderValue::from_static("yes"));
+        assert!(filtered_for(&headers, true).is_empty());
+    }
+
+    #[test]
+    fn listener_verifiers_are_independent_and_short_tokens_cannot_enable_diagnostics() {
+        let left = super::super::ListenerKey::new("first-fixture-key");
+        let right = super::super::ListenerKey::new("second-fixture-key");
+        assert!(left.private && right.private);
+        assert!(left.matches("first-fixture-key") && !right.matches("first-fixture-key"));
+        assert!(right.matches("second-fixture-key") && !left.matches("second-fixture-key"));
+        for bad in [
+            "true",
+            "passthrough",
+            "123456789012345",
+            "123456789012345 ",
+            "123456789012345\n",
+        ] {
+            assert!(!super::super::ListenerKey::new(bad).private);
+        }
+    }
 }

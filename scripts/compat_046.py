@@ -561,6 +561,19 @@ def native_host(candidate, native):
             "scope": "ordinary HTTP to a literal loopback fixture, not TLS or WebSocket"}
 
 
+def native_listener(candidate, native, source):
+    output, _ = command([sys.executable, "-IB", ROOT / "scripts/verify_listener_046.py",
+                         "--candidate", candidate, "--native-proxy", native, "--upstream", source],
+                        timeout=240)
+    evidence = json.loads(output)
+    check(evidence == {"profiles": 5, "wire_pairs": 65, "local_probes": 20,
+                       "stricter_loopback": True, "guards": 24, "startup": 17,
+                       "transport_pairs": 6},
+          "incomplete listener or header policy checks")
+    return dict(status="different", **evidence,
+                scope="selected hints only; unlike upstream, loopback is not exempt from listener auth")
+
+
 def native_options(candidate, native):
     def names(argv):
         stdout, _ = command([*argv, "--help"])
@@ -586,6 +599,25 @@ def client_policy(candidate, native, source, actual, oracle, compiler):
           and re.fullmatch("[0-9a-f]{64}", data["rust"]["sha256"]),
           "missing or incomplete client mode comparison")
     return {**data, "scope": "local client hints, policy selection and cache keys; no account access"}
+
+
+def frozen_prefix(candidate, native, source, actual, oracle, compiler):
+    out, _ = command([sys.executable, "-IB", ROOT / "scripts/verify_cache_control_046.py",
+                      "--candidate", candidate, "--native-proxy", native,
+                      "--upstream", source, "--candidate-core", actual,
+                      "--native-core", oracle, "--rustc", compiler], timeout=420)
+    data = json.loads(out)
+    check(data["account_checks"] is False and data["full_live_zone"] is False
+          and data["body_pairs"] == 108 and data["floor_events"] == 60
+          and data["ttl_warnings"] == 21 and data["protected"] == 7
+          and data["invalid_configs"] == 6 and data["rust"]["exact"] == 16384
+          and data["rust"]["sha256"] == "6946cd6126c7fb50b84b27de52fad9728cad2eac60233b8de8658c0ad19619f0"
+          and set(data["transforms"]) == {"enabled", "disabled"}
+          and all(row["exact"] + len(row["differences"]) == 3 for row in data["transforms"].values()),
+          "frozen boundary, transform or policy evidence incomplete")
+    different = any(row["differences"] for row in data["transforms"].values())
+    return dict(status="different" if different else "unverified", **data,
+                scope="local Anthropic prefix policy and selected tool outputs, not full live_zone")
 
 
 def fixed_stats(exe, profile):
@@ -820,8 +852,19 @@ def sdk_loopback(python, candidate, source, *, example=None):
     _, err = command([python, "-E", "-s", "-B", ROOT / "adapters/python-compat/verify.py",
                       candidate, "--reference"], timeout=300)
     result = re.search(r"Ran (\d+) tests?", err)
-    check(result and int(result.group(1)) >= 59 and re.search(r"^OK$", err, re.M),
+    check(result and int(result.group(1)) >= 72 and re.search(r"^OK$", err, re.M),
           "SDK loopback tests absent, skipped or incomplete")
+    output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_cache_policy.py",
+                              source / "tests"])
+    policy = json.loads(output)
+    check("Ran 11 tests" in detail and re.search(r"^OK$", detail, re.M) and policy == {
+        "test_anthropic.py": {"histories": 9, "sha256":
+                              "a19786db579ab161c64929cd2fff6f50855850e898757561fb8e7cd934c9e25e"},
+        "test_google.py": {"histories": 5, "sha256":
+                           "63bc1a6a53bd9dbff09b25c0d1d2da8b4738818ffc81c299b3676456ae3972f6"},
+        "test_openai.py": {"histories": 15, "sha256":
+                           "ac0208e9af6c64be187950d8df6bad4fc3ab1d2cdbae7073b62628891b98940c"},
+    }, "local cache planning checks incomplete")
     local_report = {"status": "unverified"}
     if example:
         output, detail = command([python, "-IB", ROOT / "adapters/python-compat/verify_local.py",
@@ -853,13 +896,14 @@ def sdk_loopback(python, candidate, source, *, example=None):
                           "fixtures": 8, "items": 15, "profiles": ["bm25", "hybrid-no-model"]},
           "local relevance verification incomplete")
     return {"tests": int(result.group(1)), "local_examples": local_report, "relevance": ranking,
-            "scope": "offline adapter including reference worker"}
+            "cache_planning": policy, "scope": "offline adapter including reference worker; "
+            "paired fixture histories, not live provider caches"}
 
 
 def gemini_restart_and_file(python, candidate, source, extras):
     out, _ = command([python, "-IB", ROOT / "scripts/verify_gemini_batch_046.py",
                       "--candidate", candidate, "--upstream", source, "--extras", extras],
-                     timeout=420)
+                     timeout=720)
     data = json.loads(out)
     check(all(data[key] is True for key in ("file_passthrough", "post_restart_passthrough",
                                            "same_process_continuation"))
@@ -875,13 +919,34 @@ def gemini_restart_and_file(python, candidate, source, extras):
           and wire["recovered_records"] == 200, "selected inline comparison incomplete")
     check(wire["extended"] == {"creates": 14, "polls": 14, "continuations": 20},
           "extended inline differential missing or incomplete")
-    # The lifecycle can match independently of marker identity or formatting.
+    # This top-level lifecycle has always enabled CONTINUATION and
+    # USER_ARRAYS. It is *not* the ordinary proxy's zero-configuration path.
+    check(data["same_markers"] is True and data["candidate_exact_text"] is False
+          and data["reference_exact_text"] is False, "two-switch marker or recovery mismatch")
+    expected = {
+        "zero_configuration": {
+            "creates": 13, "polls": 13, "matched_creates": 10, "matched_polls": 12,
+            "create_differences": ["omitted", "multipart", "system"],
+            "candidate_continuations": 0, "reference_continuations": 1,
+        },
+        "two_switch_arrays": {
+            "create_row_equal": True, "continuation_equal": True, "marker_length": 12,
+            "matrix": {"creates": 14, "polls": 14, "continuations": 17,
+                       "matched_creates": 13, "matched_polls": 12,
+                       "unresolved": ["user-parts", "rounds"]},
+        },
+        "legacy_wire": {"marker_length": 24, "exact_text": True, "item_count": 200},
+    }
+    for name, profile in expected.items():
+        check(json.dumps(data[name], sort_keys=True) == json.dumps(profile, sort_keys=True),
+              "unexpected Gemini profile: " + name)
     return {"file_passthrough": True, "post_restart_passthrough": True,
             "same_process_continuation": True, "post_restart_continuations": 0,
             "ttl_seconds": 86400, "recovered_records": data["recovered_records"],
             "same_markers": data["same_markers"], "reference_exact_text": data["reference_exact_text"],
             "candidate_exact_text": data["candidate_exact_text"],
-            "selected_wire_profile": wire,
+            "primary_profile": "two_switch_arrays", "selected_wire_profile": wire,
+            **{name: data[name] for name in expected},
             "scope": "selected local Python and CLI paths; not service access, quotas or capacity"}
 
 
@@ -952,6 +1017,7 @@ def main():
     gate.run("port_binary", lambda p: {"sha256": sha256(p)}, exe)
     gate.run("upstream_binary", lambda p: {"sha256": sha256(p)}, native)
     gate.run("native_option_names", native_options, exe, native)
+    gate.run("native_listener_controls", native_listener, exe, native, source)
     gate.run("native_http_sse", compare, exe, native)
     gate.run("native_opaque_responses", compare, exe, native,
              "--enable-responses-streaming", "false", observed=False)
@@ -964,6 +1030,8 @@ def main():
     gate.run("native_interceptor_off", native_interceptor, exe, native)
     gate.run("native_client_policy", client_policy, exe, native, source, paths["candidate_core"],
              paths["native_core"], paths["rustc"])
+    gate.run("native_frozen_prefix", frozen_prefix, exe, native, source, paths["candidate_core"],
+             paths["native_core"], paths["rustc"])
     gate.run("all_transforms", compare_core, source, paths["native_core"],
              paths["candidate_core"], paths["rustc"])
     gate.run("python_sse_policy_and_regular_cli", python_policy, exe, source)
@@ -973,10 +1041,12 @@ def main():
     gate.run("local_tls", local, "verify_wss.py", exe)
     lifecycle = gate.run("gemini_restart_and_file_behavior", gemini_restart_and_file, python,
                          exe, source, paths["gemini_extras"])
-    differs = lifecycle and (not lifecycle["same_markers"] or
-                             lifecycle["candidate_exact_text"] != lifecycle["reference_exact_text"])
+    differs = lifecycle and (lifecycle["zero_configuration"]["create_differences"]
+                             or lifecycle["two_switch_arrays"]["matrix"]["unresolved"]
+                             or not lifecycle["same_markers"]
+                             or lifecycle["candidate_exact_text"] != lifecycle["reference_exact_text"])
     gate.add("gemini_inline_orchestration", "different" if differs else "unverified",
-             scope="default marker identity and recovery format; capacity and dispatch limits also differ")
+             scope="zero-config shapes and unsolicited retrieval; opt-in multipart, rounds and capacity")
     inventory = gate.run("python_export_contract", sdk_inventory, python)
     if inventory:
         full = inventory["fully_native"] == inventory["total"]

@@ -263,7 +263,30 @@ async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+// A fixed listener may override the environment without mutating it. Only
+// the SHA-256 verifier lives in the router, never the command-line bytes.
+#[derive(Clone, Copy)]
+struct ListenerKey {
+    digest: [u8; 32],
+    private: bool,
+}
+
+impl ListenerKey {
+    fn new(token: &str) -> Self {
+        Self {
+            digest: sha2::Sha256::digest(token.as_bytes()).into(),
+            private: token.len() >= 16 && token.bytes().all(|b| b.is_ascii_graphic()),
+        }
+    }
+
+    fn matches(self, token: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        self.digest.ct_eq(&Self::new(token).digest).into()
+    }
+}
+
 async fn security_middleware(mut req: Request, next: Next) -> Response {
+    let explicit = req.extensions_mut().remove::<ListenerKey>();
     let path = req.uri().path();
     if path != "/livez" && path != "/readyz" {
         let headers = req.headers();
@@ -282,7 +305,8 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
                 return error_response(StatusCode::FORBIDDEN, "browser origin forbidden");
             }
         }
-        if let Some(token) = configured_proxy_token() {
+        let ambient = configured_proxy_token().map(|raw| ListenerKey::new(&raw));
+        if let Some(token) = explicit.or(ambient) {
             if !valid_proxy_token(headers, &token)
                 || headers.get_all("authorization").iter().count() > 1
             {
@@ -290,7 +314,11 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
             }
             // Never relay the listener credential to a provider. A separate
             // provider bearer remains intact when x-headroom-token was used.
-            if proxy_bearer(headers, &token) {
+            // If a CLI override supersedes the environment, the old listener
+            // credential must not be mistaken for a provider bearer either.
+            if proxy_bearer(headers, &token)
+                || (explicit.is_some() && ambient.is_some_and(|k| proxy_bearer(headers, &k)))
+            {
                 req.headers_mut().remove("authorization");
             }
         }
@@ -325,13 +353,10 @@ fn configured_proxy_token() -> Option<String> {
 }
 
 fn token_eq(got: &str, expected: &str) -> bool {
-    use subtle::ConstantTimeEq;
-    let a = sha2::Sha256::digest(got.as_bytes());
-    let b = sha2::Sha256::digest(expected.as_bytes());
-    a.ct_eq(&b).into()
+    ListenerKey::new(expected).matches(got)
 }
 
-fn valid_proxy_token(headers: &HeaderMap, expected: &str) -> bool {
+fn valid_proxy_token(headers: &HeaderMap, expected: &ListenerKey) -> bool {
     let mut supplied = headers
         .get_all("x-headroom-proxy-token")
         .iter()
@@ -339,12 +364,12 @@ fn valid_proxy_token(headers: &HeaderMap, expected: &str) -> bool {
     // A dedicated listener header is authoritative, even when malformed.
     // Never treat the provider bearer as a fallback for an invalid header.
     match supplied.next() {
-        Some(v) => supplied.next().is_none() && v.to_str().is_ok_and(|v| token_eq(v, expected)),
+        Some(v) => supplied.next().is_none() && v.to_str().is_ok_and(|v| expected.matches(v)),
         None => proxy_bearer(headers, expected),
     }
 }
 
-fn proxy_bearer(headers: &HeaderMap, expected: &str) -> bool {
+fn proxy_bearer(headers: &HeaderMap, expected: &ListenerKey) -> bool {
     let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -355,7 +380,7 @@ fn proxy_bearer(headers: &HeaderMap, expected: &str) -> bool {
     let Some(token) = parts.next() else {
         return false;
     };
-    scheme.eq_ignore_ascii_case("bearer") && parts.next().is_none() && token_eq(token, expected)
+    scheme.eq_ignore_ascii_case("bearer") && parts.next().is_none() && expected.matches(token)
 }
 
 fn origin_allowed(origin: &str) -> bool {
@@ -1466,25 +1491,24 @@ mod tests {
 
     #[test]
     fn proxy_token_comparison_accepts_bearer_and_control_header() {
-        std::env::set_var("HEADROOM_PROXY_TOKEN", "secret");
+        let listener = ListenerKey::new("secret");
         let mut h = HeaderMap::new();
         h.insert("authorization", HeaderValue::from_static("bearer secret"));
-        assert!(valid_proxy_token(&h, "secret"));
+        assert!(valid_proxy_token(&h, &listener));
         let mut h = HeaderMap::new();
         h.insert("x-headroom-token", HeaderValue::from_static("wrong"));
-        assert!(!valid_proxy_token(&h, "secret"));
+        assert!(!valid_proxy_token(&h, &listener));
         h.insert("authorization", HeaderValue::from_static("Bearer secret"));
-        assert!(!valid_proxy_token(&h, "secret"));
+        assert!(!valid_proxy_token(&h, &listener));
         h.remove("x-headroom-token");
         h.insert("x-headroom-proxy-token", HeaderValue::from_static("secret"));
         h.insert("authorization", HeaderValue::from_static("Bearer provider"));
-        assert!(valid_proxy_token(&h, "secret"));
+        assert!(valid_proxy_token(&h, &listener));
         h.insert("x-headroom-token", HeaderValue::from_static("secret"));
-        assert!(!valid_proxy_token(&h, "secret"));
+        assert!(!valid_proxy_token(&h, &listener));
         h.remove("x-headroom-token");
         h.append("x-headroom-proxy-token", HeaderValue::from_static("secret"));
-        assert!(!valid_proxy_token(&h, "secret"));
-        std::env::remove_var("HEADROOM_PROXY_TOKEN");
+        assert!(!valid_proxy_token(&h, &listener));
     }
 
     #[test]

@@ -40,6 +40,28 @@ an unintended service. It cannot be used with the Vertex caller profile.
 The listener itself is loopback-only. Set `HEADROOM_PROXY_TOKEN` in the
 process environment and send it as `x-headroom-proxy-token` separately
 from the real provider authorization. It is never a URL parameter.
+For local tests, `--proxy-token TOKEN` overrides the environment for this
+listener only. Prefer the environment: command-line secrets are visible
+in process lists and shell history. The CLI accepts 1–4096 visible ASCII
+bytes, not starting with `--`. The router keeps a SHA-256 verifier. A
+dedicated credential takes precedence over a bearer. Neither the active
+nor the superseded environment listener bearer is sent to the origin.
+The port still authenticates loopback clients, unlike the reference.
+A configured listener answers `GET`/`HEAD` SDK reachability probes at
+`/api/hello` or `/p/{project}/api/hello` locally, without authentication.
+
+`--strip-internal-headers enabled` (default; also
+`HEADROOM_PROXY_STRIP_INTERNAL_HEADERS`) strips all internal headers.
+`disabled` is strictly for diagnostics: a literal loopback HTTP peer,
+a listener token of at least 16 visible ASCII bytes, no Host preservation
+or Vertex. Only one value each of `x-headroom-bypass` or
+`x-headroom-no-store` (boolean forms), and `x-headroom-mode`
+(`cache`, `token`, `passthrough`) may pass. No exceptions for query,
+browser, signed, cookie or upgrade traffic, or connection-nominated
+fields. Session, user, project, routing and credential headers remain
+private. The release gate compares five local configurations and reports
+the stricter policy as a difference, not unrestricted feature parity.
+
 `/healthz` is local; `/healthz/upstream` tests the origin's root health
 path. The two listener addresses must have different local ports. Set
 `--metrics-require-loopback true` for an additional peer check on scrapes.
@@ -49,6 +71,12 @@ the telemetry parser. An explicit disable via `--disable-features` or
 over `--enable-responses-streaming true`. Durations are positive up to
 24 h, request bodies and WS frames up to 128 MiB. The shutdown timeout
 bounds draining rather than waiting indefinitely on hung peers.
+On the ordinary fixed HTTP path, failures before upstream response
+headers use the release's fixed text/plain responses: a timeout is
+504, a refused connection or dropped request is 502. An origin's own
+error response passes through; neither local error describes the URL.
+The test holds a peer until a timeout, then checks the same listener
+can serve the next request. It does not simulate a public network.
 
 `GET /rollout/status` returns the local, immutable policy. CLI values take
 precedence over the environment. Its `qualification_eligible` field is
@@ -130,7 +158,13 @@ python3 -IB scripts/verify_auth_mode_046.py \
   --rustc "$RUSTC_BIN"
 ```
 
-The full gate includes this check as `native_client_policy`.
+See also [Anthropic frozen prefixes](cache-control-046.md). The
+`native_frozen_prefix` gate separates the numeric boundary and TTL
+diagnostics from actual output. Disabling the floor does not permit
+overwriting protected tool text here, even when the upstream benchmark
+does so.
+
+The full gate includes client policy as `native_client_policy`.
 It compares 72 policy events and request bodies across three
 routes and CLI/environment precedence. They also exercise default quiet
 logging and invalid values. The separate Rust probe compares 780 header
@@ -152,7 +186,7 @@ limit and an explicit `--compression-max-body-bytes` if set.
 
 Send your **own** provider bearer separately from the listener token.
 This is not ADC: `--enable-vertex-native true` is rejected. No custom
-trust roots, Host preservation, compression, upgrade, redirect following,
+trust roots, Host preservation, remote compression, upgrade, redirect following,
 fallback, remote health probe or account discovery. Real provider calls
 may be billed.
 
@@ -170,6 +204,23 @@ The fixture-only option `--vertex-loopback-fixture` instead requires
 `http://127.0.0.1:PORT` or `http://[::1]:PORT` and permits only synthetic
 `fixture-only.*` bearer values. This prefix is rejected at real origins.
 
+For **synthetic loopback fixtures only**, combine that option with
+`--compression --compression-mode tables-046` and a separate
+`HEADROOM_PROXY_TOKEN` of at least 16 visible ASCII bytes. This is a
+narrow, reversible slice of Vertex live-zone compression. The fixture
+supports `claude-3-5-sonnet@20240620` or `@20241022`, version
+`vertex-2023-10-16`, and one final tool result with a compact JSON
+array of uniform integer/string records. A matching empty-input call
+and plain user prompt may precede it. Unknown fields, protected headers,
+frozen history and non-empty `HEADROOM_LIVE_ZONE_DISABLE_ARMS` skip
+rewriting. Inputs over 192 KiB are never edited. Admission limits still apply.
+
+The listener only splices a shorter table if decoding and re-encoding
+restores the original tool string exactly. All other bytes stay intact.
+No cross-request storage, removal markers, summarization or recovery
+endpoint is used. Remote Vertex remains uncompressed. This is not full
+`live_zone` support.
+
 To reproduce the **offline** comparison, build the two binaries below.
 In a second, disposable copy of the pinned source, put
 [the test runner](../scripts/vertex_oracle_046.rs) in
@@ -181,12 +232,16 @@ Leave the original reference checkout pristine. From the port, run:
 python3 -IB scripts/verify_vertex_046.py "$PINNED_SOURCE" \
   "$ORACLE_TARGET/debug/headroom-proxy" "$VERTEX_ORACLE" \
   "$port_target/debug/headroom"
+python3 -IB scripts/verify_vertex_tables_046.py "$PINNED_SOURCE" \
+  "$VERTEX_ORACLE" "$port_target/debug/headroom"
 ```
 
 `VERTEX_ORACLE` is the path to that runner. The stock CLI supplies
 native rejection responses and a transparent reference. The runner
 uses the official library's `StaticTokenSource` with a local fixture
-for successful native calls. No live accounts or ADC are tested.
+for successful native calls. The table check compares request bytes
+and uses the pinned Python decoder to restore each changed payload.
+No live accounts or ADC are tested.
 
 ### Optional fixed-origin metadata interceptor
 
@@ -331,11 +386,25 @@ python3 -I -B scripts/compat_046.py \
 
 ### Gemini batch scope
 
-The ordinary proxy's optional `HEADROOM_GEMINI_BATCH_WIRE_046=1`
-profile needs `HEADROOM_GEMINI_BATCH_CONTINUATION=1` **and**
-`HEADROOM_GEMINI_BATCH_USER_ARRAYS=1` for the selected continuation.
-Additional generation requests may be billable. The strict switch is
-not a fallback to generic compression: unsupported inputs pass through.
+With no batch switches the ordinary proxy does not start an additional
+generation request. A separate, **non-default** array profile requires
+`HEADROOM_GEMINI_BATCH_CONTINUATION=1` **and**
+`HEADROOM_GEMINI_BATCH_USER_ARRAYS=1`. Each additional request may be
+billable. The limit is one per eligible row unless the operator sets
+`HEADROOM_GEMINI_BATCH_MAX_ROUNDS=2` or `3`.
+
+With those two switches and `HEADROOM_GEMINI_BATCH_WIRE_046` unset, a
+supported single-part user-array batch now uses the release's 12-hex
+label and native tool description. Each target must first qualify
+under the previous full-key compression and savings checks. The first
+turn retains the input string; the recovery uses compact JSON and the
+release's `original_item_count` of zero, not the actual record count.
+Pure model history keeps its previous contract. For the older array
+format (24-hex label, original whitespace and actual count), set the
+wire option to `0`.
+
+`HEADROOM_GEMINI_BATCH_WIRE_046=1` narrows handling to a strict profile:
+unsupported inputs pass through without falling back to generic compression.
 The selected form has a single `batch.input_config.requests.requests`
 row with only `metadata.key` and `request.contents`, optionally empty
 `request.tools`. It has one user turn and one text part containing a JSON
@@ -343,11 +412,12 @@ array of strings. A short visible marker can match only that bound
 original request and row; it is not a shared database key. The retained
 original and forwarded content have separate SHA-256 bindings.
 
-With the same two prerequisites, `HEADROOM_GEMINI_BATCH_WIRE_046=extended`
-also accepts up to 32 keyed rows, including a bounded `display_name` on
-the batch. Each compacted row has one user turn (role may be omitted),
-up to 512 text parts joined with LF, and a JSON string array up to
-128 KiB. Optional textual `systemInstruction` (up to 16 KiB) can carry
+The two-switch array and `HEADROOM_GEMINI_BATCH_WIRE_046=extended`
+profiles accept up to 32 keyed rows, including a bounded `display_name`
+on the batch. Each compacted row has one user turn (role may be omitted)
+and a JSON string array up to 128 KiB. Only `extended` opts in to
+joining up to 512 user text parts with LF before checking eligibility.
+Optional textual `systemInstruction` (up to 16 KiB) can carry
 the system role. The selected shapes support empty `googleSearch` and
 `codeExecution` configurations and a single unambiguous declaration
 group. Short plain siblings (up to 256 bytes, no system text) are not
@@ -356,8 +426,8 @@ unknown profiles and unsafe shapes pass through. One recognized
 retrieval per row per round is allowed, up to the existing opt-in limit
 of three rounds. Each additional generation can be billable.
 
-Only the extended profile admits these optional fields alongside the
-required row `metadata.key`:
+The two-switch and extended array profiles admit these optional fields
+alongside the required row `metadata.key`:
 
 - Either `label` or `test_label`: `example`, `control`, `treatment`,
   `positive`, `neutral` or `negative`.
@@ -378,13 +448,29 @@ A key-only reply to a labeled row and an echoed, reordered three-row
 batch add two creates, two polls and three continuations, bringing
 the totals to 14, 14 and 20.
 
-The optional Gemini probe compares selected file and restart paths, plus
-a same-process positive control with 200 recovered records. Matching
-the lifecycle does not imply identical marker keys or JSON whitespace.
-The gate records default wire differences separately in `gemini_inline_orchestration`.
-It also checks the strict profile's complete create and continuation
-JSON values against the release using a local peer. This is not a
-byte comparison of HTTP headers or all batch shapes.
+The optional Gemini probe separates three comparisons:
+
+- **Zero configuration.** The pinned Python handlers use their normal
+  pipeline; only the Gemini origin points to a local peer. Parsed JSON
+  matches on 10/13 creates and 12/13 final polls. Rust preserves omitted
+  roles, separate user text parts and system role/parts instead of
+  rewriting them. For a retrieval never issued by the proxy, the release
+  sends one additional request with a missing-entry error; Rust sends
+  none and preserves the poll.
+- **Opt-in arrays.** For the configured Python array pipeline, the two
+  switches alone now match both create payloads and the continuation
+  JSON for the 200-record lifecycle, as does strict mode. The explicit
+  legacy option still recovers all 200 records with original whitespace.
+  File forwarding and post-restart raw polls are checked separately.
+- **Native matrix.** The extended profile with three rounds matches all
+  14 creates, 14 final polls and 20 continuation payloads above. With
+  only the two switches, 13/14 creates, 12/14 final polls and 17/20
+  continuations match. Rust leaves multipart arrays alone and the
+  one-round cap prevents two additional turns. The probe checks each
+  of these differences, not only totals.
+
+`gemini_inline_orchestration` remains different. No comparison above
+establishes byte equality of HTTP headers or parity for all batch shapes.
 The upstream registry is process-local;
 passing a result through after restart is not a failed recovery. This
 test does not establish file processing, equal cache capacities or live
@@ -410,6 +496,38 @@ Do not run this with third-party binaries or untrusted libraries.
 The isolated [TextCrusher preview](../adapters/text-crusher-046/README.md)
 has a supplemental 6-capture and 512-generated-input differential.
 It neither replaces nor increases the default-core score.
+
+The default independent core now ranks bounded non-CJK prose using
+UTF-8 byte budgets, sentence relevance and global word trigrams. It
+keeps its previous bigram fallback for CJK instead of loading another
+dictionary. One of the six pinned prose cases still has different
+token counts; matching its body is not matching its complete result.
+The larger multilingual diagnostic set also has selection differences.
+
+Keep these three entry points separate:
+
+- The Rust library returns an extractive preview. It does not store an
+  original or authorize forwarding.
+- In the pinned native proxy, the five plain samples across Chat,
+  Anthropic and Responses keep their tool text even in `live_zone`
+  without a cached neural model. The fixed-origin port does not invoke
+  the preview for them either.
+- The ordinary stateful proxy can shorten eligible plain tool text.
+  It requires a smaller result including the marker, verifies that
+  the exact original is retrievable (without recording a user read),
+  and preserves errors and
+  ambiguous or protected content. This is a separate recovery check.
+
+To exercise those paths with the same trusted builds as the gate:
+
+```sh
+PATH="$(dirname "$RUSTC_BIN"):$PATH" python3 -IB scripts/verify_prose_046.py \
+  --candidate "$port_target/debug/headroom" \
+  --native-proxy "$ORACLE_TARGET/debug/headroom-proxy" \
+  --upstream "$PINNED_SOURCE" \
+  --reference-rlib "$ORACLE_TARGET/debug/libheadroom_core.rlib" \
+  --candidate-core "$port_target/debug/libheadroom_core.rlib"
+```
 
 Log comparison uses `LogCompressor::compress()`, a preview without a
 store or retrieval marker. `DiffCompressor::compress()` and
@@ -437,6 +555,9 @@ bytes, duplicate headers, credential separation, health probes, cold
 counters and Responses SSE observations with the parser on and off.
 Option names are a separate inventory, not behavioral evidence. Python
 exports are fingerprinted by name, signature and result fields, then
-classified separately from tested bridge calls. Delegated Python code,
+classified separately from tested bridge calls. The cache-planning
+bridge replays selected inputs from hash-checked OpenAI, Anthropic and
+Google test files. It neither runs the entire upstream suites nor writes
+to a provider cache. Delegated Python code,
 estimator counts, offline provider mocks and successful fixture replays
 do not establish full release compatibility.

@@ -1,6 +1,7 @@
 //! Local v0.46.0 extractive prose worker. Accept only recoverable ordered
 //! selections from a known unprotected output, not arbitrary replacement text.
 use super::{Attempt, RequestCompressConfig, WireFormat};
+use crate::compress_request::successful_tool_item as successful;
 use headroom_core::ccr::{ccr_hash, contains_ccr_marker, pointer_marker};
 use headroom_core::tokens::EstimatingTokenCounter;
 use headroom_store::ccr::CompressionStore;
@@ -12,15 +13,6 @@ use tokio::time::Instant;
 const STRATEGY: &str = "text_crusher_046";
 const MAX_CONTENT: usize = 128 * 1024;
 const MAX_CONTEXT: usize = 1024;
-
-// Treat a malformed status as uncertain too. Never infer success from
-// the text of an error object or expose it to this optional worker.
-fn successful(v: &Value) -> bool {
-    v.is_object()
-        && v.get("is_error").is_none_or(|flag| flag == false)
-        && v.get("error").is_none_or(Value::is_null)
-        && v.get("status").is_none_or(|s| s == "completed")
-}
 
 fn valid_args(args: &Value) -> bool {
     args.is_object()

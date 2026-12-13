@@ -42,6 +42,12 @@ crates/headroom-core/src/transforms/diff_compressor.rs (Apache-2.0).
 The preview omits storage and tracing, and bounds and merges context
 intervals. The separate local storage candidate retains SHA-256 keys.
 
+src/transforms/text_crusher/preview.rs adapts the same v0.46.0 release's
+crates/headroom-core/src/transforms/text_crusher/crusher.rs and
+crates/headroom-core/src/relevance/bm25.rs (Apache-2.0). It bounds work,
+uses borrowed spans and retains only matched query frequencies. It does
+not implement the release's ICU dictionary path.
+
 The remaining code in this crate is under the repository's MIT license.
 No optional Python or frontend components are included.
 
@@ -59,3 +65,7 @@ src/auth_mode.rs and src/compression_policy.rs adapt the same revision's
 crates/headroom-core/src/{auth_mode,compression_policy}.rs (Apache-2.0).
 The classifier has no logging or account operations. The cost arithmetic
 and thresholds are compatibility estimates, not live billing data.
+
+src/cache_control.rs adapts the same v0.46.0 revision's
+crates/headroom-core/src/cache_control.rs (Apache-2.0). The numeric
+walker is pure; bounded, redacted diagnostics live in the proxy.

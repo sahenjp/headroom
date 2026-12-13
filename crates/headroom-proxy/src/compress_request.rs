@@ -196,7 +196,7 @@ pub(crate) fn compress_request_with_native(
         .skip(freeze)
     {
         // Only tool outputs are compressed on the request path (M1).
-        if !is_tool_output(message, format) {
+        if !is_tool_output(message, format) || !successful_tool_item(message) {
             continue;
         }
         let compressed = match format {
@@ -212,8 +212,10 @@ pub(crate) fn compress_request_with_native(
             WireFormat::OpenAi => {
                 let tool_id = message.get("tool_call_id").and_then(Value::as_str);
                 let tool_name = tool_id.and_then(|id| tool_names.get(id));
-                if native
-                    .is_some_and(|n| n.protects(message, tool_id, tool_name.map(String::as_str)))
+                if !successful_parts(message)
+                    || native.is_some_and(|n| {
+                        n.protects(message, tool_id, tool_name.map(String::as_str))
+                    })
                     || is_tool_protected(
                         tool_name.map_or("", String::as_str),
                         tool_id,
@@ -294,6 +296,21 @@ pub(crate) fn is_tool_protected(
         )
 }
 
+// Preserve failed, incomplete and malformed results, including flags that
+// cannot be interpreted as a boolean. Shared by the local and worker paths.
+pub(crate) fn successful_tool_item(v: &Value) -> bool {
+    v.is_object()
+        && v.get("is_error").is_none_or(|flag| flag == false)
+        && v.get("error").is_none_or(Value::is_null)
+        && v.get("status").is_none_or(|s| s == "completed")
+}
+
+fn successful_parts(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_none_or(|parts| parts.iter().all(successful_tool_item))
+}
+
 /// Anthropic: compress the text inside unprotected tool_result content blocks.
 fn compress_anthropic_message(
     message: &mut Value,
@@ -313,7 +330,7 @@ fn compress_anthropic_message(
             continue;
         }
         // Error results stay verbatim (protect_error_outputs).
-        if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+        if !successful_tool_item(block) || !successful_parts(block) {
             continue;
         }
         let tool_id = block.get("tool_use_id").and_then(Value::as_str);
@@ -608,7 +625,17 @@ fn compress_tool_output(
                 *text = marked;
                 return Ok(true);
             }
-            let r = TextCrusher::default().compress(&original, query, None);
+            // Plain-looking prose may still contain an embedded record or
+            // delimited block. Do not split those or a recovery request.
+            if original.contains(['<', '{', '}', '[', ']', '\0'])
+                || query.contains(['<', '\0'])
+                || headroom_core::ccr::contains_ccr_marker(query)
+                || query.contains("Retrieve full diff: hash=")
+            {
+                return Ok(false);
+            }
+            let r =
+                TextCrusher::default().compress(&original, query, Some(config.plain_target_ratio));
             let hash = headroom_core::ccr::ccr_hash(&original);
             let marker = headroom_core::ccr::kompress_words_marker(
                 original.split_whitespace().count(),
@@ -617,6 +644,10 @@ fn compress_tool_output(
                 &hash,
             );
             if r.compressed.len() + marker.len() >= original.len() {
+                return Ok(false);
+            }
+            let marked = format!("{}{marker}", r.compressed);
+            if counter.count_text(&marked) >= original_tokens {
                 return Ok(false);
             }
             let Ok(stored_hash) = store.store_original(
@@ -629,9 +660,12 @@ fn compress_tool_output(
             ) else {
                 return Ok(false);
             };
+            if stored_hash != hash || !store.matches_original(&hash, &original) {
+                return Ok(false);
+            }
             remember_ccr_hash(summary, &stored_hash);
             summary.strategies.push("text_crusher".into());
-            r.compressed + &marker
+            marked
         }
     };
 
@@ -1502,6 +1536,91 @@ mod tests {
         assert!(!compress_text_in_place(&mut text, "", &config, store, &mut summary).unwrap());
         assert_eq!(text, prose);
         assert!(summary.ccr_hashes.is_empty());
+    }
+
+    #[test]
+    fn release_046_prose_ratio_affects_the_selected_and_stored_body() {
+        let prose = compressible_prose();
+        let mut lengths = Vec::new();
+        for ratio in [0.2, 0.8] {
+            let store = CompressionStore::open_memory().unwrap();
+            let cfg = RequestCompressConfig {
+                plain_target_ratio: ratio,
+                ..compression_test_config()
+            };
+            let mut summary = CompressionSummary::default();
+            let mut marked = prose.clone();
+            assert!(
+                compress_text_in_place(&mut marked, "", &cfg, Some(&store), &mut summary).unwrap()
+            );
+            assert_eq!(summary.strategies, ["text_crusher"]);
+            let key = headroom_core::ccr::ccr_hash(&prose);
+            assert_eq!(summary.ccr_hashes, [key.clone()]);
+            let saved = store.retrieve(&key).unwrap();
+            assert_eq!(saved.original_content, prose);
+            assert_eq!(saved.retrieval_count, 1);
+            assert!(marked.starts_with(&saved.compressed_content));
+            assert!(marked.ends_with(&format!("Retrieve more: hash={key}]")));
+            lengths.push(saved.compressed_content.len());
+        }
+        assert!(lengths[0] < lengths[1]);
+    }
+
+    #[test]
+    fn release_046_incomplete_or_ambiguous_outputs_stay_intact() {
+        let store = CompressionStore::open_memory().unwrap();
+        let prose = compressible_prose();
+        let config = compression_test_config();
+        for (key, value) in [
+            ("status", json!("failed")),
+            ("status", json!({"state":"completed"})),
+            ("is_error", json!(true)),
+            ("is_error", json!("false")),
+            ("error", json!({"message":"incomplete"})),
+        ] {
+            for nested in [false, true] {
+                let mut openai = compressible_anthropic_tool_body(&prose);
+                let mut anthropic = openai.clone();
+                let mut content = json!([{"type":"text","text":prose}]);
+                if nested {
+                    content[0][key] = value.clone();
+                }
+                openai["messages"][1] = json!({"role":"assistant","tool_calls":[
+                    {"id":"tu_1","type":"function","function":{"name":"custom_tool","arguments":"{}"}}
+                ]});
+                openai["messages"][2] =
+                    json!({"role":"tool","tool_call_id":"tu_1","content":content});
+                anthropic["messages"][2]["content"][0]["content"] = content;
+                if !nested {
+                    openai["messages"][2][key] = value.clone();
+                    anthropic["messages"][2]["content"][0][key] = value.clone();
+                }
+                for (format, body) in [
+                    (WireFormat::OpenAi, openai),
+                    (WireFormat::Anthropic, anthropic),
+                ] {
+                    let result =
+                        compress_request_body(&body, format, &config, Some(&store)).unwrap();
+                    assert!(matches!(result, CompressOutcome::Unchanged { .. }));
+                }
+            }
+        }
+        assert!(store
+            .retrieve(&headroom_core::ccr::ccr_hash(&prose))
+            .is_none());
+    }
+
+    #[test]
+    fn release_046_prose_preserves_embedded_records_and_tags() {
+        let store = CompressionStore::open_memory().unwrap();
+        let prose = compressible_prose();
+        for suffix in [
+            " <protected>opaque</protected>",
+            r#" {"status":"delivered"}"#,
+            " \0",
+        ] {
+            assert_plain_text_fails_open(&format!("{prose}{suffix}"), Some(&store));
+        }
     }
 
     #[test]

@@ -37,6 +37,19 @@ pub struct Options {
     /// Bind a loopback IPv4 or IPv6 socket.
     #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
+    /// Listener token; overrides HEADROOM_PROXY_TOKEN. Prefer the environment:
+    /// a command-line value is visible in process lists and shell history.
+    #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+    proxy_token: Option<std::ffi::OsString>,
+    /// Disabled: allow only diagnostic hints to a literal HTTP loopback peer.
+    /// Requires a listener token (16+ visible ASCII bytes).
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_STRIP_INTERNAL_HEADERS",
+        value_enum,
+        default_value = "enabled"
+    )]
+    strip_internal_headers: Toggle,
     /// Additionally require a loopback peer for metrics (the listener is always local).
     #[arg(long, env = "HEADROOM_PROXY_METRICS_REQUIRE_LOOPBACK", default_value_t = false, action = clap::ArgAction::Set)]
     metrics_require_loopback: bool,
@@ -99,6 +112,16 @@ pub struct Options {
         default_value = "off"
     )]
     compression_mode: CompressionMode,
+    /// Derive the Anthropic frozen message prefix in active local profiles.
+    /// Disabled is for benchmarks only; it never overrides protected inputs.
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_CACHE_CONTROL_AUTO_FROZEN",
+        value_enum,
+        default_value = "enabled",
+        hide_env_values = true
+    )]
+    cache_control_auto_frozen: Toggle,
     /// For tool-text-046 only. New absolute directory under a private (0700)
     /// directory. Originals persist in plaintext until you remove them.
     #[arg(long, value_name = "NEW_DIR")]
@@ -184,7 +207,7 @@ impl Options {
         )
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(mut self) -> anyhow::Result<()> {
         if self.enable_vertex_native {
             anyhow::bail!("Vertex ADC is unsupported; use --vertex-caller-project and --vertex-region for caller authorization");
         }
@@ -210,14 +233,30 @@ impl Options {
             shutdown_timeout: self.graceful_shutdown_timeout,
         };
         let mut profile = FixedProfile::new(rollout, interceptor)
+            .with_cache_control_auto_frozen(matches!(
+                self.cache_control_auto_frozen,
+                Toggle::Enabled
+            ))
             .with_auth_mode_policy(matches!(self.auth_mode_policy_enforcement, Toggle::Enabled));
+        if let Some(raw) = self.proxy_token.take() {
+            let token = raw
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid listener token"))?;
+            profile = profile.with_proxy_token(token)?;
+        }
+        if matches!(self.strip_internal_headers, Toggle::Disabled) {
+            profile = profile.with_local_diagnostics();
+        }
         if self.no_rewrite_host || !self.rewrite_host {
             profile = profile.preserve_local_host();
         }
         if let (Some(project), Some(region)) = (self.vertex_caller_project, self.vertex_region) {
             anyhow::ensure!(
-                !self.compression && matches!(self.compression_mode, CompressionMode::Off),
-                "the Vertex caller profile requires compression off"
+                (!self.compression && matches!(self.compression_mode, CompressionMode::Off))
+                    || (self.vertex_loopback_fixture
+                        && self.compression
+                        && matches!(self.compression_mode, CompressionMode::Tables046)),
+                "Vertex requires compression off except for explicit tables-046 loopback fixtures"
             );
             profile = profile.with_vertex_caller(VertexCaller {
                 project,

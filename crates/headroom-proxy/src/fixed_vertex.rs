@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 #[path = "fixed_vertex_headers.rs"]
 mod metadata;
+#[path = "fixed_vertex_tables.rs"]
+mod tables;
 
-/// Configuration for a dedicated, uncompressed Vertex listener.
+/// Configuration for a dedicated Vertex listener. No live rewrites.
 /// Remote traffic requires the exact regional Google HTTPS origin.
 /// A local fixture is explicit and accepts synthetic bearers only.
 pub struct VertexCaller {
@@ -147,6 +149,10 @@ impl Scope {
         })
     }
 
+    pub(super) fn is_fixture(&self) -> bool {
+        self.fixture
+    }
+
     pub(super) fn matches(&self, path: &str) -> bool {
         path.starts_with(self.prefix.as_ref())
     }
@@ -206,6 +212,13 @@ impl Scope {
         }) else {
             return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Vertex requires JSON");
         };
+        // Only the synthetic fixture profile may reach this transform.
+        // Honor both limits even for library callers with distinct ceilings.
+        let tables = target
+            .interceptor
+            .as_ref()
+            .filter(|p| self.fixture && p.tables_enabled());
+        let limit = tables.map_or(self.limit, |p| p.max.min(self.limit));
         let too_large = || {
             error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -217,18 +230,27 @@ impl Scope {
             .get(header::CONTENT_LENGTH)
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|n| n > self.limit as u64)
+            .is_some_and(|n| n > limit as u64)
         {
             return too_large();
         }
-        let Ok(bytes) = to_bytes(body, self.limit).await else {
+        let Ok(bytes) = to_bytes(body, limit).await else {
             return too_large();
         };
-        if !super::super::parse_provider_body(&bytes)
-            .is_some_and(|v| v.get("anthropic_version").is_some() && v.get("model").is_none())
-        {
-            return error(StatusCode::BAD_REQUEST, "vertex envelope invalid");
-        }
+        let bytes = {
+            let Some(envelope) = super::super::parse_provider_body(&bytes)
+                .filter(|v| v.get("anthropic_version").is_some() && v.get("model").is_none())
+            else {
+                return error(StatusCode::BAD_REQUEST, "vertex envelope invalid");
+            };
+            if tables.is_some()
+                && std::env::var_os("HEADROOM_LIVE_ZONE_DISABLE_ARMS").is_none_or(|s| s.is_empty())
+            {
+                tables::rewrite(model, verb, &parts.headers, &bytes, envelope).unwrap_or(bytes)
+            } else {
+                bytes
+            }
+        };
 
         let mut url = target.base.clone();
         url.set_path(path);

@@ -6,16 +6,18 @@ and the two wheels in gemini_batch_046_requirements.txt installed separately:
       --upstream /path/to/v0.46.0 --extras /path/to/gemini-extras
 
 Real v0.46 handlers and real Rust CLI; only the provider is simulated. Compare
-file-input forwarding, a successful continuation and the two post-restart
-polls. Also compare the complete inline create and continuation JSON for
-the single 200-string and extended native profiles, including echoed and
-non-echoed row annotations. Not raw HTTP, all inputs, file
-contents, Python middleware or credentials (Python moves keys into queries).
+both the actual batch defaults and the separate opt-in array profiles. Assert
+file-input forwarding, a successful continuation and post-restart polls.
+Compare complete parsed create and continuation JSON, including echoed and
+non-echoed annotations. Measure expected consent and dispatch differences;
+do not interpret a passing probe as overall parity. Not raw HTTP, all inputs,
+file contents, middleware or credentials (Python moves keys into queries).
 """
 
 import argparse
 import asyncio
 from contextlib import closing
+from copy import deepcopy
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,6 +53,9 @@ INLINE = {"batch": {"input_config": {"requests": {"requests": [{
 }]}}}}
 FINAL = {"candidates": [{"content": {"role": "model", "parts": [{"text": "recovered"}]}}]}
 SOURCES = {
+    "proxy/models.py": "a8726d918412f3f0d17d2f63a3ecb6c89127ae94601be09024506733c0241465",
+    "cache/compression_store.py": "d152504af90b674001db371ca9ed462a8959905701d913a4942efd2f21543b80",
+    "transforms/pipeline.py": "1fed678b17368a458da667b9f569269f81d5fc13e7bc200da2c5e0ac4f329f69",
     "proxy/server.py": "5eeac576688cf4c97f8f6b2ef90f5ecaf31bcaf055137c06d7fbfe9ad76a186b",
     "ccr/tool_calls.py": "0eedb5ac1b036c3c268a82acbe0c7d110f79f2dcfa61b4fd67eb64fe904c8cd0",
     "ccr/tool_injection.py": "9caae6dfb33b0502f58f492ac4ee5914d04f6c32e060d22bc2d5f482b0f65d84",
@@ -115,18 +120,29 @@ async def reference(args):
     from headroom.transforms.content_router import ContentRouter, ContentRouterConfig
     from headroom.transforms.pipeline import TransformPipeline
 
-    set_request_compression_store(CompressionStore(enable_feedback=False))
-    config = ProxyConfig(gemini_api_url=origin(args.port), optimize=True,
-                         cache_enabled=False, rate_limit_enabled=False,
-                         cost_tracking_enabled=False, log_requests=False,
-                         retry_enabled=False, image_optimize=False)
-    proxy = HeadroomProxy(config)
+    if args.stage == "defaults":
+        # This is the release's own pipeline and store, with only the fake
+        # provider URL supplied to ProxyConfig. No forced array compression.
+        check(not any(k.startswith("HEADROOM_GEMINI_BATCH_") for k in os.environ),
+              "batch flags unexpectedly set")
+        proxy = HeadroomProxy(ProxyConfig(gemini_api_url=origin(args.port)))
+        check(proxy.config.savings_profile is None and proxy.config.compress_user_messages is None
+              and proxy.config.ccr_inject_tool and proxy.config.ccr_max_retrieval_rounds == 3,
+              "unexpected release batch defaults")
+    else:
+        # Deliberate, non-default compression settings for the array fixtures.
+        set_request_compression_store(CompressionStore(enable_feedback=False))
+        config = ProxyConfig(gemini_api_url=origin(args.port), optimize=True,
+                             cache_enabled=False, rate_limit_enabled=False,
+                             cost_tracking_enabled=False, log_requests=False,
+                             retry_enabled=False, image_optimize=False)
+        proxy = HeadroomProxy(config)
+        proxy.openai_pipeline = TransformPipeline(provider=OpenAIProvider(), transforms=[
+            ContentRouter(ContentRouterConfig(skip_user_messages=False, protect_analysis_context=False,
+                                             enable_kompress=False, smart_crusher_max_items_after_crush=12,
+                                             smart_crusher_with_compaction=False))
+        ])
     check(proxy.GEMINI_API_URL == origin(args.port), "not a loopback origin")
-    proxy.openai_pipeline = TransformPipeline(provider=OpenAIProvider(), transforms=[
-        ContentRouter(ContentRouterConfig(skip_user_messages=False, protect_analysis_context=False,
-                                         enable_kompress=False, smart_crusher_max_items_after_crush=12,
-                                         smart_crusher_with_compaction=False))
-    ])
     store = get_batch_context_store()
     stats = await store.stats()
     check(stats["ttl_seconds"] == 86400 and stats["total_contexts"] == 0, "unexpected initial store")
@@ -240,8 +256,65 @@ def native_status(name, *, completed=False):
             "response": {"responses": responses}}
 
 
+def default_cases():
+    cases = {"protected": deepcopy(INLINE), "files": FILES}
+    for name in ("ordinary", "omitted", "multipart", "system", "siblings", "opaque",
+                 "typed", "unicode", "mixed", "empty", "unrequested"):
+        body = deepcopy(INLINE)
+        rows = body["batch"]["input_config"]["requests"]["requests"]
+        req = rows[0]["request"]
+        turn = req["contents"][0]
+        if name == "ordinary":
+            turn["parts"] = [{"text": "Hello."}]
+        elif name == "omitted":
+            del turn["role"]
+        elif name == "multipart":
+            turn["parts"] = [{"text": line} for line in RECORDS.splitlines()]
+        elif name == "system":
+            req["systemInstruction"] = {"role": "system", "parts": [{"text": "A."}, {"text": "B."}]}
+        elif name == "siblings":
+            req["tools"] = deepcopy(EXTENDED["functions"][0]["request"]["tools"])
+        elif name == "opaque":
+            turn["parts"].append({"inlineData": {"mimeType": "text/plain", "data": "QQ=="}})
+        elif name == "typed":
+            rows[0]["metadata"].update(test_label="example", split="test", fold=0, synthetic=True)
+        elif name == "unicode":
+            turn["parts"][0]["text"] = RECORDS.replace("Example", "棚卸表")
+        elif name == "mixed":
+            rows.append({"metadata": {"key": "sibling"},
+                         "request": {"contents": [{"role": "user", "parts": [{"text": "Hello."}]}]}})
+        elif name == "empty":
+            turn["parts"][0]["text"] = "[]"
+        cases[name] = body
+    return cases
+
+
+DEFAULTS = default_cases()
+
+
+def default_result(name):
+    if name == "unrequested":
+        return wire(name)
+    answer = response(name, FINAL)
+    if name == "mixed":
+        answer["response"]["responses"].append({"metadata": {"key": "sibling"}, "response": FINAL})
+    return json.dumps(answer, indent=1).encode()
+
+
 async def exercise(call, stage, keys, store=None):
-    if stage == "extended":
+    if stage == "defaults":
+        for name, body in DEFAULTS.items():
+            raw = await call(CREATE, json.dumps(body, indent=1).encode())
+            check(exercise_result(name, raw) == {"name": "batches/" + name}, "wrong default create")
+            got = await call(POLL + name)
+            result = exercise_result(name, got)
+            expected = response(name, FINAL) if store is not None and name == "unrequested" else (
+                json.loads(default_result(name)))
+            check(stable(result) == stable(expected), "unexpected default poll: " + name)
+            if store is None:
+                check(got == default_result(name), "default CLI changed poll bytes")
+        return
+    if stage in ("extended", "enrolled"):
         displays = {"unicode": "倉庫 12", "multi": "inventory", "labels": "Report"}
         for name, rows in EXTENDED.items():
             request = {"batch": {"input_config": {"requests": {"requests": rows}}}}
@@ -254,7 +327,12 @@ async def exercise(call, stage, keys, store=None):
                 check(ctx is not None and set(ctx.requests) == {r["metadata"]["key"] for r in rows}
                       and all(not r.extras for r in ctx.requests.values()),
                       "unexpected release context for annotations")
-            result = exercise_result(name, await call(POLL + name))
+            got = await call(POLL + name)
+            if stage == "enrolled" and name in ("user-parts", "rounds"):
+                check(got == json.dumps(native_status(name)).encode(),
+                      "multipart input or exhausted round cap did not pass through")
+                continue
+            result = exercise_result(name, got)
             check(stable(result) == stable(native_status(name, completed=True)),
                   "incorrect native result: " + name)
         return
@@ -299,6 +377,27 @@ class Provider(BaseHTTPRequestHandler):
         as_query = server.python and path != GENERATE
         check(query == ("key=" + AUTH if as_query else ""), "wrong query")
         check(self.headers.get("x-goog-api-key") == (None if as_query else AUTH), "wrong key")
+        if server.defaults:
+            if self.command == "GET":
+                name = server.created[-1]
+                check(path == POLL + name, "wrong default poll")
+                server.calls.append("poll:" + name)
+                return default_result(name)
+            raw = self.rfile.read(length)
+            if path == CREATE:
+                name = list(DEFAULTS)[len(server.created)]
+                if not server.python:
+                    check(raw == json.dumps(DEFAULTS[name], indent=1).encode(),
+                          "unexpected default CLI rewrite: " + name)
+                server.creates.append(json.loads(raw))
+                server.created.append(name)
+                server.calls.append("create:" + name)
+                return json.dumps({"name": "batches/" + name}).encode()
+            check(server.python and server.created[-1] == "unrequested" and path == GENERATE,
+                  "unexpected default continuation")
+            server.replay.append(json.loads(raw))
+            server.calls.append("continue:unrequested")
+            return json.dumps(FINAL).encode()
         if server.extended:
             return self.extended(path, length)
         if self.command == "GET":
@@ -342,7 +441,10 @@ class Provider(BaseHTTPRequestHandler):
             for row in status["response"]["responses"]:
                 parts = row["response"]["candidates"][0]["content"]["parts"]
                 if "functionCall" in parts[0]:
-                    server.pending.extend([row] * (3 if name == "rounds" else 1))
+                    if server.enrolled and name == "user-parts":
+                        continue
+                    rounds = 3 if name == "rounds" and not server.enrolled else 1
+                    server.pending.extend([row] * rounds)
             server.calls.append("poll:" + name)
             return json.dumps(status).encode()
         body = json.loads(self.rfile.read(length))
@@ -374,7 +476,7 @@ class Provider(BaseHTTPRequestHandler):
               "native recovery was not bound to the requested row")
         server.replay.append(body)
         server.calls.append("continue:" + name + ":" + key)
-        again = name == "rounds" and server.pending
+        again = name == "rounds" and (server.enrolled or server.pending)
         return json.dumps(row["response"] if again else final_text(name, key)).encode()
 
     def handle_one(self):
@@ -457,25 +559,41 @@ def rust(args, stage, env, home, keys):
               "synthetic context or credentials persisted")
 
 
-def pair(args, python, *, wire=False, extended=False):
+def pair(args, python, profile="arrays"):
+    # "arrays" + "enrolled": exactly the two existing batch switches.
+    # No wire option or round override. "defaults": neither switch.
+    check(profile in ("defaults", "arrays", "legacy", "strict", "enrolled", "extended"),
+          "unknown batch profile")
+    native = profile in ("enrolled", "extended")
+    defaults = profile == "defaults"
+    check(not python or profile in ("defaults", "arrays", "extended"), "wrong reference profile")
     with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer((HOST, 0), Provider) as server:
         server.python = python
-        server.extended = extended
+        server.extended = native
+        server.enrolled = profile == "enrolled"
+        server.defaults = defaults
         server.pending, server.replay, server.exact = [], [], None
         server.keys, server.creates = {}, []
         server.calls, server.created, server.errors = [], [], []
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         env = environment(home, server.server_port)
-        if wire:
-            env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "1"
+        if profile in ("strict", "legacy"):
+            env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "1" if profile == "strict" else "0"
         expected = ["create:file", "create:pending", "create:completed",
                     "poll:file", "poll:completed", "continue"]
-        if extended:
+        if profile == "extended":
             env["HEADROOM_GEMINI_BATCH_WIRE_046"] = "extended"
             env["HEADROOM_GEMINI_BATCH_MAX_ROUNDS"] = "3"
+        if defaults:
+            env = {k: v for k, v in env.items() if not k.startswith("HEADROOM_GEMINI_BATCH_")}
+        if profile in ("arrays", "enrolled"):
+            check({k: v for k, v in env.items() if k.startswith("HEADROOM_GEMINI_BATCH_")} ==
+                  {"HEADROOM_GEMINI_BATCH_CONTINUATION": "1", "HEADROOM_GEMINI_BATCH_USER_ARRAYS": "1"},
+                  "not a two-switch test")
         try:
-            for stage in (("extended",) if extended else ("create", "recover")):
+            stages = (profile,) if defaults or native else ("create", "recover")
+            for stage in stages:
                 if stage == "recover":
                     expected += ["poll:pending", "poll:completed"]
                 if python:
@@ -486,19 +604,90 @@ def pair(args, python, *, wire=False, extended=False):
                     # three rounds. Keep its timeout bounded independently of
                     # the much smaller restart probes on shared CI runners.
                     proc = subprocess.run(argv, capture_output=True, cwd=home, env=env,
-                                          timeout=180 if extended else 75)
+                                          timeout=180 if native or defaults else 120)
                     check(not server.errors, repr(server.errors))
                     check(proc.returncode == 0 and b"verified-" + stage.encode() in proc.stdout,
                           "pinned Python callback failed: " + stage)
                 else:
                     rust(args, stage, env, home, server.keys)
                 check(not server.errors and not server.pending, "provider transcript incomplete")
-                if not extended:
+                if not native and not defaults:
                     check(server.calls == expected, "provider transcript mismatch")
             return server.calls, server.keys, server.exact, server.creates, server.replay
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+def compare_defaults(args):
+    ref = pair(args, True, "defaults")
+    cli = pair(args, False, "defaults")
+    # Nothing in this matrix was actually compressed. Include an unsolicited
+    # recovery for a marker never issued by the proxy. Mirroring the release's
+    # POST here would add a billable call even without operator consent.
+    events = [op + ":" + name for name in DEFAULTS for op in ("create", "poll")]
+    check(cli[0] == events and ref[0] == events + ["continue:unrequested"],
+          "default call sequence changed")
+    check(len(cli[3]) == len(ref[3]) == len(DEFAULTS) == 13, "missing default creates")
+    changed = []
+    for name, sent, original in zip(DEFAULTS, ref[3], cli[3], strict=True):
+        check(stable(original) == stable(DEFAULTS[name]), "CLI default create changed")
+        expected = deepcopy(original)
+        if name in ("omitted", "multipart", "system"):
+            req = expected["batch"]["input_config"]["requests"]["requests"][0]["request"]
+            turn = req["contents"][0]
+            if name == "omitted":
+                turn["role"] = "user"
+            elif name == "multipart":
+                turn["parts"] = [{"text": RECORDS}]
+            else:
+                req["systemInstruction"] = {"parts": [{"text": "A.\nB."}]}
+        check(stable(sent) == stable(expected), "unexpected default reference: " + name)
+        if stable(sent) != stable(original):
+            changed.append(name)
+    check(changed == ["omitted", "multipart", "system"], "default matrix changed")
+    submitted = INLINE["batch"]["input_config"]["requests"]["requests"][0]["request"]
+    call = json.loads(wire("unrequested"))["response"]["responses"][0]["response"]
+    error = {"error": "Entry not found (CCR TTL: 1800 seconds)", "hash": "0123456789abcdef01234567",
+             "status": "missing", "ttl_seconds": 1800}
+    reply = {"role": "user", "parts": [{"functionResponse": {
+        "name": "headroom_retrieve", "response": error}}]}
+    expected = {"contents": [submitted["contents"][0], call["candidates"][0]["content"], reply]}
+    check(not cli[4] and stable(ref[4]) == stable([expected]), "unexpected unsolicited recovery")
+    return {"creates": len(DEFAULTS), "polls": len(DEFAULTS), "create_differences": changed,
+            "matched_creates": len(DEFAULTS) - len(changed), "matched_polls": len(DEFAULTS) - 1,
+            "candidate_continuations": len(cli[4]), "reference_continuations": len(ref[4])}
+
+
+def compare_enrolled(args, reference):
+    """Compare the same matrix with only CONTINUATION and USER_ARRAYS set."""
+    cli = pair(args, False, "enrolled")
+    # No multipart enrollment or extra turns unless explicitly authorized.
+    # Assert exactly which creates, polls and POSTs differ, not just totals.
+    expected_calls, expected_posts = [], []
+    posts = iter(reference[4])
+    for event in reference[0]:
+        if event.startswith("continue:"):
+            body = next(posts)
+            if event.startswith("continue:user-parts:") or (
+                    event.startswith("continue:rounds:") and event in expected_calls):
+                continue
+            expected_posts.append(body)
+        expected_calls.append(event)
+    check(next(posts, None) is None and cli[0] == expected_calls and len(cli[0]) == 45,
+          "wrong two-switch transcript")
+    for name, ref, actual in zip(EXTENDED, reference[3], cli[3], strict=True):
+        if name == "user-parts":
+            expected = {"batch": {"input_config": {"requests": {"requests": EXTENDED[name]}}}}
+            check(stable(actual) != stable(ref), "multipart consent difference disappeared")
+        else:
+            expected = ref
+        check(stable(actual) == stable(expected), "two-switch create changed: " + name)
+    check(len(cli[4]) == 17 and stable(cli[4]) == stable(expected_posts),
+          "two-switch continuation JSON differs")
+    return {"creates": len(cli[3]), "polls": len(EXTENDED), "continuations": len(cli[4]),
+            "matched_creates": len(cli[3]) - 1, "matched_polls": len(EXTENDED) - 2,
+            "unresolved": ["user-parts", "rounds"]}
 
 
 def main():
@@ -508,7 +697,8 @@ def main():
     parser.add_argument("--extras", required=True, type=Path)
     parser.add_argument("--port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--keys", help=argparse.SUPPRESS)
-    parser.add_argument("--stage", choices=["create", "recover", "extended"], help=argparse.SUPPRESS)
+    parser.add_argument("--stage", choices=["create", "recover", "extended", "defaults"],
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.upstream = args.upstream.resolve(strict=True)
     args.extras = args.extras.resolve(strict=True)
@@ -519,35 +709,50 @@ def main():
         parser.error("missing --candidate")
     args.candidate = args.candidate.resolve(strict=True)
     ref, ref_keys, ref_bytes, creates, replay = pair(args, True)
-    rust, rust_keys, rust_bytes, _, _ = pair(args, False)
-    wire, keys, exact, sent, continuation = pair(args, False, wire=True)
-    check(ref == rust == wire, "different lifecycle")
+    rust, rust_keys, rust_bytes, enrolled, resumed = pair(args, False)
+    wire, keys, exact, sent, continuation = pair(args, False, "strict")
+    legacy, legacy_keys, raw, _, old_reply = pair(args, False, "legacy")
+    check(ref == rust == wire == legacy, "different lifecycle")
     compact = json.dumps(json.loads(RECORDS), separators=(",", ":"), ensure_ascii=False)
     alias = hashlib.sha256(compact.encode()).hexdigest()[:12]
-    check(keys == ref_keys == {"pending": alias, "completed": alias}, "wire marker mismatch")
-    check(not ref_bytes and not exact, "expected compact wire recovery")
-    check(rust_bytes and set(rust_keys.values()) == {hashlib.sha256(RECORDS.encode()).hexdigest()[:24]},
-          "wire option leaked into the existing array profile")
+    check(keys == ref_keys == rust_keys == {"pending": alias, "completed": alias},
+          "wire marker mismatch")
+    check(ref_bytes is False and exact is False and rust_bytes is False,
+          "expected compact wire recovery")
+    full = hashlib.sha256(RECORDS.encode()).hexdigest()[:24]
+    old_result = old_reply["contents"][-1]["parts"][0]["functionResponse"]["response"]
+    check(raw is True and legacy_keys == {"pending": full, "completed": full}
+          and stable(old_result) == stable({"hash": full, "original_content": RECORDS,
+                                            "original_item_count": 200}),
+          "explicit legacy wire profile changed")
 
     # Compare actual parsed provider requests, including tool definition,
     # metadata, unmodified first user turn, result hash and recovery string.
     # Sorting only object keys still distinguishes booleans, numbers, text
     # (including whitespace inside the records string) and list order.
-    check(len(sent) == 2 and stable(creates) == stable(sent), "inline create JSON differs")
-    check(stable(replay) == stable(continuation), "continuation JSON differs")
+    check(len(sent) == 2 and stable(creates) == stable(sent) == stable(enrolled),
+          "inline create JSON differs")
+    check(stable(replay) == stable(continuation) == stable(resumed), "continuation JSON differs")
     contents = continuation["contents"]
     check(contents[0]["parts"][0]["text"] == RECORDS, "initial user input changed")
     recovered = contents[-1]["parts"][0]["functionResponse"]["response"]
     check(recovered["original_content"] == compact and recovered["original_item_count"] == 0,
           "pinned SmartCrusher recovery differs")
-    upstream = pair(args, True, extended=True)
-    candidate = pair(args, False, extended=True)
+    upstream = pair(args, True, "extended")
+    candidate = pair(args, False, "extended")
     check(upstream[0] == candidate[0] and len(upstream[0]) == 48, "extended transcript differs")
     check(len(upstream[3]) == 14 and stable(upstream[3]) == stable(candidate[3]),
           "extended create JSON differs")
     check(len(upstream[4]) == 20 and stable(upstream[4]) == stable(candidate[4]),
           "extended continuation JSON differs")
+    matrix = compare_enrolled(args, upstream)
+    defaults = compare_defaults(args)
     print(json.dumps({"file_passthrough": True, "post_restart_passthrough": True,
+                      "zero_configuration": defaults,
+                      "two_switch_arrays": {"create_row_equal": True, "continuation_equal": True,
+                                            "marker_length": len(alias), "matrix": matrix},
+                      "legacy_wire": {"marker_length": len(full), "exact_text": raw,
+                                      "item_count": old_result["original_item_count"]},
                       "same_process_continuation": True, "post_restart_continuations": 0,
                       "ttl_seconds": 86400, "recovered_records": 200,
                       "wire_046": {"create_row_equal": True, "continuation_equal": True,
@@ -557,8 +762,8 @@ def main():
                                    "recovered_records": len(json.loads(recovered["original_content"]))},
                       "same_markers": ref_keys == rust_keys,
                       "reference_exact_text": ref_bytes, "candidate_exact_text": rust_bytes,
-                      "scope": ("File reference JSON, same-process CCR, post-restart pending and "
-                                "completed raw polls. Not compressor or full Python parity.")}))
+                      "scope": ("Separate batch defaults from two-switch arrays, strict, extended "
+                                "and legacy wire profiles. Not full pipeline or cloud parity.")}))
 
 
 if __name__ == "__main__":

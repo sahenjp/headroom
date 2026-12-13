@@ -8,7 +8,7 @@
 //! across rows, batches or a shared store for a 48-bit alias.
 
 use super::{contains_ccr_marker, key, only_candidate, text, Value, RETRIEVE};
-use headroom_core::ccr::{ccr_hash12, scalar_sentinel};
+use headroom_core::ccr::{ccr_hash, ccr_hash12, scalar_sentinel};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -173,6 +173,73 @@ impl Binding {
         request["contents"][0]["role"] = json!("user");
         request["contents"][0]["parts"] = json!([{"text":source}]);
         Some(true)
+    }
+
+    pub(crate) fn single_user(request: &Value) -> bool {
+        matches!(request["contents"].as_array().map(Vec::as_slice),
+            Some([turn]) if turn.get("role").is_none_or(|r| r == "user"))
+    }
+
+    // Convert only a fully admitted legacy proposal, before any send. Never
+    // recompress or synthesize a new retrieval target here: each array must
+    // already carry the *full* marker for its own unmodified original. The
+    // release joins text parts, but joining a multipart user input would
+    // make new work eligible and requires the explicit extended profile.
+    pub(crate) fn promote(input: &Value, proposal: &mut Value) -> Option<()> {
+        let before = input["batch"]["input_config"]["requests"]["requests"].as_array()?;
+        let after = proposal["batch"]["input_config"]["requests"]["requests"].as_array_mut()?;
+        if before.len() != after.len() {
+            return None;
+        }
+        for (original, row) in before.iter().zip(after) {
+            if original["metadata"] != row["metadata"] {
+                return None;
+            }
+            let request = original.get("request")?;
+            let target = row.get_mut("request")?;
+            let mut normalized = request.clone();
+            if !Self::normalize(&mut normalized)? {
+                if target != request {
+                    return None;
+                }
+                *target = normalized;
+                continue;
+            }
+            let [part] = request["contents"][0]["parts"].as_array()?.as_slice() else {
+                return None;
+            };
+            let source = part["text"].as_str()?;
+            let full = ccr_hash(source);
+            let values: Vec<String> = serde_json::from_str(source).ok()?;
+            let label = ccr_hash12(&serde_json::to_string(&values).ok()?);
+            let prior = text(&target["contents"][0])?;
+            let mut reduced: Vec<String> = serde_json::from_str(&prior).ok()?;
+            let (marker, kept) = reduced.split_last_mut()?;
+            let dropped = values.len().checked_sub(kept.len())?;
+            if dropped == 0 || *marker != scalar_sentinel(dropped, &full, dropped) {
+                return None;
+            }
+            *marker = scalar_sentinel(dropped, &label, dropped);
+            normalized["contents"][0]["parts"][0]["text"] =
+                json!(serde_json::to_string(&reduced).ok()?);
+            // normalize() rejected any client-owned alias on the input.
+            // Keep all effective sibling declarations and provider tools.
+            let mut tools = target.get_mut("tools")?.take();
+            let mut generated = tools
+                .as_array_mut()?
+                .iter_mut()
+                .filter_map(|t| t.get_mut("functionDeclarations")?.as_array_mut())
+                .flatten()
+                .filter(|decl| decl["name"] == RETRIEVE);
+            let retrieval = generated.next()?;
+            if generated.next().is_some() {
+                return None;
+            }
+            retrieval["description"] = json!(DESCRIPTION);
+            normalized["tools"] = tools;
+            *target = normalized;
+        }
+        Some(())
     }
 
     pub(crate) fn capture(

@@ -667,6 +667,68 @@ class ReferenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     describe_result(history, invalid, Tokenizer(counter), **opts)
 
+    def test_explicit_cache_plans_after_verified_loopback(self):
+        from copy import deepcopy
+        import headroom
+        import headroom_cache_policy as local
+        from headroom_rust_sdk import RustSDK
+        from verify_cache_policy import _snapshot
+
+        rust = RustSDK(port=CLIENT.port)
+        opts = dict(model="local-estimation-v046", kompress_model="disabled", compress_system_messages=False)
+        for anthropic, name in ((True, "AnthropicCacheOptimizer"), (False, "OpenAICacheOptimizer")):
+            with self.subTest(policy=name):
+                prefix = {"role": "system", "content": "  Stable policy. " * 310 + "Current date: 2026-01-02"}
+                source = [prefix] + messages(anthropic)
+                original = deepcopy(source)
+                expected = headroom.densify(deepcopy(source), **opts)
+                result = rust.densify(source, **opts)
+                self.assertTrue(result.lossless)
+                self.assertGreater(result.tokens_saved, 0)
+                self.assertEqual(result.messages, expected.messages)
+                baseline = deepcopy(result.messages)
+                left, right = getattr(local, name)(), getattr(headroom, name)()
+                for _ in range(2):
+                    plan = left.optimize(result.messages, local.OptimizationContext())
+                    ref = right.optimize(expected.messages, headroom.OptimizationContext())
+                    self.assertEqual(_snapshot(plan), _snapshot(ref))
+                    self.assertGreater(plan.metrics.cacheable_tokens, 0)
+                    self.assertNotEqual(plan.messages[0], prefix)
+                    self.assertEqual(plan.messages[1:], baseline[1:])
+                    self.assertEqual(result.messages, baseline)
+                    self.assertEqual(source, original)
+
+    def test_google_cache_preview_on_verified_history(self):
+        from copy import deepcopy
+        from dataclasses import asdict
+        import headroom
+        from headroom_cache_policy import OptimizationContext
+        from headroom_google_cache import GoogleCacheOptimizer
+        from headroom_rust_sdk import RustSDK
+        from verify_cache_policy import _snapshot
+
+        opts = dict(model="local-estimation-v046", kompress_model="disabled", compress_system_messages=False)
+        original = [{"role": "system", "content": "static context. " * 8192}, *messages()]
+        source = deepcopy(original)
+        result = RustSDK(port=CLIENT.port).densify(source, **opts)
+        baseline = headroom.densify(deepcopy(source), **opts)
+        self.assertTrue(result.lossless)
+        self.assertGreater(result.tokens_saved, 0)
+        self.assertEqual(result.messages, baseline.messages)
+        local, reference = GoogleCacheOptimizer(), headroom.GoogleCacheOptimizer()
+        a, b = OptimizationContext(), headroom.OptimizationContext()
+        actual = local.optimize(result.messages, a)
+        expected = reference.optimize(baseline.messages, b)
+        self.assertEqual(_snapshot(actual), _snapshot(expected))
+        self.assertEqual(actual.metrics.cacheable_tokens, 32_768)
+        self.assertEqual(asdict(local.analyze_cacheability(result.messages, a)),
+                         asdict(reference.analyze_cacheability(baseline.messages, b)))
+        self.assertEqual(local.prepare_cache_creation(result.messages, a),
+                         reference.prepare_cache_creation(baseline.messages, b))
+        self.assertEqual(local.export_cache_registry(), [])
+        self.assertEqual(result.messages, baseline.messages)
+        self.assertEqual(source, original)
+
     def test_pinned_public_surface(self):
         import headroom
         from sdk_surface import inventory
@@ -764,11 +826,13 @@ if __name__ == "__main__":
                           PYTHON_DOTENV_DISABLED="1", DO_NOT_TRACK="1")
         sys.addaudithook(audit)
         from verify_analysis import AnalysisTests, PairedAnalysisTests
+        from verify_cache_policy import CachePolicyTests, PairedCachePolicyTests
         from verify_hooks import HookTests, PairedHookTests
         from verify_local import LocalTests, PairedTests
         from verify_relevance import PairedRelevanceTests, RelevanceTests
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BridgeTests)
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(AnalysisTests))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(CachePolicyTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(HookTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(LocalTests))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RelevanceTests))
@@ -781,6 +845,7 @@ if __name__ == "__main__":
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FrameworkTests))
             if "--reference" in sys.argv:
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedAnalysisTests))
+                suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedCachePolicyTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedHookTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests))
                 suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PairedTests))
