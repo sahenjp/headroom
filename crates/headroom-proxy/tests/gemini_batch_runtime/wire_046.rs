@@ -788,3 +788,52 @@ async fn resampling_never_admits_new_rows_and_replays_only_the_bound_original() 
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn release_threshold_updates_only_the_sample_and_reuses_one_replay() {
+    let _settings = SETTINGS.lock().await;
+    let (mut row, _, _) = fixture();
+    let rows: Vec<_> = (0..31)
+        .map(|i| {
+            format!(
+                "Every row {} repeats the same template and has a metric.",
+                i % 7
+            )
+        })
+        .collect();
+    let compact = serde_json::to_string(&rows).unwrap();
+    let original = compact.replace("\",\"", "\", \"");
+    let label = ccr_hash12(&compact);
+    let (base, provider, server) = start_mock(&status(&label).to_string()).await;
+    configure(&base, "1");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    row["request"]["contents"][0]["parts"][0]["text"] = json!(original);
+    assert_eq!(app.create(&create(json!([row]))).await, ACCEPTED);
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 1);
+    let sent: Value = serde_json::from_slice(&calls[0].data).unwrap();
+    let request = &sent["batch"]["input_config"]["requests"]["requests"][0]["request"];
+    let view = request["contents"][0]["parts"][0]["text"].as_str().unwrap();
+    let mut expected: Vec<_> = [0usize, 1, 6, 12, 18, 24, 30]
+        .into_iter()
+        .map(|i| rows[i].clone())
+        .collect();
+    expected.push(headroom_core::ccr::scalar_sentinel(24, &label, 24));
+    assert_eq!(view, serde_json::to_string(&expected).unwrap());
+    for _ in 0..2 {
+        assert!(start_poll(&app).await.unwrap().contains("Restored."));
+    }
+    let calls = take(&provider);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].method, Method::GET);
+    assert_eq!(calls[1].method, Method::POST);
+    assert_eq!(calls[2].method, Method::GET);
+    let replay: Value = serde_json::from_slice(&calls[1].data).unwrap();
+    assert_eq!(replay["contents"][0]["parts"][0]["text"], original);
+    assert_eq!(
+        replay["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"hash":label,"original_content":compact,"original_item_count":0})
+    );
+    server.abort();
+}

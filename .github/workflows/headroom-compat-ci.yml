@@ -50,14 +50,14 @@ jobs:
             .github/ci/verify_text_crusher_bridge_046.py \
             .github/workflows/headroom-compat-ci.yml)"
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "e1459176e4261e7627f3092dab97bd923b2dca75"
+          test "$source_tree" = "0ddf79d0ff58ebe19f70ca57b724736ef07f5557"
           git diff --quiet HEAD --
           echo "source_tree=$source_tree"
           sha256sum --check --strict <<'SHA256'
-          be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804  Cargo.lock
+          4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0  Cargo.lock
           9309602a5b4e6d55a8062a3befca5276a3e75aea5f3acd594f6c3e75a79fcaf3  adapters/text-crusher-046/Cargo.lock
           5d553ce51a682a2f5d650db751bc95cf7fe0e28bce6294b63b601c1f8f1a853f  .github/ci/text_crusher_bridge_046.rs
-          bb9f6fc3a7d0f51691c4f6259aa826a87efe5ce25d8887e02d01b95e93e14ec0  .github/ci/verify_text_crusher_bridge_046.py
+          c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
@@ -114,8 +114,8 @@ jobs:
           test ! -L "$RUNNER_TEMP/headroom-ci/headroom"
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
           source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = "e1459176e4261e7627f3092dab97bd923b2dca75"
-          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
+          test "$source_tree" = "0ddf79d0ff58ebe19f70ca57b724736ef07f5557"
+          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0"
           test "$(sha256sum adapters/bedrock-native/Cargo.lock | cut -d' ' -f1)" = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
           cat > "$RUNNER_TEMP/verify_bedrock_trial.py" <<'PY'
           """Isolated Bedrock harness, process startup and standard-library SDK checks."""
@@ -141,7 +141,7 @@ jobs:
               "messages::tests::invoke_json::cli_first_frame_before_corrupt_tail_and_binary_identity",
           }
           LOCK = "1a913477202a52d9ad512f7e39ea7f2da346d1b4646c63850d79319df0530a70"
-          WORKSPACE_LOCK = "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804"
+          WORKSPACE_LOCK = "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0"
 
 
           def require(ok, label):
@@ -373,7 +373,7 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-          printf '%s  %s\n' '88e81eafd2cda36406355edd17ce7521a1a6ec897562816a413204bad7b56307' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '5e43c44c5d445c68b4f30195e6907fd3105977f519ff8d72f710dd626506feb8' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           python3 -IB -m py_compile "$RUNNER_TEMP/verify_bedrock_trial.py"
           manifest="$PWD/adapters/bedrock-native/Cargo.toml"
           work="$(mktemp -d "$RUNNER_TEMP/bedrock-offline.XXXXXXXX")"
@@ -430,7 +430,7 @@ jobs:
           done
           git diff --quiet HEAD --
           printf '%s  %s\n' "$FINGERPRINT" "$RUNNER_TEMP/headroom-ci/fingerprint.txt" | sha256sum --check --strict
-          printf '%s  %s\n' '88e81eafd2cda36406355edd17ce7521a1a6ec897562816a413204bad7b56307' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
+          printf '%s  %s\n' '5e43c44c5d445c68b4f30195e6907fd3105977f519ff8d72f710dd626506feb8' "$RUNNER_TEMP/verify_bedrock_trial.py" | sha256sum --check --strict
           /usr/bin/python3 -IBS - "$work" "$RUNNER_TEMP/verify_bedrock_trial.py" "$RUSTUP_TOOLCHAIN" <<'PY'
           """Link only Cargo-reported libraries, then replay offline in a private rootfs."""
           import json
@@ -620,116 +620,3 @@ jobs:
               awk '/^test result: / {n++; p+=$4; f+=$6; i+=$8} END {printf "\nSuites: %d; passed: %d; failed: %d; ignored: %d\n", n, p, f, i}' "$RUNNER_TEMP/headroom-tests.log"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-  official-calibration:
-    name: Fingerprint v0.46.0 proxy (build only)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    env:
-      RUSTUP_TOOLCHAIN: "1.100.1"
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_TERM_COLOR: never
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: headroomlabs-ai/headroom
-          ref: af9f752c802aa9f249aa5be89e10f3f6bccb5623
-          path: .reference
-          persist-credentials: false
-          fetch-depth: 1
-      - name: Verify source and locked registry dependencies
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/uhen/headroom-compat-ci
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          source_tree=$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)
-          test "$source_tree" = e1459176e4261e7627f3092dab97bd923b2dca75
-          test "$(git ls-tree -r --name-only "$source_tree" | wc -l)" -eq 293
-          git diff --quiet HEAD --
-          sha256sum --check --strict <<'SHA256'
-          be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804  Cargo.lock
-          a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5  .reference/Cargo.lock
-          ddd3069d53c430627cd327b9ebdff54c54f4efde11f626cd63e81d88c190a763  .reference/Cargo.toml
-          41ac41324022dbc6d2af50d21187f7aedfb0ecadf86e2aecc99e7172e1f55941  .reference/crates/headroom-proxy/Cargo.toml
-          d9d424cb2921a896f80958d6feabf02ace3d0b3e43be498c62c67335f4f9b3af  .reference/crates/headroom-proxy/src/main.rs
-          7af81eb522eb30e121964c1b6e540a4b04a8c4faffe309f92df8fa3556af9147  .reference/crates/headroom-proxy/data/model_prices_and_context_window.json
-          SHA256
-          cd .reference
-          test "$(git rev-parse HEAD)" = af9f752c802aa9f249aa5be89e10f3f6bccb5623
-          test "$(git rev-parse 'HEAD^{tree}')" = 64d70561e911eae65e87b7532b8942c4ae2cc030
-          test "$(git ls-tree -r --name-only HEAD | wc -l)" -eq 2973
-          git diff --quiet HEAD --
-          printf 'trial=%s source=%s\n' "$GITHUB_SHA" "$source_tree"
-          printf 'official=%s tree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
-          sha256sum Cargo.lock
-          /usr/bin/python3 -IBS - <<'PY'
-          import re, tomllib
-          with open("Cargo.lock", "rb") as file:
-              packages = tomllib.load(file)["package"]
-          crates = [item for item in packages if "source" in item]
-          local = sorted(item["name"] for item in packages if "source" not in item)
-          if local != ["headroom-core", "headroom-parity", "headroom-proxy",
-                       "headroom-py", "headroom-simulators"]:
-              raise SystemExit("Unexpected workspace packages")
-          if len(crates) != 544 or not all(
-              item["source"] == "registry+https://github.com/rust-lang/crates.io-index"
-              and re.fullmatch("[a-f0-9]{64}", item["checksum"]) for item in crates
-          ):
-              raise SystemExit("Unexpected registry or unpinned dependency")
-          print("Locked registry entries:", len(crates))
-          PY
-      - name: Fetch locked crates and fingerprint the offline build without launching it
-        run: |
-          set -euo pipefail
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-          cd .reference
-          rustc -Vv | grep -Fx 'commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf'
-          rustc -Vv | grep -Fx 'release: 1.100.1'
-          rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
-          cargo -V | grep -Fx 'cargo 1.100.1 (3acc79c0c 2026-11-05)'
-          test ! -e target
-          cargo fetch --locked
-          cargo build --locked --offline -p headroom-proxy --bin headroom-proxy \
-            --message-format=json-render-diagnostics > "$RUNNER_TEMP/official-build.jsonl"
-          git diff --quiet HEAD --
-          /usr/bin/python3 -IBS - "$RUNNER_TEMP/official-build.jsonl" <<'PY'
-          import hashlib, json, os, sys
-          from pathlib import Path
-          root = Path.cwd()
-          executable = root / "target/debug/headroom-proxy"
-          with open(sys.argv[1], encoding="utf-8") as file:
-              records = [json.loads(line) for line in file]
-          if records[-1].get("reason") != "build-finished" or records[-1].get("success") is not True:
-              raise SystemExit("Incomplete Cargo build")
-          found = [row for row in records if row["reason"] == "compiler-artifact"
-                   and row["target"]["name"] == "headroom-proxy" and row.get("executable")]
-          if len(found) != 1:
-              raise SystemExit("Expected one official executable")
-          row = found[0]
-          crate = root / "crates/headroom-proxy"
-          if not (row["target"]["kind"] == row["target"]["crate_types"] == ["bin"]
-                  and row["target"]["src_path"] == str(crate / "src/main.rs")
-                  and row["manifest_path"] == str(crate / "Cargo.toml")
-                  and row["profile"]["test"] is False and not row["fresh"]
-                  and row["executable"] == str(executable) and str(executable) in row["filenames"]
-                  and executable.resolve(strict=True) == executable and executable.is_file()
-                  and os.access(executable, os.X_OK)):
-              raise SystemExit("Unexpected compiler artifact")
-          with executable.open("rb") as file:
-              if file.read(4) != b"\x7fELF":
-                  raise SystemExit("Expected an ELF executable")
-              file.seek(0)
-              print("official_proxy_sha256=" + hashlib.file_digest(file, "sha256").hexdigest())
-          print("official_proxy_bytes=" + str(executable.stat().st_size))
-          PY
-          sha256sum target/debug/headroom-proxy
-          echo 'Calibration only. No proxy execution or comparison.' >> "$GITHUB_STEP_SUMMARY"

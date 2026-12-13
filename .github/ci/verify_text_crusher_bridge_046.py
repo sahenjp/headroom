@@ -59,7 +59,7 @@ def pinned(path, expected):
 
 
 def captures():
-    pinned(Path("Cargo.lock"), "be4ecedbade207443e703af48b30aa6a43ba341c3e82fee18ff33b8903905804")
+    pinned(Path("Cargo.lock"), "4b26536ee23f66e57cca18ddd41036b0b2bd47895e59c75761f7992a843dded0")
     for name, digest in PINS.items():
         pinned(ADAPTER / name, digest)
     folder = ADAPTER / "tests/fixtures"
