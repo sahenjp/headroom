@@ -435,7 +435,7 @@ def main():
     # The first JSON row is already the seed. Append one SSE event with
     # the other implementation, then require a byte-preserving reopen.
     for first, second, key, stage in ((REF, PORT, 0, "ref_port_ref"),
-                                      (PORT, REF, "port_ref_port")):
+                                      (PORT, REF, "port", "port_ref_port")):
         STAGE = stage
         _, changed = run(second, ROWS[0], True, seeds[key], previous=1)
         run(first, ROWS[0], False, changed, previous=2, read_only=True)

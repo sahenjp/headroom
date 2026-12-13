@@ -64,7 +64,7 @@ jobs:
           c4c7d8e9dc4e4434eb4cc309c01d6fd8a5f9e8ae94f321657b9225d540549977  .github/ci/verify_text_crusher_bridge_046.py
           3af6a3858ca7cc6c7e27f3248bce892eee9ce6eb994863bdd9745e9fa5a1e5ca  .github/ci/verify_bedrock_startup.py
           91d3a252b52833ea89b65a52a443b651c50ea8ada298e176f234ff9089adb5f1  .github/ci/verify_mcp_retrieve.py
-          34912922326247f9594cc085f4e37df6fbdfe4a4398ce8d625b7331ad1af67f7  .github/ci/verify_pricing_046.py
+          4c73affb009470ff70e85ba425d87a14bb70eed21830c4084237caf83ee97106  .github/ci/verify_pricing_046.py
           SHA256
       - name: Verify pinned compiler and fetch locked dependencies
         env:
@@ -831,7 +831,7 @@ jobs:
               require(helper["regular"](path, work.parent) and digest(path) == pin, "Binary pin mismatch")
               print("Verified metering executable:", pin, flush=True)
           require(harness.resolve(strict=True) == harness and digest(harness) ==
-                  "34912922326247f9594cc085f4e37df6fbdfe4a4398ce8d625b7331ad1af67f7", "Verifier mismatch")
+                  "4c73affb009470ff70e85ba425d87a14bb70eed21830c4084237caf83ee97106", "Verifier mismatch")
           pins, = [ast.literal_eval(node.value) for node in ast.parse(harness.read_bytes()).body
                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                    and node.targets[0].id == "PINS"]
