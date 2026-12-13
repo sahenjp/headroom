@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == 'c7d2d9ab867338ad580c0e75f1acd2f6e147796f' &&
-            github.event.head_commit.message == 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d') }}
+      ${{ !(github.event.before == '5ef48a4e6ac08750f71a73c1d90cadae52fe797d' &&
+            github.event.head_commit.message == 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54') }}
     name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -1356,8 +1356,8 @@ jobs:
   phase-a:
     name: Rust 1.100.1 / frozen link smoke only (not matrix or parity)
     if: >-
-      github.event.before == 'c7d2d9ab867338ad580c0e75f1acd2f6e147796f' &&
-      github.event.head_commit.message == 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d'
+      github.event.before == '5ef48a4e6ac08750f71a73c1d90cadae52fe797d' &&
+      github.event.head_commit.message == 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1387,13 +1387,13 @@ jobs:
           test "$GITHUB_ACTOR" = sahenjp
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A ELF trace only 7c4cc479 c7d2d9ab 64fa183d'
-          parent=c7d2d9ab867338ad580c0e75f1acd2f6e147796f
+          test "$(git show -s --format=%B HEAD)" = 'ci: trial phase A linker edge only 7c4cc479 5ef48a4e 6ef54d54'
+          parent=5ef48a4e6ac08750f71a73c1d90cadae52fe797d
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = c0b6cb51ad7535a12c7f7c369f9f4204b5eef7b4
+          test "$(git rev-parse "$parent^{tree}")" = 3d6b968e846d8b27c9d7da2a5899c5bb0b9cb677
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fd9127f3493b0de3507e025b6b699a5c78cad24cbbad1380f528548d7f289e2f
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 472a514d969efad5f48cdf4da535f0f90a86a9ba040196016bc69136b6e282c3
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test -z "$(git status --porcelain --untracked-files=all)"
           test "$RUNNER_OS" = Linux
@@ -1592,9 +1592,36 @@ jobs:
                   need("/toolchain/lib/rustlib/"+TRIPLE+"/bin/"+suffix in records)
               need(any(n.endswith(".rlib") and "/libstd-" in n for n in records if n.startswith("/toolchain/")))
 
+          def measured_jansson(name,p):
+              # Only the single Noble linker edge observed in run 49159726830.
+              need(name == "/usr/bin/x86_64-linux-gnu-ld" and p == P(name+".bfd"))
+              need(P(name).resolve(strict=True)==p and records[name][1].startswith("apt:binutils-x86-64-linux-gnu:amd64="))
+              link = M/"libjansson.so.4"
+              real = M/"libjansson.so.4.14.0"
+              need(str(link) not in records and str(real) not in records)
+              need(M.resolve(strict=True)==M and M.stat().st_uid==0 and not M.stat().st_mode & 0o022)
+              need(link.is_symlink() and link.lstat().st_uid==0 and os.readlink(link)==real.name)
+              st = real.lstat()
+              need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode & 0o6022 and 0<st.st_size<=1024**2)
+              need(real.resolve(strict=True)==real and link.resolve(strict=True)==real)
+              pkg = "libjansson4:amd64"
+              need(invoke("dpkg-query","-W","-f=${db:Status-Abbrev}|${Architecture}|${Version}",pkg) ==
+                   "ii |amd64|2.14-2build2")
+              for item in (link,real):
+                  need(invoke("dpkg-query","-S",item)==pkg+": "+str(item))
+              rows = invoke("dpkg-query","--control-show",pkg,"md5sums").splitlines()
+              md, = [s.split("  ",1)[0] for s in rows if s.endswith("  "+str(real.relative_to("/")))]
+              data = real.read_bytes()
+              need(len(data)==st.st_size and re.fullmatch("[a-f0-9]{32}",md))
+              need(hashlib.md5(data,usedforsecurity=False).hexdigest()==md)
+              add(str(link),real,"apt:libjansson4:amd64=2.14-2build2")
+              need(records[str(link)][-1]==hashlib.sha256(data).hexdigest())
+
           def closure():
               global stage
               stage = "elf"
+              jansson = str(M/"libjansson.so.4")
+              confirmed = False
               remaining = list(members)
               seen = set()
               while remaining:
@@ -1614,15 +1641,27 @@ jobs:
                   details = invoke("/usr/bin/readelf","-Wd",p)
                   elf_step("SONAME",name)
                   names = re.findall(r"\(SONAME\).*?\[([^]]+)\]",details)
+                  if name == jansson:
+                      need(names == ["libjansson.so.4"] and details.count("(SONAME)")==1)
+                      need(all(tag not in details for tag in ("(RPATH)","(RUNPATH)","(FILTER)","(AUXILIARY)")))
                   if names and name.startswith(str(M)+"/") and ".so." in name:
                       elf_step("SONAME",name,names[0])
                       need(names == [P(name).name])
                   elf_step("DT_NEEDED",name)
                   libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",details)
                   need(len(libs) == details.count("(NEEDED)"))
+                  if name == jansson:
+                      elf_step("DT_NEEDED",name,next((s for s in libs if s!="libc.so.6"),""))
+                      need(libs==["libc.so.6"] and records[str(M/"libc.so.6")][1].startswith("apt:libc6:amd64="))
+                      confirmed = True
                   for so in libs:
                       elf_step("DT_NEEDED",name,so)
                       need(re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[\w.-]+)?|ld-linux-x86-64\.so\.2",so))
+                      if so == "libjansson.so.4":
+                          elf_step("package",name,so)
+                          measured_jansson(name,p)
+                          remaining.append(jansson)
+                          continue
                       if "/toolchain/lib/"+so in records or "/toolchain/lib/rustlib/"+TRIPLE+"/lib/"+so in records:
                           continue
                       lib = M/so
@@ -1634,7 +1673,16 @@ jobs:
                               elf_step("unavailable",name,so)
                               raise
                           remaining.append(str(lib))
+              elf_step("package","x86_64-linux-gnu-ld","libjansson.so.4")
+              need(confirmed)
+              print("Verified linker edge libjansson4:amd64=2.14-2build2 SHA256",records[jansson][-1],flush=True)
 
+          PY
+      - name: Append unchanged Docker lifecycle to the frozen link smoke
+        run: |
+          set -euo pipefail
+          test -f "$RUNNER_TEMP/phase-a/image.py" && test ! -L "$RUNNER_TEMP/phase-a/image.py" || exit 1
+          cat >> "$RUNNER_TEMP/phase-a/image.py" <<'PY'
           def cap(size):
               def bound():
                   resource.setrlimit(resource.RLIMIT_FSIZE,(size,size))
@@ -2222,7 +2270,7 @@ jobs:
           (
             cd "$tmp"
             sha256sum --check --strict <<'SHA'
-          f9c242fae3748d2565fc0f209caf1c02d3d52b14804317d7a1225ba8c410c9c3  image.py
+          39bfb24da0ed5b18c291b0b082f8bd3c3e62ecb664588430ca68c4629660bea1  image.py
           8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c  probe.py
           8b426331b668c81ffd312154d99e5603f4c8304175c6ec927dc8ffbe6879ef78  main.py
           SHA
