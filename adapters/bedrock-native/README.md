@@ -112,6 +112,25 @@ decodes wrapped InvokeModel chunks or direct JSON, handles fragmented
 frames, skips unknown event kinds and reports invalid frames or AWS
 exceptions as sanitized stream errors rather than a successful completion.
 
+### Explicit JSON Invoke stream
+
+On `/model/{id}/invoke-with-response-stream`, use one each of `Content-Type:
+application/json`, `Accept: text/event-stream` and `X-Amzn-Bedrock-Accept:
+application/json` for the strict JSON conversion. The signer still sends
+binary Accept upstream. A 200 EventStream response must unambiguously
+advertise `X-Amzn-Bedrock-Content-Type: application/json` and have no
+encoding, integrity or cache override. Otherwise the body stays raw.
+
+The selected stream expects a Smithy `chunk` event with JSON content and a
+[PayloadPart](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_PayloadPart.html)
+containing a single base64 `bytes` member. This subset supports JSON data,
+up to 1,000,000 decoded bytes in a 2,000,000-byte envelope per event. CRC
+and shape checks precede each SSE emission, not the end of the HTTP body.
+After committing to SSE, malformed or incomplete frames end with one
+redacted stream error; previous events cannot be retracted. Select binary
+Accept for exact original bytes, even for a corrupted stream. Legacy
+negotiation, Converse and the Messages bridge are independent.
+
 ## Direct adapter routes
 
 Call these routes on **127.0.0.1:8789 directly**, with the same request-only
