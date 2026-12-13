@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "cjk046-proof"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+autobins = false
+license = "Apache-2.0"
+
+[features]
+reference-unicode18 = []
+
+[lib]
+name = "cjk046"
+path = "../../../adapters/text-crusher-046/src/lib.rs"
+
+[[bin]]
+name = "proof"
+path = "../icu046.rs"
+
+[dependencies]
+idna = "=1.1.0"
+regex = "=1.13.1"
+icu_segmenter = { version = "=2.2.0", git = "https://github.com/unicode-org/icu4x", rev = "ed9cb2a8ac23f90c4042b369de43f1c998aa011c", default-features = false, features = ["compiled_data"] }
+
+[patch."https://github.com/unicode-org/icu4x"]
+litemap = "=0.8.3"
+potential_utf = "=0.1.6"
+tinystr = "=0.8.5"
+writeable = "=0.6.4"
+yoke = "=0.8.4"
+zerofrom = "=0.1.8"
+zerotrie = "=0.2.5"
+zerovec = "=0.11.9"
