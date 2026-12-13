@@ -3,6 +3,10 @@
 //! cloudcode/runtime.py, vertex/runtime.py and proxy/handlers/{gemini,batch}.py).
 //! Never translate native function calls/results or re-index content entries.
 
+#[path = "gemini_batch_runtime.rs"]
+mod batch_runtime;
+pub(super) use batch_runtime::BatchRuntime;
+
 use super::{
     base_override_from_headers, build_upstream_response, bypass, client_label, error_response,
     header_vec, json_response, now_ms, parse_provider_body, sanitize_model_id, sanitize_project,
@@ -253,11 +257,12 @@ fn compact_history(
     model: &str,
     op: Operation,
     summary: &mut CompressionSummary,
+    batch_store: Option<&headroom_store::ccr::CompressionStore>,
 ) -> Option<()> {
     let mut config = state.config.clone();
-    if op == Operation::Batch {
-        // There is no server-side continuation on this proxy. A batch must
-        // not depend on CCR markers that could expire before it executes.
+    if op == Operation::Batch && batch_store.is_none() {
+        // Default batches must not depend on a marker that could expire.
+        // The opt-in uses a private temporary store, never the shared one.
         config.lossless = true;
     }
     if state.cache_mode && matches!(op, Operation::Generate | Operation::Stream) {
@@ -309,6 +314,9 @@ fn compact_history(
         let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
         };
+        if batch_store.is_some() && parts.len() != 1 {
+            continue;
+        }
         if !parts.iter().all(|part| {
             part.as_object()
                 .is_some_and(|p| p.len() == 1 && p.get("text").is_some_and(Value::is_string))
@@ -319,7 +327,9 @@ fn compact_history(
             let Value::String(text) = part.get_mut("text")? else {
                 continue;
             };
-            if text.len() < config.min_chars_for_block_compression {
+            if text.len() < config.min_chars_for_block_compression
+                || (batch_store.is_some() && text.len() > 128 * 1024)
+            {
                 continue;
             }
             let mut reduced = text.clone();
@@ -328,12 +338,21 @@ fn compact_history(
                 &mut reduced,
                 &query,
                 &config,
-                state.store.as_ref(),
+                batch_store.or(state.store.as_ref()),
                 &mut local,
             )
             .ok()?
             {
                 continue;
+            }
+            if batch_store.is_some() {
+                let hash = headroom_core::ccr::ccr_hash(text);
+                if local.ccr_hashes.as_slice() != [hash.as_str()]
+                    || !crate::gemini_batch::carries_marker(&reduced, &hash)
+                {
+                    // Never expose nested, truncated or otherwise unresolvable keys.
+                    continue;
+                }
             }
             let (before, after) = (counter.count_text(text), counter.count_text(&reduced));
             if after >= before || reduced.len() >= text.len() {
@@ -380,7 +399,7 @@ fn optimize(
             .as_array_mut()?;
         for row in rows {
             if let Some(request) = row.get_mut("request") {
-                compact_history(state, request, model, op, &mut summary)?;
+                compact_history(state, request, model, op, &mut summary, None)?;
             }
         }
     } else {
@@ -389,7 +408,7 @@ fn optimize(
         } else {
             &mut *value
         };
-        compact_history(state, request, model, op, &mut summary)?;
+        compact_history(state, request, model, op, &mut summary, None)?;
     }
     if summary.tokens_saved() == 0 || !summary.markers_available(state.store.as_ref()) {
         return None;
@@ -459,6 +478,7 @@ struct Preparation {
     model: Option<String>,
     daily: bool,
     replacement: Option<(Bytes, CompressionSummary)>,
+    batch: Option<batch_runtime::Transaction>,
 }
 
 // All provider payload parsing and optimization run off the async worker.
@@ -468,18 +488,22 @@ async fn prepare(
     route: Route<'_>,
     headers: &HeaderMap,
     body: &Bytes,
+    candidate: Option<batch_runtime::Candidate>,
 ) -> Result<Preparation, ()> {
     let cloud = route.provider == Provider::CloudCode;
+    if route.op == Operation::Passthrough {
+        return Ok(Preparation {
+            batch: candidate.and_then(|c| c.lookup(body)),
+            ..Preparation::default()
+        });
+    }
     let skip = bypass(headers)
+        || (route.op == Operation::Batch && super::immutable_body(headers))
         || headers
             .get("x-headroom-mode")
             .and_then(|h| h.to_str().ok())
             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("passthrough"));
-    if route.op == Operation::Passthrough
-        || body.len() > COMPRESSION_LIMIT
-        || !can_parse(headers)
-        || (skip && !cloud)
-    {
+    if body.len() > COMPRESSION_LIMIT || !can_parse(headers) || (skip && !cloud) {
         return Ok(Preparation::default());
     }
     let (state, body, model, op) = (
@@ -508,6 +532,9 @@ async fn prepare(
         } else {
             model
         };
+        if let Some(prepared) = candidate.and_then(|c| c.submit(&state, &body, &value, &model)) {
+            return Ok(prepared);
+        }
         let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
         let replacement = if skip {
             None
@@ -518,6 +545,7 @@ async fn prepare(
             model: Some(model),
             daily,
             replacement,
+            batch: None,
         })
     })
     .await
@@ -557,6 +585,7 @@ pub(super) async fn forward(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid upstream override"),
     };
+    let candidate = BatchRuntime::capture(&req, path_query, route);
     let body = match Bytes::from_request(req, &state).await {
         Ok(raw) => raw,
         Err(err) => return error_response(err.status(), "body read failed"),
@@ -564,14 +593,19 @@ pub(super) async fn forward(
     if let Some(response) = quota(&state, route.op, body.len()) {
         return response;
     }
-    let prepared = match prepare(&state, route, &headers, &body).await {
+    let prepared = match prepare(&state, route, &headers, &body, candidate).await {
         Ok(p) => p,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request"),
     };
     let daily = prepared.daily || daily_client(&headers, None);
     let base = match &base_override {
         Some(url) => url.as_str().to_owned(),
-        None => match base_for(route.provider, daily) {
+        None => match prepared
+            .batch
+            .as_ref()
+            .map(|b| b.base().to_owned())
+            .or_else(|| base_for(route.provider, daily))
+        {
             Some(url) => url,
             None => {
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid Google upstream")
@@ -583,6 +617,10 @@ pub(super) async fn forward(
     // Keep the inbound Google key in its original channel; do not copy
     // header credentials into the URL or synthesize credentials from env.
     outbound.retain(|(k, _)| !k.starts_with("x-headroom-") && k != "x-api-key");
+    if prepared.batch.is_some() {
+        outbound.retain(|(k, _)| k != "accept-encoding");
+        outbound.push(("accept-encoding".into(), "identity".into()));
+    }
     let (body, mut summary) = match prepared.replacement {
         Some((bytes, summary)) => (bytes, Some(summary)),
         None => (body, None),
@@ -614,7 +652,20 @@ pub(super) async fn forward(
     }
     let model = sanitize_model_id(prepared.model.as_deref().unwrap_or(route.model));
     let client = client_label(&headers);
-    build_upstream_response(state, response, summary, &model, &client, project, None)
+    let batch = prepared.batch.filter(|b| b.accepts(&response));
+    let out = build_upstream_response(
+        state.clone(),
+        response,
+        summary,
+        &model,
+        &client,
+        project,
+        None,
+    );
+    match batch {
+        Some(batch) => batch.finish(&state, out).await,
+        None => out,
+    }
 }
 
 #[cfg(test)]

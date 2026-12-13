@@ -9,7 +9,7 @@ use std::future::Future;
 use headroom_core::ccr::{ccr_hash, contains_ccr_marker};
 use serde_json::{json, value::RawValue, Value};
 
-const RETRIEVE: &str = "headroom_retrieve";
+pub(crate) const RETRIEVE: &str = "headroom_retrieve";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 32;
 const MAX_CALLS: usize = 8;
@@ -23,20 +23,24 @@ fn parse(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-fn key(row: &Value) -> Option<&str> {
+pub(crate) fn key(row: &Value) -> Option<&str> {
     row["metadata"]["key"].as_str().filter(|k| !k.is_empty())
 }
 
 // File inputs, ambiguous aliases and missing or repeated metadata keys
 // cannot establish a unique request-to-result binding.
-fn requests(batch: &Value) -> Option<HashMap<&str, &Value>> {
+pub(crate) fn requests(batch: &Value) -> Option<HashMap<&str, &Value>> {
     let batch = batch.get("batch")?;
     let input = match (batch.get("input_config"), batch.get("inputConfig")) {
         (Some(value), None) | (None, Some(value)) => value,
         _ => return None,
     };
     let entries = input["requests"]["requests"].as_array()?;
-    if input.as_object()?.len() != 1 || entries.is_empty() || entries.len() > MAX_ROWS {
+    if input.as_object()?.len() != 1
+        || input["requests"].as_object()?.len() != 1
+        || entries.is_empty()
+        || entries.len() > MAX_ROWS
+    {
         return None;
     }
     let mut rows = HashMap::new();
@@ -48,7 +52,7 @@ fn requests(batch: &Value) -> Option<HashMap<&str, &Value>> {
     Some(rows)
 }
 
-fn text(turn: &Value) -> Option<String> {
+pub(crate) fn text(turn: &Value) -> Option<String> {
     let parts = turn.get("parts")?.as_array()?;
     if parts.is_empty() {
         return None;
@@ -73,7 +77,11 @@ fn only_candidate(response: &Value) -> Option<&[Value]> {
         return None;
     };
     let content = &candidate["content"];
-    if content.get("role").is_some_and(|role| role != "model") {
+    if content.get("role").is_some_and(|role| role != "model")
+        || candidate
+            .get("finishReason")
+            .is_some_and(|reason| reason != "STOP")
+    {
         return None;
     }
     let parts = content["parts"].as_array()?;
@@ -82,7 +90,7 @@ fn only_candidate(response: &Value) -> Option<&[Value]> {
 
 // A generic "hash=..." or a matching prefix of a different digest does
 // not authorize a retrieval. Require an actual generated marker.
-fn carries_marker(wire: &str, hash: &str) -> bool {
+pub(crate) fn carries_marker(wire: &str, hash: &str) -> bool {
     ["<<ccr:", "Retrieve more: hash=", "Retrieve original: hash="]
         .iter()
         .any(|prefix| {
@@ -156,7 +164,12 @@ fn continuation(original: &Value, sent: &Value, result: &Value) -> Option<Value>
     let mut hashes = HashSet::new();
     for part in parts {
         let call = part.get("functionCall")?;
-        if call["name"] != RETRIEVE
+        if !call
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "name" | "args" | "id"))
+            || part.get("thoughtSignature").is_some_and(|s| !s.is_string())
+            || call["name"] != RETRIEVE
             || call["args"].as_object()?.len() != 1
             || !part
                 .as_object()?
@@ -178,7 +191,11 @@ fn continuation(original: &Value, sent: &Value, result: &Value) -> Option<Value>
         }});
         if let Some(id) = call.get("id") {
             let id = id.as_str()?;
-            if id.is_empty() || !ids.insert(id) {
+            if id.trim().is_empty()
+                || id.len() > 256
+                || id.chars().any(char::is_control)
+                || !ids.insert(id)
+            {
                 return None;
             }
             if id != RETRIEVE {
@@ -197,6 +214,55 @@ fn continuation(original: &Value, sent: &Value, result: &Value) -> Option<Value>
         }
     }
     Some(body)
+}
+
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && s != "."
+        && s != ".."
+}
+
+pub(crate) fn valid_model(name: &str) -> bool {
+    name.strip_prefix("gemini-").is_some_and(valid_segment)
+}
+
+pub(crate) fn valid_batch(name: &str) -> bool {
+    name.strip_prefix("batches/").is_some_and(valid_segment)
+}
+
+// If the provider supplies a model identity, do not substitute another one.
+// The endpoint itself always comes from the authorized submission, not JSON.
+pub(crate) fn model_matches(value: &Value, expected: &str) -> bool {
+    ["model", "modelVersion", "model_version"]
+        .iter()
+        .all(|field| {
+            value.get(*field).is_none_or(|m| {
+                m.as_str()
+                    .is_some_and(|m| m.strip_prefix("models/").unwrap_or(m) == expected)
+            })
+        })
+}
+
+// Never replace a caller-visible result with an empty, non-text, blocked
+// or thought-only candidate, even on HTTP 200.
+pub(crate) fn text_answer(response: &Value, model: &str) -> bool {
+    model_matches(response, model)
+        && only_candidate(response).is_some_and(|parts| {
+            parts.iter().all(|p| {
+                p["text"].is_string()
+                    && p.get("thought").is_none_or(Value::is_boolean)
+                    && p.get("thoughtSignature").is_none_or(Value::is_string)
+                    && p.as_object().is_some_and(|obj| {
+                        obj.keys()
+                            .all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
+                    })
+            }) && parts.iter().any(|p| {
+                p["thought"] != true && p["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        })
 }
 
 /// Process a single authorized poll. Returns None for exact passthrough.
@@ -223,23 +289,18 @@ where
     F: FnMut(String, Vec<u8>) -> Fut,
     Fut: Future<Output = Option<Vec<u8>>>,
 {
-    let valid = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            && s != "."
-            && s != ".."
-    };
-    if !valid(trusted_model.strip_prefix("gemini-")?)
-        || !valid(batch_name.strip_prefix("batches/")?)
-    {
+    if !valid_model(trusted_model) || !valid_batch(batch_name) {
         return None;
     }
     let path = format!("/v1beta/models/{trusted_model}:generateContent");
     let status = parse(poll)?;
     if status["name"] != batch_name
         || status["metadata"]["state"] != "SUCCEEDED"
+        || status.get("done").is_some_and(|v| v != true)
+        || !model_matches(&status, trusted_model)
+        || !model_matches(&status["metadata"], trusted_model)
+        || !model_matches(&status["response"], trusted_model)
+        || status["response"].get("error").is_some()
         || status.get("error").is_some()
     {
         return None;
@@ -272,7 +333,11 @@ where
         let (Some(source), Some(effective)) = (original.get(id), sent.get(id)) else {
             continue;
         };
-        if row.get("error").is_some() {
+        if row.get("error").is_some()
+            || [source, effective, row, &row["metadata"], &row["response"]]
+                .iter()
+                .any(|v| !model_matches(v, trusted_model))
+        {
             continue;
         }
         let Some(body) = continuation(source, effective, &row["response"]) else {
@@ -304,15 +369,7 @@ where
         let Some(completed) = parse(&answer) else {
             continue;
         };
-        if !only_candidate(&completed).is_some_and(|parts| {
-            parts.iter().all(|p| {
-                p["text"].is_string()
-                    && p.as_object().is_some_and(|obj| {
-                        obj.keys()
-                            .all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
-                    })
-            })
-        }) {
+        if !text_answer(&completed, trusted_model) {
             continue;
         }
         output_size = next_size;

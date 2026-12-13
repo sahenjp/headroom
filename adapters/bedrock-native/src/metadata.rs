@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -26,6 +26,10 @@ pub struct Metadata {
     endpoint: Option<Url>,
     overrides: Catalog,
     counts: bool,
+    pub(super) messages: bool,
+    // A pin to another operation must not silently become a Claude Invoke.
+    converse_only: BTreeSet<String>,
+    unavailable: BTreeSet<String>,
     cache: Mutex<Option<(Instant, Arc<Catalog>)>>,
 }
 
@@ -53,19 +57,11 @@ fn normalize(id: &str) -> Option<&str> {
     Some(plain)
 }
 
-fn resolve<'a>(catalog: &'a Catalog, model: &str) -> Option<&'a String> {
-    let clean = model.trim().trim_end_matches("[1m]");
-    catalog.get(clean).or_else(|| {
-        catalog
-            .iter()
-            .rev()
-            .find(|(k, _)| {
-                k.strip_prefix(clean)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit()))
-            })
-            .map(|(_, v)| v)
-    })
+fn snapshot_of(candidate: &str, alias: &str) -> bool {
+    candidate
+        .strip_prefix(alias)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|s| s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit()))
 }
 
 fn entry(name: &str) -> Value {
@@ -109,23 +105,42 @@ impl Metadata {
         allowed: &BTreeSet<String>,
     ) -> Result<Self, ErrMsg> {
         let counts = read("HEADROOM_BEDROCK_NATIVE_COUNT_TOKENS").as_deref() == Some("true");
+        let messages = read("HEADROOM_BEDROCK_NATIVE_MESSAGES").as_deref() == Some("true");
         let discover = read("HEADROOM_BEDROCK_NATIVE_DISCOVERY").as_deref() == Some("true");
         let mut overrides = Catalog::new();
-        if counts || discover {
+        let mut converse_only = BTreeSet::new();
+        let mut unavailable = BTreeSet::new();
+        if counts || discover || messages {
             for (name, target) in read("HEADROOM_BEDROCK_MODEL_MAP")
                 .unwrap_or_default()
                 .split(',')
                 .filter_map(|p| p.split_once('='))
             {
                 let name = name.trim();
+                if !valid_model(name) || name.contains(['/', ':']) {
+                    continue;
+                }
+                // Last operator assignment wins, even when unsupported. A
+                // Mantle or disallowed pin must never fall back to discovery.
+                overrides.remove(name);
+                converse_only.remove(name);
+                unavailable.remove(name);
                 let target = target.trim();
                 let target = target.strip_prefix("bedrock/").unwrap_or(target);
+                if target.starts_with("converse/") {
+                    converse_only.insert(name.to_owned());
+                }
                 let target = target
                     .strip_prefix("converse/")
                     .or_else(|| target.strip_prefix("invoke/"))
                     .unwrap_or(target);
-                if valid_model(name) && !name.contains(['/', ':']) && allowed.contains(target) {
-                    overrides.insert(name.to_string(), target.to_string());
+                if allowed.contains(target)
+                    && !target.starts_with("mantle/")
+                    && !target.starts_with("bedrock_mantle/")
+                {
+                    overrides.insert(name.to_owned(), target.to_owned());
+                } else {
+                    unavailable.insert(name.to_owned());
                 }
             }
         }
@@ -149,6 +164,9 @@ impl Metadata {
         Ok(Self {
             endpoint,
             counts,
+            messages,
+            unavailable,
+            converse_only,
             overrides,
             cache: Mutex::new(None),
         })
@@ -203,6 +221,68 @@ impl Metadata {
         Err(StatusCode::BAD_GATEWAY)
     }
 
+    fn resolve<'a>(&self, catalog: &'a Catalog, model: &str) -> Option<(&'a String, &'a String)> {
+        let clean = model.trim().trim_end_matches("[1m]");
+        if self.unavailable.contains(clean) {
+            return None;
+        }
+        catalog.get_key_value(clean).or_else(|| {
+            let latest = catalog
+                .iter()
+                .rev()
+                .find(|(name, _)| snapshot_of(name, clean))?;
+            // The latest dated pin can be deliberately unavailable on this
+            // adapter. Do not silently invoke an older, differently routed model.
+            if self
+                .unavailable
+                .iter()
+                .any(|name| name > latest.0 && snapshot_of(name, clean))
+            {
+                return None;
+            }
+            Some(latest)
+        })
+    }
+
+    // Never normalize an unlisted fully qualified profile into a different
+    // region's profile. Only plain aliases resolve through the local catalog.
+    pub(super) async fn claude_target(
+        &self,
+        signer: &Signer,
+        model: &str,
+        operation: ClaudeOp,
+    ) -> Result<String, StatusCode> {
+        let bad = StatusCode::BAD_REQUEST;
+        let model = model.trim().trim_end_matches("[1m]");
+        let model = model.strip_prefix("bedrock/").unwrap_or(model);
+        if !valid_model(model) || model.contains('/') || self.unavailable.contains(model) {
+            return Err(bad);
+        }
+        let invoking = matches!(operation, ClaudeOp::Invoke);
+        let id = if foundation(model) != model || model.starts_with("anthropic.") {
+            if self.overrides.get(model).is_some_and(|v| v != model)
+                || (invoking && self.converse_only.contains(model))
+            {
+                return Err(bad);
+            }
+            model.to_owned()
+        } else {
+            let catalog = self.catalog(signer).await?;
+            let (name, target) = self.resolve(&catalog, model).ok_or(bad)?;
+            if invoking && self.converse_only.contains(name) {
+                return Err(bad);
+            }
+            target.clone()
+        };
+        if !signer.allowed.contains(&id)
+            || id.contains('/')
+            || !foundation(&id).starts_with("anthropic.claude-")
+        {
+            return Err(bad);
+        }
+        Ok(id)
+    }
+
     async fn catalog(&self, signer: &Signer) -> Result<Arc<Catalog>, StatusCode> {
         let mut cache = self.cache.lock().await;
         if let Some((when, ids)) = cache.as_ref() {
@@ -221,6 +301,7 @@ impl Metadata {
                 .filter_map(|id| Some((normalize(id)?.to_string(), id.clone())))
                 .collect()
         };
+        ids.retain(|name, _| !self.unavailable.contains(name));
         ids.extend(self.overrides.clone());
         let ids = Arc::new(ids);
         *cache = Some((Instant::now(), ids.clone()));
@@ -265,7 +346,7 @@ async fn call(signer: &Signer, method: Method, url: Url, body: Bytes) -> Result<
     serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
-fn gate(signer: &Signer, h: &HeaderMap) -> Option<Response> {
+pub(super) fn gate(signer: &Signer, h: &HeaderMap) -> Option<Response> {
     if h.contains_key("origin") || !signer.authorized(h) {
         return Some(failure(StatusCode::UNAUTHORIZED, "authentication_required"));
     }
@@ -292,7 +373,7 @@ pub async fn list(
         Err(s) => return failure(s, "bedrock_model_discovery_failed"),
     };
     if let Some(Path(id)) = id {
-        if resolve(&catalog, &id).is_some() {
+        if signer.metadata.resolve(&catalog, &id).is_some() {
             return Json(entry(&id)).into_response();
         }
         return (StatusCode::NOT_FOUND,Json(json!({"type":"error","error":{
@@ -328,28 +409,14 @@ fn count_error(status: StatusCode) -> Response {
         .into_response()
 }
 
-async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
-    let bad = StatusCode::BAD_REQUEST;
-    let mut input: Value = serde_json::from_slice(&body).map_err(|_| bad)?;
-    let model = input.get("model").and_then(Value::as_str).ok_or(bad)?;
-    let id = if signer.allowed.contains(model) {
-        model.to_owned()
-    } else {
-        resolve(signer.metadata.catalog(signer).await?.as_ref(), model)
-            .cloned()
-            .ok_or(bad)?
-    };
-    // Only a configured profile or its *count-only* foundation model is
-    // eligible. Never expand the invoke allowlist as a side effect.
-    if !signer.allowed.contains(&id) || !foundation(&id).starts_with("anthropic.claude-") {
-        return Err(bad);
-    }
-    let mut url = signer.endpoint.clone();
-    url.path_segments_mut()
-        .map_err(|_| bad)?
-        .pop_if_empty()
-        .extend(["model", foundation(&id), "count-tokens"]);
-    let map = input.as_object_mut().ok_or(bad)?;
+pub(super) enum ClaudeOp {
+    Invoke,
+    Count,
+}
+
+// Keep InvokeModel and the input blob for CountTokens on the same wire
+// contract (v0.46.0, headroom/backends/litellm.py::_BEDROCK_INVOKE_BODY_KEYS).
+pub(super) fn invoke_fields(map: &mut Map<String, Value>) {
     map.retain(|k, _| {
         matches!(
             k.as_str(),
@@ -369,6 +436,25 @@ async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
     if let Some(think) = map.get_mut("thinking").and_then(Value::as_object_mut) {
         think.remove("display");
     }
+    map.insert("anthropic_version".to_string(), json!("bedrock-2023-05-31"));
+}
+
+async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
+    let bad = StatusCode::BAD_REQUEST;
+    let mut input: Value = serde_json::from_slice(&body).map_err(|_| bad)?;
+    let model = input.get("model").and_then(Value::as_str).ok_or(bad)?;
+    let id = signer
+        .metadata
+        .claude_target(signer, model, ClaudeOp::Count)
+        .await?;
+    // Only CountTokens can use the foundation model of a configured profile.
+    let mut url = signer.endpoint.clone();
+    url.path_segments_mut()
+        .map_err(|_| bad)?
+        .pop_if_empty()
+        .extend(["model", foundation(&id), "count-tokens"]);
+    let map = input.as_object_mut().ok_or(bad)?;
+    invoke_fields(map);
     let budget = map
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
@@ -376,7 +462,6 @@ async fn count(signer: &Signer, body: Bytes) -> Result<Value, StatusCode> {
         .unwrap_or_default();
     map.entry("max_tokens")
         .or_insert(json!(budget.saturating_add(1)));
-    map.insert("anthropic_version".to_string(), json!("bedrock-2023-05-31"));
     let encoded = STANDARD.encode(serde_json::to_vec(&input).map_err(|_| bad)?);
     let envelope = json!({"input":{"invokeModel":{"body":encoded}}});
     let reply = call(signer, Method::POST, url, Bytes::from(envelope.to_string())).await?;
@@ -472,9 +557,19 @@ mod tests {
         .unwrap();
         assert!(offline.metadata.endpoint.is_none());
         let names = offline.metadata.catalog(&offline).await.unwrap();
-        assert_eq!(resolve(&names, "claude-haiku-4-5").unwrap(), LATEST);
-        assert_eq!(resolve(&names, "ops-local").unwrap(), SONNET);
-        assert!(resolve(&names, "not-allowed").is_none());
+        assert_eq!(
+            offline
+                .metadata
+                .resolve(&names, "claude-haiku-4-5")
+                .unwrap()
+                .1,
+            LATEST
+        );
+        assert_eq!(
+            offline.metadata.resolve(&names, "ops-local").unwrap().1,
+            SONNET
+        );
+        assert!(offline.metadata.resolve(&names, "not-allowed").is_none());
         assert_eq!(page(&names, "after_id=gone")["has_more"], false);
         assert_eq!(
             page(&names, "before_id=ops-local&limit=1")["first_id"],

@@ -20,7 +20,7 @@ use headroom_store::ccr::{CompressionStore, StoreError};
 use serde_json::{json, Value};
 
 /// Tools whose results are never compressed (mirrors the Python
-/// DEFAULT_EXCLUDE_TOOLS; lossless-only folding is out of M1 scope).
+/// DEFAULT_EXCLUDE_TOOLS). This port keeps them verbatim even in lossless mode.
 pub const EXCLUDE_TOOLS: &[&str] = &[
     "read",
     "glob",
@@ -220,10 +220,18 @@ pub(crate) fn compress_request_with_native(
                 ) {
                     continue;
                 }
+                let listing = config.lossless
+                    && file_listing(
+                        tool_name.map(String::as_str),
+                        tool_id
+                            .and_then(|id| tool_commands.get(id))
+                            .map(String::as_str),
+                    );
                 compress_openai_tool_message(
                     message,
                     &query,
                     config,
+                    listing,
                     (store, native),
                     &mut summary,
                 )?
@@ -315,9 +323,16 @@ fn compress_anthropic_message(
         ) {
             continue;
         }
+        let listing = config.lossless
+            && file_listing(
+                tool_name.map(String::as_str),
+                tool_id
+                    .and_then(|id| tool_commands.get(id))
+                    .map(String::as_str),
+            );
         match block.get_mut("content") {
             Some(Value::String(text)) => {
-                if compress_text_with_native(text, query, config, store, summary, native)? {
+                if compress_tool_output(text, query, config, store, summary, native, listing)? {
                     changed = true;
                 }
             }
@@ -325,8 +340,8 @@ fn compress_anthropic_message(
                 for cell in inner.iter_mut() {
                     if cell.get("type").and_then(Value::as_str) == Some("text") {
                         if let Some(Value::String(text)) = cell.get_mut("text") {
-                            if compress_text_with_native(
-                                text, query, config, store, summary, native,
+                            if compress_tool_output(
+                                text, query, config, store, summary, native, listing,
                             )? {
                                 changed = true;
                             }
@@ -345,19 +360,22 @@ fn compress_openai_tool_message(
     message: &mut Value,
     query: &str,
     config: &RequestCompressConfig,
+    listing: bool,
     (store, native): (Option<&CompressionStore>, Option<&Attempt>),
     summary: &mut CompressionSummary,
 ) -> Result<bool, CompressError> {
     match message.get_mut("content") {
         Some(Value::String(text)) => {
-            compress_text_with_native(text, query, config, store, summary, native)
+            compress_tool_output(text, query, config, store, summary, native, listing)
         }
         Some(Value::Array(parts)) => {
             let mut changed = false;
             for part in parts.iter_mut() {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(Value::String(text)) = part.get_mut("text") {
-                        if compress_text_with_native(text, query, config, store, summary, native)? {
+                        if compress_tool_output(
+                            text, query, config, store, summary, native, listing,
+                        )? {
                             changed = true;
                         }
                     }
@@ -380,13 +398,65 @@ pub(crate) fn compress_text_in_place(
     compress_text_with_native(text, query, config, store, summary, None)
 }
 
-fn compress_text_with_native(
+pub(crate) fn compress_text_with_native(
     text: &mut String,
     query: &str,
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
     summary: &mut CompressionSummary,
     native: Option<&Attempt>,
+) -> Result<bool, CompressError> {
+    compress_tool_output(text, query, config, store, summary, native, false)
+}
+
+// Use only unambiguous, literal path-listing commands. A backslash in an
+// arbitrary tool result might belong to source text or a regular expression.
+fn file_listing(name: Option<&str>, command: Option<&str>) -> bool {
+    if !name.is_some_and(|name| {
+        ["bash", "shell", "shell_command", "exec_command"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+    }) {
+        return false;
+    }
+    let Some(command) = command.filter(|s| s.len() <= 4096) else {
+        return false;
+    };
+    if !command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+    {
+        return false;
+    }
+    let parts: Vec<_> = command.split_ascii_whitespace().collect();
+    match parts.as_slice() {
+        ["rg", "--files", paths @ ..]
+        | ["git", "ls-files", paths @ ..]
+        | ["ls", "-1", paths @ ..]
+        | ["find", paths @ ..] => paths.iter().all(|path| !path.starts_with('-')),
+        _ => false,
+    }
+}
+
+fn folds_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn compress_tool_output(
+    text: &mut String,
+    query: &str,
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+    summary: &mut CompressionSummary,
+    native: Option<&Attempt>,
+    listing: bool,
 ) -> Result<bool, CompressError> {
     let original = text.clone();
     if original.len() < config.min_chars_for_block_compression {
@@ -416,6 +486,29 @@ fn compress_text_with_native(
                 if compacted.len() < original.len() {
                     summary.strategies.push("smart_crusher:compaction".into());
                     *text = compacted;
+                    return Ok(true);
+                }
+            }
+        } else if folds_enabled(
+            std::env::var("HEADROOM_LOSSLESS_COMPACTION")
+                .ok()
+                .as_deref(),
+        ) {
+            let format = match kind {
+                ContentType::SearchResults => "search",
+                ContentType::BuildOutput => "log",
+                ContentType::StructuredConfig => "config",
+                ContentType::PlainText if listing => "paths",
+                ContentType::PlainText => "text",
+                _ => return Ok(false),
+            };
+            // The core accepts only strictly smaller, byte-verified round trips.
+            if let Some(fold) =
+                headroom_core::pipeline::compact_lossless(&original, format, listing)
+            {
+                if counter.count_text(&fold.text) < original_tokens {
+                    summary.strategies.push(fold.strategy.into());
+                    *text = fold.text;
                     return Ok(true);
                 }
             }
@@ -999,6 +1092,70 @@ mod tests {
             .get("call_1")
             .map(|c| headroom_core::content::is_protected_tool_command(c))
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn lossless_fold_kill_switch_and_file_listing_evidence() {
+        for value in ["0", "FALSE", " Off ", "No"] {
+            assert!(!folds_enabled(Some(value)));
+        }
+        assert!(folds_enabled(None));
+        assert!(folds_enabled(Some("true")));
+        for command in ["git ls-files", "rg --files src/", "ls -1", "find ."] {
+            assert!(file_listing(Some("Bash"), Some(command)));
+            assert!(!file_listing(Some("other"), Some(command)));
+        }
+        for command in [
+            "git ls-files | xargs cat",
+            "find . -exec cat",
+            "rg --files && cat file",
+            "rg --files\ncat file",
+            "rg --files --help",
+            "echo rg --files",
+            "ls -10",
+        ] {
+            assert!(!file_listing(Some("shell"), Some(command)));
+        }
+    }
+
+    #[test]
+    fn lossless_folds_never_trump_protected_tools_or_change_non_listing_paths() {
+        let config = RequestCompressConfig {
+            lossless: true,
+            ..compression_test_config()
+        };
+        let paths = (0..60)
+            .map(|n| format!("src/very-long-common-path/file-{n}.rs\n"))
+            .collect::<String>();
+        for (name, command, expected) in [
+            ("Bash", "rg --files", true),
+            ("Read", "rg --files", false),
+            ("Bash", "rg --files && cat file", false),
+            ("Bash", "echo text", false),
+        ] {
+            let mut body = compressible_anthropic_tool_body(&paths);
+            body["messages"][1]["content"][0]["name"] = json!(name);
+            body["messages"][1]["content"][0]["input"] = json!({"command":command});
+            let result =
+                compress_request_body(&body, WireFormat::Anthropic, &config, None).unwrap();
+            assert_eq!(
+                matches!(&result, CompressOutcome::Compressed { .. }),
+                expected,
+                "{command}"
+            );
+            if let CompressOutcome::Compressed { body, summary } = result {
+                assert_eq!(summary.strategies, ["path_heading"]);
+                assert!(summary.ccr_hashes.is_empty());
+                let output = body["messages"][2]["content"][0]["content"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(
+                    headroom_core::pipeline::LosslessCodec::PathHeading { backslash: false }
+                        .expand(output, paths.len()),
+                    Some(paths.clone())
+                );
+            }
+        }
     }
 
     #[test]

@@ -252,3 +252,155 @@ async fn sign_out_is_bound_to_issuer_and_uses_only_refresh_token() {
         assert!(mock.requests.try_recv().is_err());
     }
 }
+
+#[tokio::test]
+async fn browser_to_public_response_and_revocation() {
+    use tokio::sync::oneshot;
+    let mut token = initial();
+    token["expires_in"] = 3600.into();
+    let final_event = json!({
+        "type":"response.completed",
+        "response":{"status":"completed","output":[
+            {"role":"assistant","type":"message","content":[{"type":"output_text","text":"fixture answer"}]}
+        ]}
+    });
+    let mut mock = Mock::new(vec![
+        reply(token),
+        reply(fixture()["jwks"].clone()),
+        reply(json!({"models":[
+            {"slug":"restricted","display_name":"Other","visibility":"hidden"},
+            {"slug":"fixture","display_name":"Fixture","visibility":"list"}
+        ]})),
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {final_event}\n\n"),
+        )
+            .into_response(),
+        reply(
+            json!({"issuer":oidc::ISSUER,"revocation_endpoint":"https://auth.openai.com/revoke"}),
+        ),
+        ().into_response(),
+    ])
+    .await;
+    let (listener, mut login) = fresh(None);
+    login.wire = mock.wire();
+    login.nonce = "fixture-nonce".into();
+    let (tx, rx) = oneshot::channel::<String>();
+    let browser = async {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start = rx.await.unwrap();
+        assert!(start.starts_with("http://127.0.0.1:"));
+        assert!(!start.contains("client_id"));
+        assert_eq!(
+            http.get(&start)
+                .header("host", "other.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        let redirect = http.get(&start).send().await.unwrap();
+        assert_eq!(redirect.status(), 302);
+        assert_eq!(redirect.headers()["cache-control"], "no-store");
+        let url = Url::parse(redirect.headers()["location"].to_str().unwrap()).unwrap();
+        assert_eq!(url.origin().ascii_serialization(), oidc::ISSUER);
+        let q: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(http.get(&start).send().await.unwrap().status(), 400);
+        let callback = format!(
+            "{}?state={}&code=fake-browser-code&client_id=oaiapp_test",
+            q["redirect_uri"], q["state"]
+        );
+        let invalid = callback.replace(q["state"].as_ref(), "wrong-state");
+        assert_eq!(http.get(invalid).send().await.unwrap().status(), 400);
+        let page = http.get(callback).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+        assert!(!page.text().await.unwrap().contains("fake-browser-code"));
+        q["code_challenge"].to_string()
+    };
+    let (session, challenge) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            login.continue_in_browser(listener, |url| {
+                tx.send(url.to_owned()).unwrap();
+                Ok(())
+            }),
+            browser
+        )
+    })
+    .await
+    .unwrap();
+    let mut session = session.unwrap();
+    let exchange = mock.next(PUBLIC_TOKEN).form();
+    assert_eq!(exchange["code"], "fake-browser-code");
+    assert_eq!(
+        oidc::digest(exchange["code_verifier"].as_bytes()),
+        challenge
+    );
+    mock.next(KEYS);
+    let answer = session.prompt("fixture", "short input").await.unwrap();
+    assert_eq!(answer, "fixture answer");
+    assert_eq!(
+        mock.next("/v1/models").headers["authorization"],
+        "Bearer mock-first"
+    );
+    let post = mock.next("/v1/responses");
+    assert_eq!(post.headers["authorization"], "Bearer mock-first");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&post.body).unwrap(),
+        json!({"model":"fixture","input":[{"role":"user","content":"short input"}],"stream":true,"store":false})
+    );
+    session.sign_out().await.unwrap();
+    mock.next("/.well-known/openid-configuration");
+    assert_eq!(mock.next("/revoke").form()["token"], "mock-refresh");
+    assert!(mock.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn hidden_model_never_invoked_and_eof_is_not_success() {
+    let mut token = initial();
+    token["expires_in"] = 3600.into();
+    let mut mock = Mock::new(vec![
+        reply(token),
+        reply(fixture()["jwks"].clone()),
+        reply(json!({"models":[{"slug":"hidden","visibility":"hide"}]})),
+        reply(json!({"models":[{"slug":"fx","display_name":"Fixture","visibility":"list"}]})),
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"unfinished\"}\n\n",
+        )
+            .into_response(),
+    ])
+    .await;
+    let mut session = finish(&mock, None).await.unwrap();
+    mock.next(PUBLIC_TOKEN);
+    mock.next(KEYS);
+    assert_eq!(
+        session.prompt("hidden", "text").await,
+        Err(Error::InvalidRequest)
+    );
+    mock.next("/v1/models");
+    assert!(mock.requests.try_recv().is_err());
+    assert_eq!(
+        session.prompt("fx", "text").await,
+        Err(Error::InvalidResponse)
+    );
+    mock.next("/v1/models");
+    mock.next("/v1/responses");
+    assert!(mock.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn browser_link_only_uses_original_listener() {
+    let (_first, login) = fresh(None);
+    let (other, _) = fresh(None);
+    let result = login
+        .continue_in_browser(other, |_| panic!("must not display a link"))
+        .await;
+    assert!(matches!(result, Err(Error::InvalidConfiguration)));
+}

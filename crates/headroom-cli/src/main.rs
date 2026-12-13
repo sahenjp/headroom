@@ -57,6 +57,9 @@ enum Commands {
         /// Disable the CCR store (stateless).
         #[arg(long, env = "HEADROOM_STATELESS")]
         stateless: bool,
+        /// Use only reversible tool-output folds and marker-free JSON compaction.
+        #[arg(long, env = "HEADROOM_LOSSLESS", value_parser = clap::builder::BoolishValueParser::new())]
+        lossless: bool,
         /// Requests per minute limit (advisory).
         #[arg(long, env = "HEADROOM_RPM")]
         rpm: Option<u32>,
@@ -454,6 +457,7 @@ struct ProxyOptions {
     anthropic_api: String,
     openai_api: String,
     stateless: bool,
+    lossless: bool,
     rpm: Option<u32>,
     tpm: Option<u32>,
     budget: Option<f64>,
@@ -468,7 +472,7 @@ async fn main() -> Result<()> {
     reset_sigpipe();
     let cli = Cli::parse();
     match cli.command {
-        Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
+        Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, lossless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
             run_proxy(ProxyOptions {
                 host,
                 port,
@@ -477,6 +481,7 @@ async fn main() -> Result<()> {
                 anthropic_api: anthropic_api_url,
                 openai_api: openai_api_url,
                 stateless,
+                lossless,
                 rpm,
                 tpm,
                 budget,
@@ -567,6 +572,7 @@ async fn run_proxy(options: ProxyOptions) -> Result<()> {
         anthropic_api,
         openai_api,
         stateless,
+        lossless,
         rpm,
         tpm,
         budget,
@@ -598,7 +604,10 @@ async fn run_proxy(options: ProxyOptions) -> Result<()> {
             .unwrap_or(headroom_proxy::budget::BudgetPeriod::Daily),
     });
     let cache_mode = mode != "token";
-    let mut compress_config = RequestCompressConfig::default();
+    let mut compress_config = RequestCompressConfig {
+        lossless,
+        ..Default::default()
+    };
     if let Some(raw) = protect_tool_results {
         apply_protect_tool_results(&mut compress_config, &raw);
     }
@@ -610,7 +619,7 @@ async fn run_proxy(options: ProxyOptions) -> Result<()> {
         Vec::with_capacity(route_list.len());
     for route in route_list {
         let upstream = Upstream::new(route.anthropic_api, route.openai_api)?;
-        let store = if stateless {
+        let store = if stateless || lossless {
             None
         } else {
             match CompressionStore::open(&StoreConfig::default()) {

@@ -13,6 +13,7 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 mod credentials;
 mod eventstream;
+mod messages;
 mod metadata;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
@@ -328,6 +329,7 @@ async fn dispatch(
         mode,
         failed,
         signer.stats.clone(),
+        None,
     ))
     .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY, "invalid_bedrock_response"))
 }
@@ -345,6 +347,7 @@ fn router(signer: Signer) -> Router {
         .route("/stats", get(stats))
         .route("/v1/models", get(metadata::list))
         .route("/v1/models/{model}", get(metadata::list))
+        .route("/v1/messages", post(messages::invoke))
         .route("/v1/messages/count_tokens", post(metadata::count_tokens))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(Arc::new(signer))

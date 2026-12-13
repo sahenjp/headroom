@@ -6,6 +6,7 @@
 //! HTML before search/log, this port follows the spec's ordering):
 //!
 //! 1. JSON_ARRAY - the trimmed text parses as a JSON array of >= 5 items;
+//!    human-readable Git status with a path is protected as TABULAR;
 //! 2. SEARCH_RESULTS - grep-style 'file:line:content' rows and grep
 //!    -A/-B/-C context shapes;
 //! 3. BUILD_OUTPUT - compiler / test / lint log lines;
@@ -311,6 +312,11 @@ pub fn detect_content_type(text: &str) -> ContentType {
     if json_shaped && serde_json::from_str::<Value>(trimmed).is_err() {
         return ContentType::PlainText;
     }
+    // These are paths and index states, not prose or log records. A path
+    // itself may contain a log keyword or look like a numbered search hit.
+    if is_git_status(text) {
+        return ContentType::Tabular;
+    }
     if let Some(t) = try_detect_search(text) {
         return t;
     }
@@ -347,6 +353,56 @@ fn try_detect_json(text: &str) -> Option<ContentType> {
     } else {
         None
     }
+}
+
+// Adapted from the v0.46.0 Python content detector (Apache-2.0; see NOTICE).
+// Require a branch/detached header and a credible path in a recognized
+// section. A mention of "modified:" in commentary must not be enough.
+fn is_git_status(text: &str) -> bool {
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\s+(?:new file|modified|deleted|renamed|copied|typechange|",
+            r"both modified|both added|both deleted|added by us|deleted by us|",
+            r"added by them|deleted by them):\s+\S",
+        ))
+        .expect("git status entry pattern must compile")
+    });
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !["On branch ", "HEAD detached at ", "HEAD detached from "]
+        .iter()
+        .any(|prefix| {
+            first
+                .strip_prefix(prefix)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return false;
+    }
+    enum Section {
+        Outside,
+        Labelled,
+        Untracked,
+    }
+    let mut section = Section::Outside;
+    for line in lines {
+        match line {
+            "Changes to be committed:" | "Changes not staged for commit:" | "Unmerged paths:" => {
+                section = Section::Labelled;
+            }
+            "Untracked files:" => section = Section::Untracked,
+            _ => match section {
+                Section::Untracked if line.starts_with('\t') && !line.trim().is_empty() => {
+                    return true
+                }
+                Section::Labelled if ENTRY.is_match(line) => return true,
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 /// True when the pre-colon segment looks like a file path: no angle brackets
@@ -1142,6 +1198,72 @@ def main():\n\
 if __name__ == \"__main__\":\n\
     main()";
         assert_eq!(detect_content_type(python), ContentType::SourceCode);
+    }
+
+    #[test]
+    fn git_status_preserves_paths_even_beside_code_or_log_output() {
+        for first in [
+            "On branch feature/status",
+            "HEAD detached at aabbcc",
+            "HEAD detached from origin/main",
+        ] {
+            for (heading, path) in [
+                (
+                    "Changes to be committed:",
+                    "\tnew file:   staged document.txt",
+                ),
+                (
+                    "Changes not staged for commit:",
+                    "\tmodified:   src/file.rs",
+                ),
+                ("Unmerged paths:", "\tboth modified:   settings.yaml"),
+                ("Untracked files:", "\t未追跡 α.rs"),
+            ] {
+                let text = format!(
+                    "{first}\r\n{heading}\r\n  (use git status)\r\n{path}\r\n{}\n```python\nprint('ok')\n```\n",
+                    "src/tracker.rs:5:INFO pending\n".repeat(15)
+                );
+                assert!(is_git_status(&text));
+                assert_eq!(detect_content_type(&text), ContentType::Tabular);
+            }
+        }
+        for state in [
+            "new file",
+            "modified",
+            "deleted",
+            "renamed",
+            "copied",
+            "typechange",
+            "both modified",
+            "both added",
+            "both deleted",
+            "added by us",
+            "deleted by us",
+            "added by them",
+            "deleted by them",
+        ] {
+            let text = format!("On branch main\nUnmerged paths:\n    {state}:\tfile name");
+            assert_eq!(detect_content_type(&text), ContentType::Tabular);
+        }
+    }
+
+    #[test]
+    fn git_status_needs_a_real_header_section_and_path() {
+        for text in [
+            "The branch has many changes:\n- modified: one\n- modified: two",
+            "On branch \nUntracked files:\n\tfoo",
+            "On branch main\n\tmodified: path",
+            "On branch main\nUntracked files:\n  (use a command)\n\t   ",
+            "HEAD detached at abc\nUnmerged paths:\nmodified: not indented",
+            "On branch example\nChanges to be committed:\n\tmodified:  ",
+            "On branch example\nChanges to be committed:\n\tunrelated: example",
+            "On branch example\nUntracked files:\nChanges to be committed:\n\tbare name",
+            "Just a note\nOn branch main\nUntracked files:\n\tfile",
+            " M src/file.rs\n?? next.txt",
+        ] {
+            assert!(!is_git_status(text), "{text}");
+            assert_ne!(detect_content_type(text), ContentType::Tabular, "{text}");
+        }
     }
 
     #[test]

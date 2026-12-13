@@ -17,12 +17,15 @@ cargo build --locked --release --manifest-path adapters/bedrock-native/Cargo.tom
 
 Tests use synthetic in-memory credentials and local mock providers only.
 A deterministic fixture checks signing at a fixed instant. The optional
-composition test also launches a trusted local build of the CLI, verifies
-both auth boundaries, checks the compressed payload's SHA-256 at the mock
-and compares the returned stream bytes in explicit binary mode. Other tests
+composition tests also launch a trusted local build of the CLI, verify
+both auth boundaries, check the compressed payload's SHA-256 at the mock
+and compare binary streams and Claude Messages JSON/SSE. Other tests
 exercise the AWS SDK's AssumeRole provider against a loopback XML mock,
 credential rotation, signature and token isolation, paginated discovery,
 counting and fragmented EventStream frames (including malformed input).
+The Messages tests make real HTTP calls through the authenticated adapter
+to a second loopback server. They check the signed request body, alias and
+region restrictions, disjoint usage buckets, and sanitized errors.
 
 ```sh
 cargo build --locked -p headroom-cli
@@ -93,9 +96,10 @@ payload checksum and does not retry or follow redirects.
   The proxy's own authentication, if configured, remains independent.
 * The same configured gateway handles `converse` and `converse-stream`.
   These are signed as supplied, not compressed. The proxy forwards the
-  signer token only on the four supported operations and only when its
-  Bedrock gateway host is exactly `127.0.0.1`. It strips the token on
-  unrelated forwarding paths. Never send it to an older generic proxy.
+  signer token on these four operations only when its Bedrock gateway
+  host is exactly `127.0.0.1`. The only other supported path is the
+  explicitly selected Messages bridge below. Unrelated forwarding paths
+  strip this token. Never send it to an older generic proxy.
 
 ### Streaming and usage
 
@@ -111,15 +115,15 @@ exceptions as sanitized stream errors rather than a successful completion.
 ## Direct adapter routes
 
 Call these routes on **127.0.0.1:8789 directly**, with the same request-only
-gateway token. The main proxy has its own model catalog and strips the
-gateway token outside the four operations above. Never configure the token
-as a default header on a generic client.
+gateway token. The main proxy has its own model catalog and never routes
+these metadata or counting requests to the signer. Never configure the
+token as a default header on a generic client.
 
 * `GET /stats` exposes process-local response and failure counts, input,
   output and cache token totals and the last recognized stop reason.
-  Accounting is best effort, not a billing ledger. Only the first 1 MiB
-  of non-streaming bodies is buffered for observation; larger bodies
-  pass through without JSON telemetry.
+  Accounting is best effort, not a billing ledger. For native `/model`
+  requests only the first 1 MiB of non-streaming bodies is buffered for
+  observation; larger bodies pass through without JSON telemetry.
 * `GET /v1/models` and `GET /v1/models/{id}` use normalized Claude IDs
   from the allowlist by default. The catalog supports `before_id`,
   `after_id`, `limit`, dated aliases and the `[1m]` suffix.
@@ -135,14 +139,70 @@ as a default header on a generic client.
   for AWS [CountTokens](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html)
   and supplies the InvokeModel input as a base64 blob. Grant the count
   permission on the derived model as needed. Arbitrary ARNs are not supported.
-* With discovery or counting enabled, `HEADROOM_BEDROCK_MODEL_MAP` may
+* With discovery, counting or Messages enabled, `HEADROOM_BEDROCK_MODEL_MAP` may
   supply comma-separated `alias=target` entries. Only explicitly allowed
   targets are eligible. This does not expand inference permissions.
 
-These routes do not implement the full
-[Python backend](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/backends/litellm.py):
-there is no general `/v1/messages` translation, Mantle routing or ambient
-AWS account discovery.
+### Optional Claude Messages bridge
+
+Set `HEADROOM_BEDROCK_NATIVE_MESSAGES=true` **on the adapter only** to
+enable direct `POST /v1/messages`. This is independent of discovery and
+CountTokens and is off by default. Use the same request-specific gateway
+token and `Content-Type: application/json`, not an Anthropic credential.
+Direct calls do not pass through the main proxy.
+
+To route a specific request through the main proxy instead:
+
+1. Enable the adapter as above. Pin `BEDROCK_TARGET_API_URL` on the proxy
+   to its exact trusted origin, e.g. `http://127.0.0.1:8789` (literal IPv4,
+   explicit port, no subpath). Set `HEADROOM_BEDROCK_MESSAGES_PROXY=1`
+   and a distinct `HEADROOM_PROXY_TOKEN` on the proxy. Do not reuse the
+   gateway token as the listener token.
+2. Send a JSON `POST /v1/messages` or `POST /p/{project}/v1/messages` with
+   `x-headroom-bedrock: messages`, `x-headroom-token` (listener token) and
+   `x-bedrock-gateway-token` (adapter token) on **that request only**.
+   Do not sign, compress, supply a browser Origin, set a base override or
+   attach a query string. The adapter alone signs and enforces the allowlist.
+3. In `--mode token`, eligible tool outputs can be compacted losslessly
+   before signing, without creating retrieval records. Cache mode and
+   `x-headroom-bypass: true` skip proxy rewrites, not authentication.
+
+Only the gateway token and JSON body are passed to the signer, not the
+caller's cookies, listener token or API credentials. No selector means
+normal Anthropic routing. A malformed selection or unavailable bridge
+fails closed; there is no automatic fallback to a different provider.
+A successful invocation can consume AWS quota and incur charges.
+
+For example, with `global.anthropic.claude-sonnet-4-6` explicitly allowed,
+this request body selects that profile. Set `stream` to `true` for SSE.
+
+```json
+{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Hello"}],"max_tokens":32,"stream":false}
+```
+
+* Only allowlisted Claude Invoke targets are eligible. A fully qualified
+  profile must match exactly; plain aliases use the same catalog and newest
+  dated snapshot logic as counting. Operator `invoke/` pins are supported;
+  `converse/` and Mantle pins are not reinterpreted as Invoke. The `[1m]`
+  suffix is stripped for lookup and reply, not treated as a beta opt-in.
+* The signer selects [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html)
+  or [InvokeModelWithResponseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithResponseStream.html).
+  It rebuilds the headers and uses the
+  [v0.46.0 Invoke field set](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/backends/litellm.py#L130-L146).
+  The model and stream flag stay out of the signed JSON. System and message
+  blocks retain cache markers. Tool names longer than 64 characters are
+  filtered on inference. Request bodies and non-streaming JSON responses
+  are capped at 25,000,000 bytes each. Encoded bodies are unsupported.
+* Streaming always yields Anthropic SSE, not raw AWS frames. The adapter
+  preserves the reported input and cache buckets on `message_start` and
+  carries them to the terminal `message_delta` without counting them twice.
+  It reports a sanitized error for malformed frames, invalid event order
+  or a connection that ends before `message_stop`.
+
+This is a native Claude subset, not the full
+[Python backend](https://github.com/headroomlabs-ai/headroom/blob/af9f752c802aa9f249aa5be89e10f3f6bccb5623/headroom/backends/litellm.py).
+There is no automatic Converse or Mantle routing, beta negotiation, ambient
+AWS account discovery, or fallback to another provider.
 
 To turn this feature off, stop the adapter and remove the proxy's Bedrock
 target. No config or workspace files are rewritten.

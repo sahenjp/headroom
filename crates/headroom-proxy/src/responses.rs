@@ -5,8 +5,10 @@
 //! the shared compressor. Never reinterpret arbitrary nested JSON as text.
 
 mod native;
+pub(crate) use native::compress_frame as compress_frame_with_native;
 pub use native::{compress_native_frame, compress_native_ws_frame};
 
+use crate::kompress_native::Attempt;
 use std::collections::{HashMap, HashSet};
 
 use headroom_core::tokens::EstimatingTokenCounter;
@@ -14,8 +16,8 @@ use headroom_store::ccr::CompressionStore;
 use serde_json::Value;
 
 use crate::compress_request::{
-    compress_text_in_place, is_tool_protected, CompressError, CompressOutcome, CompressionSummary,
-    RequestCompressConfig,
+    compress_text_with_native, is_tool_protected, CompressError, CompressOutcome,
+    CompressionSummary, RequestCompressConfig,
 };
 
 // Match the bare tool as well as the two MCP wrapper forms accepted by
@@ -123,12 +125,68 @@ pub(crate) fn is_protected_call(call: &Value, config: &RequestCompressConfig) ->
                 })))
 }
 
+// An HTTP continuation can omit the call that produced an output. Without
+// session history we cannot exclude a read or retrieval, so do not submit
+// any output from such a request to the optional worker. WS checks the
+// same condition against its bounded cross-frame producer history.
+pub(crate) fn known_http_producers(body: &Value) -> bool {
+    let Some(items) = body
+        .get("input")
+        .or_else(|| body.get("messages"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut producers = HashMap::new();
+    for call in items {
+        let kind = match call["type"].as_str() {
+            Some(kind @ ("function_call" | "custom_tool_call")) => {
+                let Some(name) = call["name"].as_str() else {
+                    return false;
+                };
+                if name.trim().is_empty() {
+                    return false;
+                }
+                kind
+            }
+            Some(kind @ ("local_shell_call" | "apply_patch_call")) => kind,
+            _ => continue,
+        };
+        let Some(id) = call["call_id"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if producers.insert(id, kind).is_some() {
+            return false;
+        }
+    }
+    items.iter().all(|item| {
+        let Some(kind) = item["type"]
+            .as_str()
+            .and_then(|kind| kind.strip_suffix("_output"))
+        else {
+            return true;
+        };
+        item["call_id"]
+            .as_str()
+            .is_some_and(|id| producers.get(id).copied() == Some(kind))
+    })
+}
+
 /// Compress only live Responses output slots. On error the caller
 /// forwards the untouched request.
 pub fn compress_responses_body(
     body: &Value,
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
+) -> Result<CompressOutcome, CompressError> {
+    compress_responses_with_native(body, config, store, None)
+}
+
+pub(crate) fn compress_responses_with_native(
+    body: &Value,
+    config: &RequestCompressConfig,
+    store: Option<&CompressionStore>,
+    native: Option<&Attempt>,
 ) -> Result<CompressOutcome, CompressError> {
     let Some(Value::Array(items)) = body.get("input") else {
         return Ok(CompressOutcome::Unchanged {
@@ -167,7 +225,7 @@ pub fn compress_responses_body(
     let mut compress_slot = |text: &mut String| -> Result<(), CompressError> {
         if text.len() >= config.min_chars_for_block_compression {
             let before = counter.count_text(text) as i64;
-            if compress_text_in_place(text, "", config, store, &mut summary)? {
+            if compress_text_with_native(text, "", config, store, &mut summary, native)? {
                 changed = true;
                 summary.tokens_before += before;
                 summary.tokens_after += counter.count_text(text) as i64;

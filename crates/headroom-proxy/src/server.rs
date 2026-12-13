@@ -17,6 +17,8 @@ use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
 
+#[path = "bedrock_messages.rs"]
+mod bedrock_messages;
 #[path = "gemini_compat.rs"]
 mod gemini_compat;
 #[path = "websocket.rs"]
@@ -243,8 +245,14 @@ pub fn build_router_with_body_limits(
         .fallback(any(passthrough))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .merge(control_routes)
-        .layer(axum::Extension(Native::from_env(state.store.is_some())))
+        .layer(axum::Extension(Native::from_env(
+            state.store.is_some() && !state.config.lossless,
+        )))
         .layer(axum::Extension(websocket::Settings::new(max_body_bytes)))
+        .layer(axum::Extension(gemini_compat::BatchRuntime::from_env(
+            &state,
+        )))
+        .layer(axum::Extension(bedrock_messages::Bridge::from_env()))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -286,6 +294,12 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
             }
         }
         req.headers_mut().remove("x-headroom-token");
+    }
+    if !bedrock_messages::valid_selection(&req) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid Bedrock Messages selection",
+        );
     }
     next.run(req).await
 }
@@ -529,7 +543,9 @@ async fn compress_endpoint(
         return error_response(StatusCode::BAD_REQUEST, "mode must be default or lossless");
     }
     let format = detect_wire_format(&parsed);
-    let parsed = if mode == "lossless" {
+    // A listener-wide no-CCR guarantee cannot be downgraded by a client.
+    let lossless = state.config.lossless || mode == "lossless";
+    let parsed = if lossless {
         parsed
     } else {
         strip_fallback_blocks(&parsed).unwrap_or(parsed)
@@ -543,7 +559,7 @@ async fn compress_endpoint(
     };
     let before = count_messages(&parsed);
     let mut cfg = state.config.clone();
-    cfg.lossless = mode == "lossless";
+    cfg.lossless = lossless;
     match native
         .messages(&state, &parsed, format, cfg, body.len())
         .await
@@ -618,10 +634,14 @@ fn parse_provider_body(body: &[u8]) -> Option<Value> {
 async fn anthropic_handler(
     State(state): State<SharedState>,
     axum::Extension(native): axum::Extension<Native>,
+    axum::Extension(bridge): axum::Extension<bedrock_messages::Bridge>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if bedrock_messages::selected(&headers) {
+        return bridge.forward(state, headers, body, None).await;
+    }
     handle_provider_request(
         state,
         headers,
@@ -655,10 +675,14 @@ async fn anthropic_project_handler(
     State(state): State<SharedState>,
     axum::Extension(native): axum::Extension<Native>,
     Path(project): Path<String>,
+    axum::Extension(bridge): axum::Extension<bedrock_messages::Bridge>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if bedrock_messages::selected(&headers) {
+        return bridge.forward(state, headers, body, Some(project)).await;
+    }
     handle_provider_request(
         state,
         headers,
@@ -692,12 +716,14 @@ async fn openai_project_handler(
 
 async fn responses_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     handle_responses_request(
         state,
+        native,
         headers,
         body,
         &provider_path("/v1/responses", &uri),
@@ -707,6 +733,7 @@ async fn responses_handler(
 }
 async fn responses_project_handler(
     State(state): State<SharedState>,
+    axum::Extension(native): axum::Extension<Native>,
     Path(project): Path<String>,
     uri: Uri,
     headers: HeaderMap,
@@ -714,6 +741,7 @@ async fn responses_project_handler(
 ) -> Response {
     handle_responses_request(
         state,
+        native,
         headers,
         body,
         &provider_path("/v1/responses", &uri),
@@ -780,7 +808,9 @@ async fn handle_provider_request(
     let Some(mut parsed) = parse_provider_body(&body) else {
         return forward_raw(&state, headers, body, api, path, base_override).await;
     };
-    let fallback_stripped = strip_fallback_blocks(&parsed);
+    let fallback_stripped = (!state.config.lossless)
+        .then(|| strip_fallback_blocks(&parsed))
+        .flatten();
     let mut serialized_transformed = fallback_stripped.is_some();
     if let Some(stripped) = fallback_stripped {
         parsed = stripped;
@@ -833,10 +863,11 @@ async fn handle_provider_request(
     if state.cache_mode {
         if let Some(Value::Array(messages)) = parsed.get("messages") {
             let key = session_key(&parsed);
-            config.frozen_message_count = state
+            let frozen = state
                 .sessions
-                .resolve_with_messages(&key, messages, now_ms(), 600_000)
-                .freeze_message_count;
+                .resolve_with_messages(&key, messages, now_ms(), 600_000);
+            config.frozen_message_count =
+                config.frozen_message_count.max(frozen.freeze_message_count);
         }
     }
 
@@ -854,11 +885,14 @@ async fn handle_provider_request(
         .messages(&state, &parsed, format, config, body.len())
         .await
     {
-        Ok(CompressOutcome::Compressed { body, summary }) => {
-            state.requests_compressed.fetch_add(1, Ordering::Relaxed);
-            state.metrics.inc("headroom_compressed_total", &[]);
-            (serde_json::to_vec(&body).unwrap_or_default(), Some(summary))
-        }
+        Ok(CompressOutcome::Compressed { body, summary }) => match serde_json::to_vec(&body) {
+            Ok(bytes) if bytes.len() < original_or_transformed.len() => {
+                state.requests_compressed.fetch_add(1, Ordering::Relaxed);
+                state.metrics.inc("headroom_compressed_total", &[]);
+                (bytes, Some(summary))
+            }
+            _ => (original_or_transformed, None),
+        },
         Ok(CompressOutcome::Unchanged { .. }) => (original_or_transformed, None),
         Err(_) => {
             state.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -938,6 +972,7 @@ fn responses_config(state: &SharedState, parsed: &Value) -> RequestCompressConfi
 
 async fn handle_responses_request(
     state: SharedState,
+    native: Native,
     headers: HeaderMap,
     body: axum::body::Bytes,
     path: &str,
@@ -966,7 +1001,17 @@ async fn handle_responses_request(
     let model = sanitize_model_id(parsed["model"].as_str().unwrap_or_default());
     let est_tokens = (body.len() / 4).max(1) as i64;
     let _ = state.rate_limiter.check_and_record(est_tokens, now_ms());
-    let (forward_body, summary) = if native_wire_enabled() {
+    let worker = native.responses_attempt(&state.config);
+    let (forward_body, summary) = if worker.is_some()
+        && (body.len() > 16 * 1024 * 1024
+            || parsed.get("response").is_some()
+            || (parsed.get("input").is_some() && parsed.get("messages").is_some())
+            || !crate::responses::known_http_producers(&parsed))
+    {
+        // Without the producer, a continuation's output might be a protected
+        // read. No model can process it, including the default text fallback.
+        (body, None)
+    } else if native_wire_enabled() {
         // Preserve every byte outside an approved output string. No other
         // body transformation or fallback serializer is used on this path.
         if parsed.get("response").is_some() || body.len() > 16 * 1024 * 1024 {
@@ -976,7 +1021,13 @@ async fn handle_responses_request(
             let original = body.clone();
             let ctx = state.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::responses::compress_native_frame(&original, &config, ctx.store.as_ref())
+                crate::responses::compress_frame_with_native(
+                    &original,
+                    &config,
+                    ctx.store.as_ref(),
+                    false,
+                    worker.as_ref(),
+                )
             })
             .await;
             match result {
@@ -986,20 +1037,37 @@ async fn handle_responses_request(
         }
     } else {
         let mut original = body;
-        if let Some(stripped) = crate::responses::strip_orphaned_web_search_calls(&parsed) {
+        if let Some(stripped) = (!state.config.lossless)
+            .then(|| crate::responses::strip_orphaned_web_search_calls(&parsed))
+            .flatten()
+        {
             if let Ok(bytes) = serde_json::to_vec(&stripped) {
                 parsed = stripped;
                 original = Bytes::from(bytes);
             }
         }
         let config = responses_config(&state, &parsed);
-        match crate::responses::compress_responses_body(&parsed, &config, state.store.as_ref()) {
-            Ok(CompressOutcome::Compressed { body, summary }) => match serde_json::to_vec(&body) {
-                Ok(bytes) => (Bytes::from(bytes), Some(summary)),
-                Err(_) => (original, None),
-            },
-            Ok(CompressOutcome::Unchanged { .. }) => (original, None),
-            Err(_) => {
+        let ctx = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::responses::compress_responses_with_native(
+                &parsed,
+                &config,
+                ctx.store.as_ref(),
+                worker.as_ref(),
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(CompressOutcome::Compressed { body, summary })) => {
+                match serde_json::to_vec(&body) {
+                    Ok(bytes) if bytes.len() < original.len() => {
+                        (Bytes::from(bytes), Some(summary))
+                    }
+                    _ => (original, None),
+                }
+            }
+            Ok(Ok(CompressOutcome::Unchanged { .. })) => (original, None),
+            _ => {
                 state.errors_total.fetch_add(1, Ordering::Relaxed);
                 (original, None)
             }

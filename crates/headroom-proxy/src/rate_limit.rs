@@ -35,7 +35,10 @@ impl RateLimiter {
     /// Check whether a request with `est_tokens` fits the window. Does NOT
     /// record anything (call `record` after the request completes).
     pub fn check(&self, est_tokens: i64, now_ms: i64) -> RateDecision {
-        let mut state = self.state.lock().unwrap();
+        self.check_locked(&mut self.state.lock().unwrap(), est_tokens, now_ms)
+    }
+
+    fn check_locked(&self, state: &mut State, est_tokens: i64, now_ms: i64) -> RateDecision {
         evict(&mut state.window, now_ms);
         // A configured zero is a hard zero quota, not an unlimited limit (#160).
         if self.rpm == Some(0) || self.tpm == Some(0) {
@@ -58,9 +61,10 @@ impl RateLimiter {
 
     /// Atomically check and record the estimated tokens for this request.
     pub fn check_and_record(&self, est_tokens: i64, now_ms: i64) -> RateDecision {
-        let decision = self.check(est_tokens, now_ms);
+        let mut state = self.state.lock().unwrap();
+        let decision = self.check_locked(&mut state, est_tokens, now_ms);
         if decision == RateDecision::Allow {
-            self.record(est_tokens, now_ms);
+            state.window.push_back((now_ms, est_tokens.max(0)));
         }
         decision
     }
@@ -111,6 +115,27 @@ mod tests {
         let rl = RateLimiter::new(None, Some(100));
         assert_eq!(rl.check_and_record(80, 0), RateDecision::Allow);
         assert!(matches!(rl.check_and_record(30, 1), RateDecision::Limited { .. }));
+    }
+
+    #[test]
+    fn concurrent_provider_calls_reserve_one_slot_once() {
+        let rl = RateLimiter::new(Some(1), Some(50));
+        let ready = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| {
+                    ready.wait();
+                    rl.check_and_record(50, 0)
+                }))
+                .collect();
+            let allowed = calls
+                .into_iter()
+                .map(|call| call.join().unwrap())
+                .filter(|decision| *decision == RateDecision::Allow)
+                .count();
+            assert_eq!(allowed, 1);
+        });
+        assert_eq!(rl.check_and_record(50, WINDOW_MS), RateDecision::Allow);
     }
 
     #[test]

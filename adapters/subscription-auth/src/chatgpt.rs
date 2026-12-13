@@ -26,6 +26,7 @@ pub(super) const SCOPES: &str =
 /// Save one mapping per account/workspace in the embedding application's protected
 /// storage; never accept this from the callback or an inbound proxy request.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Registration {
     client: String,
     subject_binding: String,
@@ -310,3 +311,9 @@ impl Session {
 #[cfg(test)]
 #[path = "chatgpt_tests.rs"]
 mod tests;
+
+#[path = "browser.rs"]
+mod browser;
+#[path = "responses.rs"]
+mod responses;
+pub use responses::Model;

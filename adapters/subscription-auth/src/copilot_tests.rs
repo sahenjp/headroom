@@ -103,3 +103,20 @@ fn reject_over_scoped_and_non_user_grants() {
         assert_eq!(result.err(), Some(Error::MissingGrant));
     }
 }
+
+#[tokio::test]
+async fn never_forward_a_token_as_an_app_identifier() {
+    let mut mock = Mock::new(vec![]).await;
+    for not_an_app in [
+        "ghu_example",
+        "github_pat_example",
+        "ghr_example",
+        "sk-example",
+    ] {
+        assert_eq!(
+            Login::begin(mock.wire(), not_an_app).await.err(),
+            Some(Error::InvalidConfiguration)
+        );
+    }
+    assert!(mock.requests.try_recv().is_err());
+}

@@ -11,7 +11,10 @@ use headroom_store::ccr::CompressionStore;
 use serde_json::{value::RawValue, Value};
 
 use super::{is_protected_call, protected_name};
-use crate::compress_request::{compress_text_in_place, CompressionSummary, RequestCompressConfig};
+use crate::compress_request::{
+    compress_text_with_native, CompressionSummary, RequestCompressConfig,
+};
+use crate::kompress_native::Attempt;
 
 type Fields<'a> = HashMap<String, &'a RawValue>;
 
@@ -38,7 +41,7 @@ pub fn compress_native_frame(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
 ) -> Option<(Vec<u8>, CompressionSummary)> {
-    compress_frame(frame, config, store, false)
+    compress_frame(frame, config, store, false, None)
 }
 
 /// Native profile for an already-authorized Responses WebSocket frame.
@@ -51,14 +54,15 @@ pub fn compress_native_ws_frame(
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
 ) -> Option<(Vec<u8>, CompressionSummary)> {
-    compress_frame(frame, config, store, true)
+    compress_frame(frame, config, store, true, None)
 }
 
-fn compress_frame(
+pub(crate) fn compress_frame(
     frame: &[u8],
     config: &RequestCompressConfig,
     store: Option<&CompressionStore>,
     websocket: bool,
+    native: Option<&Attempt>,
 ) -> Option<(Vec<u8>, CompressionSummary)> {
     if config.protect_all_tool_results || config.protect_tool_results.iter().any(|t| t == "*") {
         return None;
@@ -148,7 +152,7 @@ fn compress_frame(
             continue;
         }
         let before = counter.count_text(text);
-        if !compress_text_in_place(text, "", config, store, &mut summary).ok()? {
+        if !compress_text_with_native(text, "", config, store, &mut summary, native).ok()? {
             continue;
         }
         let after = counter.count_text(text);

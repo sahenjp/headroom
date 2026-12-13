@@ -27,6 +27,7 @@ use super::{
     record_savings, sanitize_model_id, sanitize_project, SharedState,
 };
 use crate::compress_request::{CompressOutcome, CompressionSummary};
+use crate::kompress_native::Native;
 use crate::upstream::{join_base_and_path, sanitized_request_headers};
 
 type Peer = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -313,6 +314,7 @@ fn handshake(
 pub(super) async fn upgrade(
     State(state): State<SharedState>,
     Extension(settings): Extension<Settings>,
+    Extension(native): Extension<Native>,
     uri: Uri,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -324,6 +326,7 @@ pub(super) async fn upgrade(
         headers,
         upgrade,
         Destination::Responses,
+        native,
     )
     .await
 }
@@ -360,7 +363,16 @@ pub(super) async fn raw_upgrade(state: SharedState, req: Request, path_query: &s
     let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await else {
         return error_response(StatusCode::BAD_REQUEST, "invalid WebSocket upgrade");
     };
-    open(state, limit, parts.uri, parts.headers, upgrade, route).await
+    open(
+        state,
+        limit,
+        parts.uri,
+        parts.headers,
+        upgrade,
+        route,
+        Native::default(),
+    )
+    .await
 }
 
 async fn open(
@@ -370,6 +382,7 @@ async fn open(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
     route: Destination,
+    native: Native,
 ) -> Response {
     let Some(request) = handshake(state.upstream.openai_base(), &uri, &headers, &route) else {
         return error_response(StatusCode::BAD_GATEWAY, "invalid WebSocket configuration");
@@ -467,6 +480,7 @@ async fn open(
         client: client_label(&headers),
         bypass: !matches!(route, Destination::Responses) || bypass(&headers),
         native_wire: super::native_wire_enabled(),
+        native,
         flatten: std::env::var("HEADROOM_OPENAI_WS_FLATTEN_RESPONSE_CREATE")
             .ok()
             .is_some_and(|v| {
@@ -495,26 +509,29 @@ struct Session {
     client: String,
     bypass: bool,
     native_wire: bool,
+    native: Native,
     flatten: bool,
     usage_pending: bool,
     first: bool,
     // Never retain request bodies, credentials, arguments or output text.
-    calls: HashMap<String, bool>,
+    // None marks an ambiguous or protected producer. Otherwise only its
+    // expected static output kind is retained, never its arguments or name.
+    calls: HashMap<String, Option<&'static str>>,
     exhausted: bool,
 }
 
 impl Session {
     fn remember(&mut self, call: &Value) {
-        if self.exhausted
-            || !matches!(
-                call["type"].as_str(),
-                Some(
-                    "function_call" | "custom_tool_call" | "local_shell_call" | "apply_patch_call"
-                )
-            )
-        {
+        if self.exhausted {
             return;
         }
+        let expected = match call["type"].as_str() {
+            Some("function_call") => "function_call_output",
+            Some("custom_tool_call") => "custom_tool_call_output",
+            Some("local_shell_call") => "local_shell_call_output",
+            Some("apply_patch_call") => "apply_patch_call_output",
+            _ => return,
+        };
         let Some(id) = call["call_id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
@@ -522,11 +539,20 @@ impl Session {
             self.exhausted = true;
             return;
         }
-        let protected = crate::responses::is_protected_call(call, &self.state.config);
+        let unnamed = matches!(expected, "function_call_output" | "custom_tool_call_output")
+            && call["name"]
+                .as_str()
+                .is_none_or(|name| name.trim().is_empty());
+        let protected = unnamed || crate::responses::is_protected_call(call, &self.state.config);
+        let output = (!protected).then_some(expected);
         self.calls
             .entry(id.to_string())
-            .and_modify(|old| *old |= protected)
-            .or_insert(protected);
+            .and_modify(|old| {
+                if *old != output {
+                    *old = None;
+                }
+            })
+            .or_insert(output);
     }
 
     fn observe(&mut self, raw: &str) {
@@ -604,7 +630,8 @@ impl Session {
         self.usage_pending = true;
         // Native edits splice the original wire. Never flatten or use an
         // ambiguous payload to authorize a future continuation's call ID.
-        if self.native_wire
+        let worker = self.native.responses_attempt(&self.state.config);
+        if (self.native_wire || worker.is_some())
             && frame.get("response").is_some()
             && (bare
                 || !frame["response"].is_object()
@@ -615,6 +642,7 @@ impl Session {
             return None;
         }
         let flatten = !self.native_wire
+            && !self.state.config.lossless
             && self.flatten
             && frame["type"] == "response.create"
             && frame["response"].is_object();
@@ -631,7 +659,9 @@ impl Session {
         }
         let wrapped = frame["response"].is_object() && !flatten;
         let original = if wrapped { &frame["response"] } else { &frame };
-        if self.native_wire && original.get("input").is_some() && original.get("messages").is_some()
+        if (self.native_wire || worker.is_some())
+            && original.get("input").is_some()
+            && original.get("messages").is_some()
         {
             return None;
         }
@@ -661,21 +691,26 @@ impl Session {
                 .as_str()
                 .and_then(|id| self.calls.get(id))
                 .copied()
-                .unwrap_or(true)
+                .flatten()
+                != item["type"].as_str()
         });
         if self.native_wire {
             if self.exhausted || uncertain || history.is_empty() {
                 return None;
             }
             let config = super::responses_config(&self.state, original);
-            let (bytes, summary) = crate::responses::compress_native_ws_frame(
+            let (bytes, summary) = crate::responses::compress_frame_with_native(
                 raw.as_bytes(),
                 &config,
                 self.state.store.as_ref(),
+                true,
+                worker.as_ref(),
             )?;
             return Some((String::from_utf8(bytes).ok()?, model, Some(summary)));
         }
-        let stripped = crate::responses::strip_orphaned_web_search_calls(original);
+        let stripped = (!self.state.config.lossless)
+            .then(|| crate::responses::strip_orphaned_web_search_calls(original))
+            .flatten();
         let payload = stripped.as_ref().unwrap_or(original);
         let mut summary = None;
         let mut updated = None;
@@ -684,10 +719,11 @@ impl Session {
             if let Ok(CompressOutcome::Compressed {
                 body,
                 summary: savings,
-            }) = crate::responses::compress_responses_body(
+            }) = crate::responses::compress_responses_with_native(
                 payload,
                 &config,
                 self.state.store.as_ref(),
+                worker.as_ref(),
             ) {
                 updated = Some(body);
                 summary = Some(savings);

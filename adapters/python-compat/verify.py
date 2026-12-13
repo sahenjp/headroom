@@ -78,6 +78,45 @@ async def exercise_asgi(middleware, body, disconnect=False):
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    def test_nested_tool_text_keeps_annotations_images_and_errors(self):
+        for anthropic in (False, True):
+            sample = messages(anthropic)
+            parts = [{"type": "text", "text": RAW, "annotations": ["keep"]},
+                     {"type": "image", "source": {"type": "base64", "data": "AA=="}},
+                     {"type": "text", "text": "unchanged"}]
+            if anthropic:
+                sample[1]["content"][0]["content"] = parts
+                sample[1]["content"].append({"type": "tool_result", "tool_use_id": "error",
+                                             "is_error": True, "content": RAW})
+            else:
+                sample[1]["content"] = parts
+            snapshot = json.loads(json.dumps(sample))
+            response = CLIENT.compress(sample)
+            self.assertIsNotNone(response)
+            updated = response["messages"]
+            target = updated[1]["content"][0]["content"] if anthropic else updated[1]["content"]
+            self.assertIn("[140]", target[0]["text"])
+            target[0]["text"] = RAW
+            self.assertEqual(updated, snapshot)
+            self.assertEqual(sample, snapshot)
+
+    def test_valid_unchanged_reply_still_passes_through_framework_client(self):
+        for tag in ({"status": "error"}, {"is_error": True}):
+            sample = messages()
+            sample[1].update(tag)
+            self.assertIsNone(CLIENT.compress(sample))
+        self.assertIsNone(CLIENT.compress(TAIL))
+        result = CLIENT._request(TAIL, "")
+        self.assertIs(result["messages"], TAIL)
+        self.assertEqual(result["tokens_saved"], 0)
+
+    def test_non_json_line_fold_is_not_a_compacted_table(self):
+        # The proxy may fold repeated lines. A heading alone isn't proof of
+        # a table, and the Python bridge cannot reconstruct such a text fold.
+        source = messages()
+        source[1]["content"] = "[20]{a:int}\n" + "remaining queue unchanged\n" * 180
+        self.assertIsNone(CLIENT.compress(source))
+
     def test_real_local_round_trip(self):
         for anthropic in (False, True):
             before = messages(anthropic)
@@ -205,6 +244,190 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
 class FrameworkTests(unittest.IsolatedAsyncioTestCase):
     """Optional actual upstream packages, never mocks or dependency stubs."""
+
+    def test_sdk_matches_official_compress_and_densify(self):
+        import headroom
+        from headroom_rust_sdk import RustSDK
+
+        sdk = RustSDK(port=CLIENT.port)
+        # An unregistered model selects v0.46.0's estimator, not a BPE download.
+        for anthropic in (False, True):
+            for method in ("compress", "densify"):
+                with self.subTest(anthropic=anthropic, method=method):
+                    config = headroom.CompressConfig(kompress_model="disabled")
+                    source = messages(anthropic)
+                    kwargs = dict(model="local-estimation-v046", config=config, diagnostics=True)
+                    ref = getattr(headroom, method)(messages(anthropic), **kwargs)
+                    result = getattr(sdk, method)(source, **kwargs)
+                    self.assertIsInstance(result, headroom.CompressResult)
+                    self.assertGreater(result.tokens_saved, 0)
+                    self.assertEqual(result.messages, ref.messages)
+                    for attr in ("tokens_before", "tokens_after", "tokens_saved",
+                                 "compression_ratio", "lossless", "reverted_messages"):
+                        self.assertEqual(getattr(result, attr), getattr(ref, attr), attr)
+                    self.assertEqual(len(result.diagnostics), len(source))
+                    decision = result.diagnostics[1]
+                    self.assertIsInstance(decision, headroom.MessageDecision)
+                    self.assertEqual(decision.tokens_before - decision.tokens_after, result.tokens_saved)
+                    self.assertTrue(decision.action.startswith("compressed:"))
+                    self.assertTrue(result.transforms_applied)
+                    self.assertIs(result.messages[0], source[0])
+                    self.assertEqual(source, messages(anthropic))
+                    self.assertEqual(config, headroom.CompressConfig(kompress_model="disabled"))
+                    text = result.messages[1]["content"]
+                    if anthropic:
+                        text = text[0]["content"]
+                    self.assertTrue(headroom.is_compacted(text))
+                    self.assertTrue(same_json(headroom.expand_compacted(text), ROWS))
+                    self.assertEqual("__dict:" in text, method == "densify")
+
+    def test_sdk_noop_protection_and_unsupported_settings(self):
+        from headroom_rust_sdk import CompressConfig, CompressResult, RustSDK
+
+        sdk = RustSDK(port=CLIENT.port)
+        original = messages()
+        self.assertEqual(sdk.densify([]), CompressResult(messages=[]))
+        self.assertIs(sdk.compress(original, optimize=False).messages, original)
+        for params in ({"frozen_message_count": 2}, {"protect_recent": 5},
+                       {"min_tokens_to_compress": 100000}):
+            no_op = sdk.densify(original, **params)
+            self.assertIs(no_op.messages, original)
+            self.assertIs(no_op.lossless, True)
+            self.assertGreater(no_op.tokens_before, 0)
+            self.assertEqual(no_op.tokens_saved, 0)
+            self.assertEqual(no_op.transforms_applied, [])
+        tail = original[:2]
+        self.assertIs(sdk.densify(tail).messages, tail)
+        self.assertIsNone(sdk.compress(original).diagnostics)
+        self.assertIs(sdk.compress(original, verify_lossless=True).lossless, True)
+        for opts in ({"hooks": object()}, {"target_ratio": .3}, {"mode": "remote"},
+                     {"kompress_model": "custom"}, {"config": CompressConfig(protect_recent=-1)}):
+            with self.assertRaises(ValueError):
+                sdk.compress(original, **opts)
+        with self.assertRaises(TypeError):
+            sdk.densify(original, url="https://example.invalid")
+
+    def test_sdk_estimator_matrix(self):
+        import headroom
+        from headroom_rust_sdk import RustSDK
+
+        sdk = RustSDK(port=CLIENT.port)
+        examples = {
+            "flat": [{"seq": i, "active": bool(i % 2), "note": f"sample row number {i}"} for i in range(80)],
+            "unicode": [{"id": i, "label": '検索, "テスト"\n次の行', "u": "🧑‍💻"} for i in range(80)],
+            "null": [{"id": i, "opt": i if i % 3 else None, "field": "test"} for i in range(80)],
+            "dotted": [{"id": i, "obj": {"alpha": "abc", "n": i // 2}} for i in range(80)],
+            "missing": [{"id": i, "left": i // 2} if i % 2 else {"id": i, "right": "OK"} for i in range(80)],
+            "table": [{"id": i, "status": "active", "rec": [{"x": j, "tag": f"t{j % 2}"} for j in range(3)]}
+                      for i in range(40)],
+            "numbers": [{"x": i, "v": -0.0 if i % 2 else i / 8} for i in range(100)],
+            "mixed": [{"q": i, "v": [True, 1, 1.0][i % 3]} for i in range(160)],
+            "huge": [{"id": 10**24 + i, "name": f"name{i % 5}"} for i in range(50)],
+            "paths": [{"path": f"./src/very/long/package/path/module_{i % 3}/implementation_file.py",
+                       "line": i, "text": f"hit {i}"} for i in range(40)],
+            "wide": [{f"key{j}": str(i + j) for j in range(18)} for i in range(70)],
+            "empty": [],
+        }
+        opts = dict(kompress_model="disabled", model="local-estimation-v046", verify_lossless=True)
+        for label, rows in examples.items():
+            for anthropic in (False, True):
+                source = messages(anthropic)
+                target = source[1]["content"][0] if anthropic else source[1]
+                target["content"] = json.dumps(rows, ensure_ascii=False)
+                for method in ("compress", "densify"):
+                    with self.subTest(label=label, anthropic=anthropic, method=method):
+                        ref = getattr(headroom, method)(json.loads(json.dumps(source)), **opts)
+                        result = getattr(sdk, method)(source, **opts)
+                        self.assertTrue(same_json(result.messages, ref.messages))
+                        for attr in ("tokens_before", "tokens_after", "tokens_saved"):
+                            self.assertEqual(getattr(result, attr), getattr(ref, attr), attr)
+                        self.assertIs(result.lossless, True)
+                        self.assertEqual(result.tokens_saved > 0, bool(rows))
+                        if rows:
+                            content = result.messages[1]["content"]
+                            wire = content[0]["content"] if anthropic else content
+                            self.assertTrue(same_json(expand_compacted(wire), rows))
+
+    def test_sdk_nested_tool_text_and_expansion(self):
+        from headroom_rust_sdk import RustSDK, expand_compacted, is_compacted
+
+        sdk = RustSDK(port=CLIENT.port)
+        sample = messages(True)
+        part = {"type": "text", "text": RAW, "citation": "keep"}
+        sample[1]["content"][0]["content"] = [part, {"type": "text", "text": RAW}]
+        result = sdk.densify(sample)
+        self.assertTrue(result.lossless)
+        self.assertGreater(result.tokens_saved, 0)
+        parts = result.messages[1]["content"][0]["content"]
+        self.assertEqual(parts[0]["citation"], "keep")
+        self.assertEqual(part["text"], RAW)
+        for item in parts:
+            self.assertTrue(is_compacted(item["text"]))
+            self.assertTrue(same_json(expand_compacted(item["text"]), ROWS))
+
+    def test_sdk_transport_failure_is_not_a_verification(self):
+        from headroom_rust_sdk import RustSDK
+
+        # Bind without listening: the SDK must leave the request untouched.
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            original = messages()
+            result = RustSDK(port=occupied.getsockname()[1]).densify(original)
+        self.assertIs(result.messages, original)
+        self.assertIsNone(result.lossless)
+        self.assertEqual(result.tokens_saved, 0)
+
+    def test_sdk_reverts_only_the_corrupted_message(self):
+        from headroom_rust_sdk import RustSDK
+
+        source = messages()
+        source.insert(2, {"role": "tool", "tool_call_id": "c2",
+                          "content": json.dumps([{"id": True}] * 90)})
+        candidate = CLIENT.compress(source)
+        # Looks valid; Python == would even accept 1 in place of true.
+        forged = "[90]{id:int}\n" + "1\n" * 90
+        self.assertEqual(expand_compacted(forged), json.loads(source[2]["content"]))
+        candidate["messages"][2]["content"] = forged
+
+        class Reply(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(candidate).encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Reply) as server:
+            server.timeout = 2
+            worker = threading.Thread(target=server.handle_request, daemon=True)
+            worker.start()
+            result = RustSDK(port=server.server_port).densify(source, diagnostics=True)
+            worker.join()
+        self.assertEqual(result.reverted_messages, 1)
+        self.assertIs(result.messages[2], source[2])
+        self.assertEqual(result.diagnostics[2].action, "reverted:unverified")
+        self.assertIs(result.lossless, True)
+        self.assertTrue(same_json(expand_compacted(result.messages[1]["content"]), ROWS))
+        self.assertEqual(result.tokens_saved, result.tokens_before - result.tokens_after)
+        self.assertGreater(result.tokens_saved, 0)
+
+    async def test_langchain_text_parts_preserve_private_annotations(self):
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        marker = object()  # would make the request non-serializable if sent
+        tool = ToolMessage(content=[{"type": "text", "text": RAW, "annotation": marker},
+                                    {"type": "text", "text": "keep"}], tool_call_id="c1")
+        history = [AIMessage(content="", tool_calls=[{"id": "c1", "name": "list_rows", "args": {}}]),
+                   tool, *(HumanMessage(content="keep") for _ in range(4))]
+        updated, metrics = optimize_messages(history, client=CLIENT)
+        self.assertGreater(metrics["tokens_saved"], 0)
+        self.assertIs(updated[1].content[0]["annotation"], marker)
+        self.assertEqual(updated[1].content[1], tool.content[1])
+        self.assertEqual(tool.content[0]["text"], RAW)
+        self.assertTrue(same_json(expand_compacted(updated[1].content[0]["text"]), ROWS))
 
     async def test_real_starlette(self):
         from starlette.applications import Starlette

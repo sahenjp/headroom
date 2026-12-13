@@ -154,3 +154,12 @@ impl Session {
 #[cfg(test)]
 #[path = "copilot_tests.rs"]
 mod tests;
+
+#[cfg(all(unix, feature = "copilot-sdk"))]
+#[path = "runtime.rs"]
+mod runtime;
+#[cfg(all(unix, feature = "copilot-sdk"))]
+pub use runtime::Runtime;
+#[cfg(all(unix, feature = "copilot-sdk"))]
+#[path = "sdk.rs"]
+mod sdk;

@@ -77,8 +77,12 @@ router creation. Without this opt-in the existing transforms are unchanged.
 With it, the proxy uses the worker instead of TextCrusher for eligible
 plain-text tool outputs on **POST /v1/compress**, **POST /v1/messages** and
 **POST /v1/chat/completions** (including their message-route aliases).
-This does not enable neural inference on Responses, WebSockets or other
-routes. A writable CCR store is required. Existing protected tools, recent
+For **Responses HTTP and WebSocket** tool results, additionally set
+`HEADROOM_KOMPRESS_RESPONSES=1` before starting the proxy. Both the normal
+and `HEADROOM_RESPONSES_NATIVE_WIRE=1` profiles are supported. On these
+routes the worker does not receive raw tunnel frames or tool outputs with
+unknown, unnamed or mismatched producers.
+A writable CCR store is required. Existing protected tools, recent
 messages, frozen prefixes and lossless mode stay protected. Text with a
 less-than sign is conservatively excluded. The worker receives only a
 tool output, not the surrounding conversation, provider keys or headers.
@@ -115,3 +119,16 @@ checks the complete fixture-set digest, then compares text byte for byte,
 both word counts, and the ratio within 1e-6. Success requires
 `checked=30 compressed=22 short=8 failures=0`. The eight short inputs are
 expected unchanged, not skipped tests. Missing artifacts or fixtures fail.
+
+With the five worker path/pin variables above exported, run from the
+repository root to exercise an actual proxy with a loopback HTTP/WS echo
+server, an upstream fixture and a temporary SQLite store:
+
+```sh
+cargo build --locked -p headroom-cli
+python3 scripts/verify_proxy_046.py target/debug/headroom --fixtures "$FIXTURES"
+```
+
+Use an optimized worker. On slow or busy CPUs even a valid request may
+exceed the 20 s deadline and pass through unchanged. The test treats such
+a timeout as a failure, not as evidence of parity.

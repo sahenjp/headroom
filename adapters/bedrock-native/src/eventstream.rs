@@ -3,6 +3,8 @@
 //! Smithy owns frame and CRC validation. Cap lengths before reserving memory.
 use std::sync::{Arc, Mutex};
 
+use super::messages::MessageStream;
+
 use aws_smithy_eventstream::frame::read_message_from;
 use aws_smithy_types::event_stream::Message;
 use axum::body::{Body, Bytes};
@@ -158,6 +160,16 @@ impl Stats {
         t.usage.stop = item.stop;
     }
 
+    pub(super) fn record_json(&self, message: Option<&Value>) {
+        let mut usage = Usage::default();
+        if let Some(value) = message {
+            usage.observe(value);
+        } else {
+            usage.failed = true;
+        }
+        self.record(&usage);
+    }
+
     pub fn snapshot(&self) -> Value {
         let t = self.0.lock().unwrap_or_else(|e| e.into_inner());
         json!({"completed":t.completed,"failed":t.failed, "input_tokens":t.usage.input,
@@ -218,7 +230,12 @@ fn string_header<'a>(msg: &'a Message, key: &str) -> Option<&'a str> {
     matches.next().is_none().then_some(value)
 }
 
-fn frame(msg: &Message, usage: &mut Usage, emit: bool) -> Result<Option<Bytes>, &'static str> {
+fn frame(
+    msg: &Message,
+    usage: &mut Usage,
+    emit: bool,
+    messages: Option<&mut MessageStream>,
+) -> Result<Option<Bytes>, &'static str> {
     if matches!(
         string_header(msg, ":message-type"),
         Some("exception" | "error")
@@ -238,6 +255,11 @@ fn frame(msg: &Message, usage: &mut Usage, emit: bool) -> Result<Option<Bytes>, 
     ) {
         return Ok(None);
     }
+    if messages.is_some()
+        && (kind != "chunk" || string_header(msg, ":message-type") != Some("event"))
+    {
+        return Err(MALFORMED);
+    }
     let mut payload = msg.payload().clone();
     let mut json = serde_json::from_slice::<Value>(&payload).ok();
     // The pinned Rust fixtures carry plain JSON; AWS InvokeModel also has
@@ -251,6 +273,14 @@ fn frame(msg: &Message, usage: &mut Usage, emit: bool) -> Result<Option<Bytes>, 
             payload = Bytes::from(STANDARD.decode(encoded).map_err(|_| MALFORMED)?);
             json = serde_json::from_slice(&payload).ok();
         }
+    }
+    if let Some(stream) = messages {
+        let event = stream.translate(json.ok_or(MALFORMED)?).ok_or(MALFORMED)?;
+        usage.observe(&event);
+        let name = event["type"].as_str().ok_or(MALFORMED)?;
+        return Ok(Some(Bytes::from(format!(
+            "event: {name}\ndata: {event}\n\n"
+        ))));
     }
     if let Some(v) = json.as_ref() {
         usage.observe(v);
@@ -307,13 +337,21 @@ struct State {
     usage: Usage,
     sample: BytesMut,
     done: bool,
+    messages: Option<MessageStream>,
 }
 
-pub fn body<S>(input: S, mode: Mode, failed: bool, stats: Arc<Stats>) -> Body
+pub fn body<S>(
+    input: S,
+    mode: Mode,
+    failed: bool,
+    stats: Arc<Stats>,
+    messages: Option<MessageStream>,
+) -> Body
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
 {
     let init = State {
+        messages,
         usage: Usage {
             failed,
             ..Default::default()
@@ -332,16 +370,30 @@ where
                         .decoder
                         .next(&mut state.remaining)
                         .and_then(|msg| match msg {
-                            Some(msg) => frame(&msg, &mut state.usage, true),
+                            Some(msg) => {
+                                frame(&msg, &mut state.usage, true, state.messages.as_mut())
+                            }
                             None => Ok(None),
                         }) {
-                        Ok(Some(bytes)) => break Ok(bytes),
+                        Ok(Some(bytes)) => {
+                            if state.messages.as_ref().is_some_and(MessageStream::complete) {
+                                // Anthropic message_stop is terminal. Do not append
+                                // diagnostics or wait indefinitely for a socket close.
+                                state.done = true;
+                                stats.record(&state.usage);
+                            }
+                            break Ok(bytes);
+                        }
                         Ok(None) => continue,
                         Err(code) => {
                             state.usage.failed = true;
                             state.done = true;
                             stats.record(&state.usage);
-                            break Ok(error_frame(code));
+                            break Ok(error_frame(if state.messages.is_some() {
+                                "api_error"
+                            } else {
+                                code
+                            }));
                         }
                     }
                 }
@@ -353,7 +405,7 @@ where
                             while !data.is_empty() {
                                 match state.decoder.next(&mut data) {
                                     Ok(Some(msg))
-                                        if frame(&msg, &mut state.usage, false).is_err() =>
+                                        if frame(&msg, &mut state.usage, false, None).is_err() =>
                                     {
                                         state.usage.failed = true;
                                         break;
@@ -376,6 +428,9 @@ where
                         state.usage.failed = true;
                         stats.record(&state.usage);
                         state.done = true;
+                        if state.messages.is_some() {
+                            break Ok(error_frame("api_error"));
+                        }
                         break Err(std::io::Error::other(e.without_url()));
                     }
                     None => {
@@ -384,12 +439,19 @@ where
                                 state.usage.observe(&v);
                             }
                         }
-                        let truncated = !state.decoder.partial.is_empty();
+                        // The Messages adapter requires message_stop even if the
+                        // connection ended exactly on a valid frame boundary.
+                        let truncated =
+                            !state.decoder.partial.is_empty() || state.messages.is_some();
                         state.usage.failed |= truncated;
                         stats.record(&state.usage);
                         if truncated && mode == Mode::Sse {
                             state.done = true;
-                            break Ok(error_frame("bedrock_eventstream_truncated"));
+                            break Ok(error_frame(if state.messages.is_some() {
+                                "api_error"
+                            } else {
+                                "bedrock_eventstream_truncated"
+                            }));
                         }
                         return None;
                     }
@@ -440,7 +502,7 @@ pub(super) mod tests {
             .chunks(n)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect::<Vec<_>>();
-        let stream = body(stream::iter(chunks), mode, false, stats.clone());
+        let stream = body(stream::iter(chunks), mode, false, stats.clone(), None);
         let bytes = to_bytes(stream, 64 * 1024).await.unwrap();
         (bytes, stats.snapshot())
     }

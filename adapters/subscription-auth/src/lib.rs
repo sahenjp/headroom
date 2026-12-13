@@ -57,8 +57,15 @@ fn valid_ascii(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32768 && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn looks_like_credential(s: &str) -> bool {
+    ["ghu_", "ghr_", "ghp_", "gho_", "ghs_", "github_pat_", "sk-"]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+}
+
 fn client_id(s: &str) -> bool {
     (4..=128).contains(&s.len())
+        && !looks_like_credential(s)
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
@@ -262,4 +269,16 @@ impl Session {
             .filter(|g| g.expires > checked)
             .ok_or(Error::Expired)
     }
+}
+
+fn valid_prompt(model: &str, input: &str) -> bool {
+    valid_ascii(model)
+        && !looks_like_credential(model)
+        && model.len() <= 128
+        && !model.starts_with('-')
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        && !input.trim().is_empty()
+        && input.len() <= 1024 * 1024
 }

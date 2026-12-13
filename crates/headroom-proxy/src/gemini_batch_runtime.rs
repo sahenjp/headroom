@@ -1,0 +1,818 @@
+//! Explicit operator opt-in for v0.46.0 Google inline batch postprocessing.
+//! Each router owns one bounded pool. Only the caller's authenticated GET can
+//! trigger a continuation; there is no poller, persisted auth or global CCR lookup.
+
+use super::{
+    base_for, bypass, can_parse, compact_history, parse_provider_body, quota, upstream_path, Bytes,
+    CompressionSummary, ForwardOptions, HeaderMap, HeaderValue, Method, Operation, Preparation,
+    Provider, ProxyState, Request, Response, Route, SharedState, StatusCode, Value,
+};
+use crate::gemini_batch::{
+    continue_once, key, model_matches, requests, text, text_answer, valid_batch, valid_model,
+    RETRIEVE,
+};
+use axum::body::Body;
+use futures_util::{stream, StreamExt};
+use headroom_core::{ccr::contains_ccr_marker, tokens::EstimatingTokenCounter};
+use headroom_store::ccr::CompressionStore;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+const TTL: Duration = Duration::from_secs(86_400);
+const MAX_CONTEXTS: usize = 128;
+const POOL_BYTES: usize = 64 * 1024 * 1024;
+const CREATE_LIMIT: usize = 2 * 1024 * 1024;
+const RESULT_LIMIT: usize = 4 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+type Scope = [u8; 32];
+type Key = (Scope, String);
+type Headers = Vec<(String, String)>;
+
+#[derive(Clone, Default)]
+pub(in crate::server) struct BatchRuntime(Option<Arc<Pool>>);
+
+struct Pool {
+    base: String,
+    salt: Scope,
+    by_name: Mutex<HashMap<Key, Arc<Submission>>>,
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+    readers: Arc<Semaphore>,
+}
+
+// Neither poll headers nor the submitting credential enter this structure.
+// Permits also cover concurrent, failed and cancelled creates, and all
+// outstanding references after removal from the lookup table.
+struct Submission {
+    created: Instant,
+    model: String,
+    keys: HashSet<String>,
+    original: Bytes,
+    sent: Bytes,
+    _reserved: Reservation,
+}
+
+struct Reservation {
+    _slot: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+impl Pool {
+    fn new(base: String, salt: Scope) -> Self {
+        Self {
+            base,
+            salt,
+            by_name: Mutex::default(),
+            slots: Arc::new(Semaphore::new(MAX_CONTEXTS)),
+            bytes: Arc::new(Semaphore::new(POOL_BYTES)),
+            readers: Arc::new(Semaphore::new(4)),
+        }
+    }
+
+    fn reserve(&self, len: usize) -> Option<Reservation> {
+        if len == 0 || len > CREATE_LIMIT {
+            return None;
+        }
+        Some(Reservation {
+            _slot: self.slots.clone().try_acquire_owned().ok()?,
+            // A replacement must be strictly smaller than the original.
+            _bytes: self
+                .bytes
+                .clone()
+                .try_acquire_many_owned((2 * len) as u32)
+                .ok()?,
+        })
+    }
+}
+
+enum Action {
+    Create,
+    Read(String, Headers),
+    Forget(String),
+}
+
+pub(super) struct Candidate {
+    pool: Arc<Pool>,
+    scope: Scope,
+    action: Action,
+}
+
+pub(super) struct Transaction {
+    request: Candidate,
+    submission: Arc<Submission>,
+    _reader: Option<OwnedSemaphorePermit>,
+}
+
+impl BatchRuntime {
+    pub(in crate::server) fn from_env(state: &ProxyState) -> Self {
+        if state.config.lossless
+            || state.store.is_none()
+            || std::env::var("HEADROOM_GEMINI_BATCH_CONTINUATION").as_deref() != Ok("1")
+        {
+            return Self::default();
+        }
+        let Some(base) = base_for(Provider::Gemini, false) else {
+            return Self::default();
+        };
+        let mut salt = [0; 32];
+        if rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut salt)
+            .is_err()
+        {
+            return Self::default();
+        }
+        Self(Some(Arc::new(Pool::new(base, salt))))
+    }
+
+    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
+        let pool = req.extensions().get::<Self>()?.0.as_ref()?;
+        if route.provider != Provider::Gemini
+            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
+        {
+            return None;
+        }
+        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+        let headers = req.headers();
+        if path.contains('?')
+            || !can_parse(headers)
+            || headers.get_all("content-type").iter().count() > 1
+            || super::super::immutable_body(headers)
+            || bypass(headers)
+            || headers.get_all("x-headroom-bypass").iter().count() > 1
+            || [
+                "x-headroom-base-url",
+                "x-headroom-mode",
+                "cookie",
+                "x-api-key",
+                "x-goog-request-params",
+                "x-goog-authuser",
+                "x-goog-quota-user",
+                "proxy-authorization",
+                "range",
+                "if-range",
+                "if-none-match",
+                "if-modified-since",
+                "repr-digest",
+                "x-goog-hash",
+            ]
+            .iter()
+            .any(|k| headers.contains_key(*k))
+        {
+            return None;
+        }
+        let project_prefix = req.uri().path().strip_suffix(path)?;
+        let (scope, replay) = identity(pool, headers, project_prefix)?;
+        let action = if route.op == Operation::Batch && valid_model(route.model) {
+            Action::Create
+        } else {
+            let name = path.strip_prefix("/v1beta/")?;
+            match *req.method() {
+                Method::GET if valid_batch(name) => Action::Read(name.into(), replay),
+                Method::DELETE if valid_batch(name) => Action::Forget(name.into()),
+                Method::POST => {
+                    let name = name.strip_suffix(":cancel")?;
+                    if !valid_batch(name) {
+                        return None;
+                    }
+                    Action::Forget(name.into())
+                }
+                _ => return None,
+            }
+        };
+        // Never mix an old submission with a reconfigured destination.
+        if base_for(Provider::Gemini, false)? != pool.base {
+            return None;
+        }
+        pool.by_name
+            .lock()
+            .ok()?
+            .retain(|_, entry| entry.created.elapsed() < TTL);
+        Some(Candidate {
+            pool: pool.clone(),
+            scope,
+            action,
+        })
+    }
+}
+
+// Authenticate against exactly the header channel used on both requests.
+// No truncation/sanitization of project names before hashing. Length framing
+// avoids identity collisions; a per-listener salt keeps digests unlinkable.
+fn identity(pool: &Pool, h: &HeaderMap, prefix: &str) -> Option<(Scope, Headers)> {
+    const GOOGLE: &str = "x-goog-api-key";
+    const BEARER: &str = "authorization";
+    const BILLING: &str = "x-goog-user-project";
+    const PROJECT: &str = "x-headroom-project";
+    let auth = match (h.contains_key(GOOGLE), h.contains_key(BEARER)) {
+        (true, false) => GOOGLE,
+        (false, true) => BEARER,
+        _ => return None,
+    };
+    for value in h.get_all("connection") {
+        if value.to_str().ok()?.split(',').any(|part| {
+            [auth, BILLING, PROJECT, "content-type"]
+                .iter()
+                .any(|k| part.trim().eq_ignore_ascii_case(k))
+        }) {
+            return None;
+        }
+    }
+    let mut digest = Sha256::new();
+    digest.update(pool.salt);
+    let mut replay = vec![
+        ("content-type".into(), "application/json".into()),
+        ("accept-encoding".into(), "identity".into()),
+    ];
+    let mut field = |s: &str| {
+        digest.update((s.len() as u64).to_be_bytes());
+        digest.update(s.as_bytes());
+    };
+    field(prefix);
+    for name in [auth, BILLING, PROJECT] {
+        let mut all = h.get_all(name).iter();
+        let Some(first) = all.next() else { continue };
+        let v = first.to_str().ok()?;
+        if all.next().is_some() || v.is_empty() || v.len() > 8192 || v.trim() != v {
+            return None;
+        }
+        let token = if name == BEARER {
+            let (scheme, token) = v.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            token
+        } else {
+            v
+        };
+        if name != PROJECT {
+            if token.is_empty()
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+            {
+                return None;
+            }
+            replay.push((name.into(), v.into()));
+        }
+        field(name);
+        field(v);
+    }
+    Some((digest.finalize().into(), replay))
+}
+
+impl Candidate {
+    pub(super) fn lookup(self, body: &Bytes) -> Option<Transaction> {
+        let (name, reader) = match &self.action {
+            Action::Read(name, _) if body.is_empty() => (
+                name,
+                Some(self.pool.readers.clone().try_acquire_owned().ok()?),
+            ),
+            Action::Forget(name) => (name, None),
+            _ => return None,
+        };
+        let submission = self
+            .pool
+            .by_name
+            .lock()
+            .ok()?
+            .get(&(self.scope, name.clone()))?
+            .clone();
+        Some(Transaction {
+            request: self,
+            submission,
+            _reader: reader,
+        })
+    }
+
+    // Called inside the same spawn_blocking boundary as the default compressor.
+    pub(super) fn submit(
+        self,
+        state: &ProxyState,
+        original: &Bytes,
+        value: &Value,
+        model: &str,
+    ) -> Option<Preparation> {
+        if !matches!(self.action, Action::Create)
+            || !model_matches(value, model)
+            || !model_matches(&value["batch"], model)
+        {
+            return None;
+        }
+        let reserved = self.pool.reserve(original.len())?;
+        let source = requests(value)?;
+        if source.keys().any(|k| k.len() > 256 || k.trim().is_empty())
+            || source
+                .values()
+                .any(|v| !v.is_object() || !model_matches(v, model))
+        {
+            return None;
+        }
+        let mut sent = value.clone();
+        let batch = sent.get_mut("batch")?;
+        let field = if batch.get("input_config").is_some() {
+            "input_config"
+        } else {
+            "inputConfig"
+        };
+        let rows = batch
+            .get_mut(field)?
+            .get_mut("requests")?
+            .get_mut("requests")?
+            .as_array_mut()?;
+        let store = CompressionStore::open_memory().ok()?;
+        let mut summary = CompressionSummary::default();
+        for row in rows {
+            let request = row.get_mut("request")?;
+            if let Some((new, local)) = prepare_row(state, request, model, &store) {
+                *request = new;
+                summary.ccr_hashes.extend(local.ccr_hashes);
+                summary.strategies.extend(local.strategies);
+            }
+        }
+        if summary.ccr_hashes.is_empty() || !summary.markers_available(Some(&store)) {
+            return None;
+        }
+        let sent = serde_json::to_vec(&sent).ok()?;
+        let counter = EstimatingTokenCounter::default();
+        summary.tokens_before = counter.count_text(std::str::from_utf8(original).ok()?) as i64;
+        summary.tokens_after = counter.count_text(std::str::from_utf8(&sent).ok()?) as i64;
+        if sent.len() >= original.len() || summary.tokens_saved() == 0 {
+            return None;
+        }
+        let sent = Bytes::from(sent.into_boxed_slice());
+        let submission = Arc::new(Submission {
+            created: Instant::now(),
+            model: model.into(),
+            keys: source.keys().map(|k| k.to_string()).collect(),
+            original: Bytes::copy_from_slice(original),
+            sent: sent.clone(),
+            _reserved: reserved,
+        });
+        Some(Preparation {
+            model: Some(model.into()),
+            daily: false,
+            replacement: Some((sent, summary)),
+            batch: Some(Transaction {
+                request: self,
+                submission,
+                _reader: None,
+            }),
+        })
+    }
+}
+
+// Only synthesize the native tool when every turn can be replayed faithfully.
+// Client-owned retrieval tools, opaque turns and restrictions we cannot replay
+// are not eligible. Preserve siblings (e.g. Google Search / code execution).
+fn prepare_row(
+    state: &ProxyState,
+    original: &Value,
+    model: &str,
+    store: &CompressionStore,
+) -> Option<(Value, CompressionSummary)> {
+    if !original.as_object()?.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "contents" | "tools" | "systemInstruction" | "model"
+        )
+    }) {
+        return None;
+    }
+    for turn in original["contents"].as_array()? {
+        if !turn
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "role" | "parts"))
+            || turn
+                .get("role")
+                .is_some_and(|r| r != "user" && r != "model")
+            || contains_ccr_marker(&text(turn)?)
+        {
+            return None;
+        }
+    }
+    if let Some(system) = original.get("systemInstruction") {
+        if !system
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "role" | "parts"))
+            || contains_ccr_marker(&text(system)?)
+        {
+            return None;
+        }
+    }
+    let mut request = original.clone();
+    let mut local = CompressionSummary::default();
+    compact_history(
+        state,
+        &mut request,
+        model,
+        Operation::Batch,
+        &mut local,
+        Some(store),
+    )?;
+    if local.ccr_hashes.is_empty() {
+        return None;
+    }
+    let tools = request
+        .as_object_mut()?
+        .entry("tools")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()?;
+    let mut position = None;
+    for (idx, tool) in tools.iter().enumerate() {
+        let object = tool.as_object()?;
+        if object.contains_key("function_declarations") {
+            return None;
+        }
+        if let Some(declarations) = tool.get("functionDeclarations") {
+            if position.replace(idx).is_some() {
+                return None;
+            }
+            for decl in declarations.as_array()? {
+                let name = decl.get("name")?.as_str()?;
+                if name.is_empty() || name.eq_ignore_ascii_case(RETRIEVE) {
+                    return None;
+                }
+            }
+        }
+    }
+    let definition = json!({
+        "name":RETRIEVE,
+        "description":"Retrieve the original content using a hash from a compression marker.",
+        "parameters":{"type":"object","properties":{"hash":{"type":"string","description":"Hash key from the compression marker"}},"required":["hash"]}
+    });
+    match position {
+        Some(idx) => tools[idx]
+            .get_mut("functionDeclarations")?
+            .as_array_mut()?
+            .push(definition),
+        None => tools.push(json!({"functionDeclarations":[definition]})),
+    }
+    Some((request, local))
+}
+
+impl Transaction {
+    pub(super) fn base(&self) -> &str {
+        &self.request.pool.base
+    }
+
+    // The first eligible callback takes ownership before network I/O. A
+    // duplicated GET, cancellation or expiry cannot authorize a second round.
+    fn claim(&self, name: &str) -> bool {
+        self.claim_at(name, Instant::now())
+    }
+
+    fn claim_at(&self, name: &str, now: Instant) -> bool {
+        let Ok(mut map) = self.request.pool.by_name.lock() else {
+            return false;
+        };
+        let key = (self.request.scope, name.to_owned());
+        if map
+            .get(&key)
+            .is_some_and(|v| Arc::ptr_eq(v, &self.submission))
+        {
+            map.remove(&key);
+            return now.saturating_duration_since(self.submission.created) < TTL;
+        }
+        false
+    }
+
+    fn bind(&self, status: &Value) -> Option<()> {
+        let batch = status.get("name")?.as_str()?;
+        if !valid_batch(batch)
+            || status.get("error").is_some()
+            || status.get("done").is_some_and(|v| !v.is_boolean())
+            || status.get("metadata").is_some_and(|m| !m.is_object())
+            || status["metadata"]
+                .get("state")
+                .is_some_and(|v| !v.is_string())
+            || !model_matches(status, &self.submission.model)
+            || !model_matches(&status["metadata"], &self.submission.model)
+            || matches!(
+                status["metadata"]["state"].as_str(),
+                Some("FAILED" | "CANCELLED" | "EXPIRED")
+            )
+        {
+            return None;
+        }
+        let mut map = self.request.pool.by_name.lock().ok()?;
+        match map.entry((self.request.scope, batch.into())) {
+            Entry::Vacant(entry) => {
+                entry.insert(self.submission.clone());
+            }
+            // An upstream name collision must not silently rebind an old batch.
+            Entry::Occupied(entry) => {
+                entry.remove();
+            }
+        }
+        Some(())
+    }
+
+    fn ready(&self, status: &Value, name: &str) -> bool {
+        let sub = &self.submission;
+        if status["name"] != name
+            || !model_matches(status, &sub.model)
+            || !model_matches(&status["metadata"], &sub.model)
+        {
+            return false;
+        }
+        if matches!(
+            status["metadata"]["state"].as_str(),
+            Some("FAILED" | "CANCELLED" | "EXPIRED")
+        ) {
+            self.claim(name);
+            return false;
+        }
+        if status["metadata"]["state"] != "SUCCEEDED"
+            || status.get("done").is_some_and(|v| v != true)
+            || status.get("error").is_some()
+            || status["response"].get("error").is_some()
+            || !model_matches(&status["response"], &sub.model)
+        {
+            return false;
+        }
+        let Some(rows) = status["response"]["responses"].as_array() else {
+            return false;
+        };
+        if rows.len() != sub.keys.len() {
+            return false;
+        }
+        // Verify the complete binding before spending quota on the first row.
+        let mut observed = HashSet::new();
+        let mut needs_review = false;
+        for row in rows {
+            if !key(row).is_some_and(|k| sub.keys.contains(k) && observed.insert(k))
+                || ![row, &row["metadata"], &row["response"]]
+                    .iter()
+                    .all(|v| model_matches(v, &sub.model))
+            {
+                return false;
+            }
+            match (row.get("response"), row.get("error")) {
+                (Some(response), None)
+                    if response.is_object() && response.get("error").is_none() =>
+                {
+                    needs_review |= !text_answer(response, &sub.model);
+                }
+                (None, Some(error)) if error.is_object() => (),
+                _ => return false,
+            }
+        }
+        if !needs_review {
+            // Terminal text and error rows need no retrieval: release memory now.
+            self.claim(name);
+        }
+        needs_review
+    }
+
+    // Check the *original* provider headers: downstream sanitization can
+    // coalesce duplicate fields and drop Connection-nominated headers.
+    pub(super) fn accepts(&self, response: &reqwest::Response) -> bool {
+        matches!(self.request.action, Action::Forget(_))
+            || (json_ok(response.status(), response.headers())
+                && response
+                    .content_length()
+                    .is_none_or(|n| n <= RESULT_LIMIT as u64))
+    }
+
+    pub(super) async fn finish(&self, state: &SharedState, mut out: Response) -> Response {
+        if let Action::Forget(name) = &self.request.action {
+            if out.status().is_success() {
+                self.claim(name);
+            }
+            return out;
+        }
+        let Some(raw) = buffer(&mut out).await else {
+            return out;
+        };
+        let Some(status) = parse_provider_body(&raw) else {
+            return out;
+        };
+        match &self.request.action {
+            Action::Create => {
+                self.bind(&status);
+            }
+            Action::Read(name, headers) => {
+                let sub = &self.submission;
+                if !self.ready(&status, name) {
+                    return out;
+                }
+                let mut claimed = None;
+                let work = continue_once(
+                    &sub.model,
+                    name,
+                    &sub.original,
+                    &sub.sent,
+                    &raw,
+                    |path, body| {
+                        let ours = *claimed.get_or_insert_with(|| self.claim(name));
+                        async move {
+                            if !ours {
+                                return None;
+                            }
+                            self.generate(state, headers, path, body).await
+                        }
+                    },
+                );
+                if let Ok(Some(answer)) = tokio::time::timeout(TIMEOUT, work).await {
+                    *out.body_mut() = Body::from(answer);
+                    for field in [
+                        "content-length",
+                        "etag",
+                        "last-modified",
+                        "expires",
+                        "age",
+                        "accept-ranges",
+                    ] {
+                        out.headers_mut().remove(field);
+                    }
+                    out.headers_mut().insert(
+                        "cache-control",
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                    state
+                        .metrics
+                        .inc("headroom_gemini_batches_continued_total", &[]);
+                }
+            }
+            Action::Forget(_) => unreachable!(),
+        }
+        out
+    }
+
+    async fn generate(
+        &self,
+        state: &SharedState,
+        headers: &Headers,
+        path: String,
+        body: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        if quota(state, Operation::Generate, body.len()).is_some() {
+            return None;
+        }
+        let route = super::route(&Method::POST, &path)?;
+        let path = upstream_path(route, &path, self.base());
+        state
+            .metrics
+            .inc("headroom_gemini_continuation_attempts_total", &[]);
+        let mut reply = state
+            .upstream
+            .forward_once(
+                Method::POST,
+                self.base(),
+                &path,
+                headers,
+                Bytes::from(body),
+                ForwardOptions::default(),
+            )
+            .await
+            .ok()?;
+        if !json_ok(reply.status(), reply.headers()) {
+            return None;
+        }
+        let mut answer = Vec::new();
+        while let Some(chunk) = reply.chunk().await.ok()? {
+            if chunk.len() > RESULT_LIMIT - answer.len() {
+                return None;
+            }
+            answer.extend_from_slice(&chunk);
+        }
+        Some(answer)
+    }
+}
+
+fn json_ok(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::OK
+        && headers.get_all("content-type").iter().count() == 1
+        && can_parse(headers)
+        && !super::super::immutable_body(headers)
+        && !["content-range", "repr-digest", "x-goog-hash"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
+
+// Even a chunked, oversized or truncated upstream response retains every
+// original byte (and its transport error) on fallback.
+async fn buffer(out: &mut Response) -> Option<Bytes> {
+    let body = std::mem::take(out.body_mut());
+    let mut chunks = body.into_data_stream();
+    let mut bytes = bytes::BytesMut::new();
+    while let Some(item) = chunks.next().await {
+        match item {
+            Ok(chunk) if chunk.len() <= RESULT_LIMIT - bytes.len() => {
+                bytes.extend_from_slice(&chunk)
+            }
+            other => {
+                let prefix = stream::iter([Ok(bytes.freeze()), other]);
+                *out.body_mut() = Body::from_stream(prefix.chain(chunks));
+                return None;
+            }
+        }
+    }
+    let bytes = bytes.freeze();
+    *out.body_mut() = Body::from(bytes.clone());
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservations_cover_inflight_bytes_slots_and_release_on_failure() {
+        let pool = Pool::new(String::new(), [0; 32]);
+        assert!(pool.reserve(CREATE_LIMIT + 1).is_none());
+        let jobs: Vec<_> = (0..POOL_BYTES / (2 * CREATE_LIMIT))
+            .map(|_| pool.reserve(CREATE_LIMIT).unwrap())
+            .collect();
+        assert!(pool.reserve(1).is_none());
+        drop(jobs);
+        let jobs: Vec<_> = (0..MAX_CONTEXTS)
+            .map(|_| pool.reserve(1).unwrap())
+            .collect();
+        assert!(pool.reserve(1).is_none());
+        drop(jobs);
+        assert_eq!(pool.slots.available_permits(), MAX_CONTEXTS);
+        assert_eq!(pool.bytes.available_permits(), POOL_BYTES);
+    }
+
+    #[test]
+    fn expired_claim_never_authorizes_a_callback() {
+        let pool = Arc::new(Pool::new(String::new(), [1; 32]));
+        let submission = Arc::new(Submission {
+            created: Instant::now(),
+            model: "gemini-test".into(),
+            keys: HashSet::new(),
+            original: Bytes::new(),
+            sent: Bytes::new(),
+            _reserved: pool.reserve(1).unwrap(),
+        });
+        let name = "batches/id";
+        let scope = [2; 32];
+        pool.by_name
+            .lock()
+            .unwrap()
+            .insert((scope, name.into()), submission.clone());
+        let task = Transaction {
+            request: Candidate {
+                pool: pool.clone(),
+                scope,
+                action: Action::Read(name.into(), Vec::new()),
+            },
+            submission,
+            _reader: None,
+        };
+        assert!(!task.claim_at(name, task.submission.created + TTL));
+        assert!(pool.by_name.lock().unwrap().is_empty());
+        assert_eq!(pool.slots.available_permits(), MAX_CONTEXTS - 1);
+        drop(task);
+        assert_eq!(pool.slots.available_permits(), MAX_CONTEXTS);
+    }
+
+    #[test]
+    fn identity_binds_unsanitized_prefix_project_billing_and_channel() {
+        let pool = Pool::new(String::new(), [1; 32]);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-goog-api-key", HeaderValue::from_static("example-only"));
+        headers.insert("x-goog-user-project", HeaderValue::from_static("a"));
+        let project = "p".repeat(128);
+        headers.insert(
+            "x-headroom-project",
+            HeaderValue::from_str(&project).unwrap(),
+        );
+        let principal = identity(&pool, &headers, "/p/example").unwrap().0;
+        assert_ne!(principal, identity(&pool, &headers, "/p/other").unwrap().0);
+        let mut changed = headers.clone();
+        changed.insert(
+            "x-headroom-project",
+            HeaderValue::from_str(&format!("{project}b")).unwrap(),
+        );
+        assert_ne!(
+            principal,
+            identity(&pool, &changed, "/p/example").unwrap().0
+        );
+        changed = headers.clone();
+        changed.insert("x-goog-user-project", HeaderValue::from_static("b"));
+        assert_ne!(
+            principal,
+            identity(&pool, &changed, "/p/example").unwrap().0
+        );
+        changed = headers;
+        changed.remove("x-goog-api-key");
+        changed.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer example-only"),
+        );
+        assert_ne!(
+            principal,
+            identity(&pool, &changed, "/p/example").unwrap().0
+        );
+    }
+}

@@ -153,7 +153,10 @@ enum State {
 // unavailable. We never reconnect from a request after a protocol/timeout
 // failure: that would risk response cross-talk or a process restart storm.
 #[derive(Clone, Default)]
-pub(crate) struct Native(Option<Arc<Mutex<Option<State>>>>);
+pub(crate) struct Native {
+    worker: Option<Arc<Mutex<Option<State>>>>,
+    responses: bool,
+}
 
 impl Native {
     pub(crate) fn from_env(has_store: bool) -> Self {
@@ -165,7 +168,22 @@ impl Native {
             return Self::default();
         }
         let spec = Launch::read(&get).map(State::Launch);
-        Self(Some(Arc::new(Mutex::new(spec))))
+        Self {
+            worker: Some(Arc::new(Mutex::new(spec))),
+            // Existing installations opted in to Messages and Chat only.
+            // Expanding what the model can see requires a second explicit opt-in.
+            responses: get("HEADROOM_KOMPRESS_RESPONSES").is_some_and(|v| v == "1"),
+        }
+    }
+
+    pub(crate) fn responses_attempt(&self, config: &RequestCompressConfig) -> Option<Attempt> {
+        if config.lossless || !self.responses {
+            return None;
+        }
+        Some(Attempt {
+            worker: self.worker.clone()?,
+            deadline: Instant::now() + REQUEST_BUDGET,
+        })
     }
 
     pub(crate) async fn messages(
@@ -179,7 +197,7 @@ impl Native {
         if config.lossless {
             return compress_request_body(parsed, format, &config, None);
         }
-        let Some(worker) = self.0 else {
+        let Some(worker) = self.worker else {
             return compress_request_body(parsed, format, &config, state.store.as_ref());
         };
         if wire_len > 16 * 1024 * 1024 {
@@ -292,10 +310,33 @@ mod tests {
     #[test]
     fn opt_in_is_explicit_and_requires_an_absolute_pinned_worker() {
         let off = Native::from_config(true, |_| None);
-        assert!(off.0.is_none());
-        assert!(Native::from_config(false, |_| Some("1".into())).0.is_none());
+        assert!(off.worker.is_none());
+        assert!(Native::from_config(false, |_| Some("1".into()))
+            .worker
+            .is_none());
         let invalid = Native::from_config(true, |_| Some("1".into()));
-        assert!(invalid.0.unwrap().try_lock().unwrap().is_none());
+        assert!(invalid.worker.unwrap().try_lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn responses_need_both_flags_and_stateful_lossy_mode() {
+        let config = RequestCompressConfig::default();
+        for (stores, native, responses, expected) in [
+            (true, "1", "1", true),
+            (true, "0", "1", false),
+            (true, "1", "0", false),
+            (false, "1", "1", false),
+        ] {
+            let worker = Native::from_config(stores, |key| match key {
+                "HEADROOM_KOMPRESS_NATIVE" => Some(native.into()),
+                "HEADROOM_KOMPRESS_RESPONSES" => Some(responses.into()),
+                _ => None,
+            });
+            assert_eq!(worker.responses_attempt(&config).is_some(), expected);
+            let mut lossless = config.clone();
+            lossless.lossless = true;
+            assert!(worker.responses_attempt(&lossless).is_none());
+        }
     }
 
     #[tokio::test]
@@ -357,7 +398,10 @@ mod tests {
             assert_eq!(request["target_ratio"], Value::Null);
             br#"{"compressed":"quick fox"}"#.to_vec()
         }))));
-        let native = Native(Some(worker.clone()));
+        let native = Native {
+            worker: Some(worker.clone()),
+            responses: false,
+        };
         let run = |cfg| {
             native
                 .clone()

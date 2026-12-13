@@ -46,13 +46,29 @@ def _render(text):
 
 
 def _allowed(path, message):
-    # Never apply role, metadata, tool identifier or ordinary prompt changes.
-    if message.get("role") == "tool":
-        return path == ("content",)
-    if message.get("role") == "user" and len(path) == 3 and path[0] == path[2] == "content":
-        block = message["content"][path[1]]
-        return isinstance(block, dict) and block.get("type") == "tool_result" and not block.get("is_error")
-    return False
+    # Only plain text inside a tool output. Never alter IDs, images or errors.
+    if not path or path[0] != "content":
+        return False
+    content = message.get("content")
+    rest = path[1:]
+    if message.get("role") == "user":
+        if (not isinstance(content, list) or len(rest) < 2
+                or type(rest[0]) is not int or rest[1] != "content"):
+            return False
+        block = content[rest[0]]
+        if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error"):
+            return False
+        content, rest = block.get("content"), rest[2:]
+    elif (message.get("role") != "tool" or message.get("is_error")
+          or message.get("status") == "error"):
+        return False
+    if not rest:
+        return isinstance(content, str)
+    if (not isinstance(content, list) or len(rest) != 2
+            or type(rest[0]) is not int or rest[1] != "text"):
+        return False
+    part = content[rest[0]]
+    return isinstance(part, dict) and part.get("type") == "text"
 
 
 def _edits(before, after, path=()):
@@ -84,6 +100,11 @@ class RustCompressor:
 
     def compress(self, messages, model=""):
         """Return a strictly smaller local result, or None to leave input untouched."""
+        result = self._request(messages, model)
+        return result if result and result["tokens_saved"] else None
+
+    def _request(self, messages, model):
+        """Also distinguish a valid unchanged response from a failed request."""
         if not isinstance(messages, list) or not messages or not isinstance(model, str):
             return None
         if not all(isinstance(m, dict) for m in messages):
@@ -108,18 +129,32 @@ class RustCompressor:
             if any(type(n) is not int or n < 0 for n in counts):
                 return None
             before, after, saved = counts
-            if not saved or before - after != saved or before > _LIMIT:
+            if before - after != saved or before > _LIMIT:
                 return None
             updated = result.get("messages")
-            if not isinstance(updated, list) or len(_encode(updated)) >= len(_encode(messages)):
+            if not isinstance(updated, list):
+                return None
+            if not saved:
+                # A zero-saving reply must not smuggle in any edits.
+                if next(_edits(messages, updated), None) is not None:
+                    return None
+                return {"messages": messages, "tokens_before": before, "tokens_after": after,
+                        "tokens_saved": 0, "compression_ratio": 0.0, "transforms": []}
+            if len(_encode(updated)) >= len(_encode(messages)):
+                return None
+            # Lossless text folds can start with a table-like heading too.
+            # This bridge accepts only JSON candidates, never a mixed reply.
+            transforms = result.get("transforms")
+            if (not isinstance(transforms, list) or not transforms
+                    or any(tag != "smart_crusher:compaction" for tag in transforms)):
                 return None
             for path, old, new in _edits(messages, updated):
                 if (not _allowed(path[1:], messages[path[0]]) or not _render(new)
                         or len(new.encode()) >= len(old.encode())):
                     return None
-            transforms = result.get("transforms", [])
-            if not isinstance(transforms, list) or not all(isinstance(s, str) for s in transforms):
-                return None
+                rows = _decode(old.encode())
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    return None
             return {
                 "messages": updated, "tokens_before": before, "tokens_after": after,
                 "tokens_saved": saved, "compression_ratio": saved / before,
@@ -253,9 +288,15 @@ def _history_row(message):
     # Only send content and call binding fields. Message IDs, artifacts and provider
     # metadata are retained on the native objects, never sent to the bridge.
     role = {"human": "user", "system": "system", "ai": "assistant", "tool": "tool"}[message.type]
-    if not isinstance(message.content, str):
-        raise ValueError("unsupported structured history")
-    row = {"role": role, "content": message.content}
+    content = message.content
+    if not isinstance(content, str):
+        if (role != "tool" or not isinstance(content, list)
+                or not all(isinstance(part, dict) and part.get("type") == "text"
+                           and isinstance(part.get("text"), str) for part in content)):
+            raise ValueError("unsupported structured history")
+        # Exclude native IDs, annotations and provider data from the request.
+        content = [{"type": "text", "text": part["text"]} for part in content]
+    row = {"role": role, "content": content}
     if role == "tool":
         if getattr(message, "status", None) == "error":
             raise ValueError("error result")
@@ -269,6 +310,17 @@ def _history_row(message):
     return row
 
 
+def _restore_history(message, content):
+    if isinstance(message.content, list):
+        content = [
+            part if part["text"] == new["text"] else {**part, "text": new["text"]}
+            for part, new in zip(message.content, content, strict=True)
+        ]
+    if message.content == content:
+        return message
+    return message.model_copy(update={"content": content})
+
+
 def optimize_messages(messages, *, client: RustCompressor, model="gpt-4o"):
     """LangChain history adapter. Clone only changed native ToolMessages."""
     original = list(messages)
@@ -279,7 +331,7 @@ def optimize_messages(messages, *, client: RustCompressor, model="gpt-4o"):
         if not result:
             return unchanged
         restored = [
-            m if m.content == row["content"] else m.model_copy(update={"content": row["content"]})
+            _restore_history(m, row["content"])
             for m, row in zip(original, result["messages"], strict=True)
         ]
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
