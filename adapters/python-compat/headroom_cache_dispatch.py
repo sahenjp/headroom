@@ -82,12 +82,86 @@ class _PrivateState:
         return self.__copy__()
 
 
+class _LocalAliases(_PrivateState):
+    """One registry's mutation API. Store built-in keys only, never caller code."""
+
+    def __init__(self, instances, lock):
+        self.names = {name: name for name in _BUILTINS}
+        self._instances = instances
+        self._lock = lock
+
+    @staticmethod
+    def _check(name):
+        if type(name) is not str:
+            raise TypeError("expected a built-in str")
+        if (not 1 <= len(name) <= 128 or not name.isascii() or not name[0].isalnum()
+                or any(not c.isalnum() and c not in "-_." for c in name)):
+            raise ValueError("expected a short ASCII optimizer name")
+
+    def list_all(self) -> list[str]:
+        with self._lock:
+            return sorted(self.names)
+
+    def list_providers(self) -> list[str]:
+        return sorted({name.partition("-")[0] for name in self.list_all()})
+
+    def is_registered(self, name: str) -> bool:
+        with self._lock:
+            return type(name) is str and name in self.names
+
+    def _evict(self, name):
+        for key in tuple(self._instances):
+            if key[0] == name:
+                del self._instances[key]
+
+    def register(
+        self, name: str, optimizer_class: type[BaseCacheOptimizer], *, override: bool = False,
+    ) -> None:
+        self._check(name)
+        if type(override) is not bool:
+            raise TypeError("expected a boolean override")
+        target = next((key for key, factory in _BUILTINS.items() if factory is optimizer_class), None)
+        if target is None:
+            raise TypeError("only built-in local cache optimizers can be registered")
+        with self._lock:
+            if name in self.names and not override:
+                raise ValueError(f"Optimizer '{name}' already registered. Use override=True to replace.")
+            if name not in self.names and len(self.names) >= 64:
+                raise ValueError("at most 64 optimizer registrations per registry")
+            self.names[name] = target
+            self._evict(name)
+
+    def unregister(self, name: str) -> None:
+        self._check(name)
+        with self._lock:
+            self.names.pop(name, None)
+            self._evict(name)
+
+    def clear(self) -> None:
+        with self._lock:
+            self.names.clear()
+            self._instances.clear()
+
+    def reset_to_defaults(self) -> None:
+        with self._lock:
+            self.names = {name: name for name in _BUILTINS}
+            self._instances.clear()
+
+
 class CacheOptimizerRegistry(_PrivateState):
-    """Read-only built-ins. Instance-local lookup cache, no process-global state."""
+    """Class lookups stay read-only. Instances can name built-in local plans."""
 
     def __init__(self):
         self._instances = OrderedDict()
         self._lock = Lock()
+        self._aliases = _LocalAliases(self._instances, self._lock)
+        self.register = self._aliases.register
+        self.unregister = self._aliases.unregister
+        self.clear = self._aliases.clear
+        self.reset_to_defaults = self._aliases.reset_to_defaults
+        self.list_all = self._aliases.list_all
+        self.list_providers = self._aliases.list_providers
+        self.is_registered = self._aliases.is_registered
 
     @staticmethod
     def list_all() -> list[str]:
@@ -107,15 +181,27 @@ class CacheOptimizerRegistry(_PrivateState):
     ) -> BaseCacheOptimizer:
         if type(provider) is not str or type(tier) is not str or type(cached) is not bool:
             raise TypeError("expected built-in provider, tier and cache flag")
-        # No tier-specific registrations, so every tier falls back to OSS.
-        factory = _BUILTINS.get(provider)
-        if factory is None:
-            raise KeyError(f"No optimizer registered for '{provider}'. Available: {list(_BUILTINS)}")
-        settings = _snapshot(config)
-        if self is None or not cached:
-            return factory(settings)
-        key = (provider, id(config))
+        if self is None:
+            factory = _BUILTINS.get(provider)
+            if factory is None:
+                raise KeyError(f"No optimizer registered for '{provider}'. Available: {list(_BUILTINS)}")
+            return factory(_snapshot(config))
+
         with self._lock:
+            names = self._aliases.names
+            # A missing tier and the explicit OSS lookup share one registration.
+            name = provider
+            if tier != "oss" and len(provider) + len(tier) < 128:
+                candidate = f"{provider}-{tier}"
+                if candidate in names:
+                    name = candidate
+            if name not in names:
+                raise KeyError(f"No optimizer registered for '{name}'. Available: {list(names)}")
+            factory = _BUILTINS[names[name]]
+            settings = _snapshot(config)
+            if not cached:
+                return factory(settings)
+            key = (name, id(config))
             record = self._instances.get(key)
             if record and (record[0] is None or record[0]() is config) and record[1] == settings:
                 self._instances.move_to_end(key)

@@ -88,8 +88,16 @@ impl TabularCompressor {
             Some(sep_idx) => sep_idx + 1, // header row(s) plus the separator
             None => 1,
         };
+        let delimiter = detect_delimiter(content);
         if has_duplicate_header(content) {
             return None;
+        }
+        // Markdown quotes are literal. Preserve the previous Markdown path.
+        if let Some(delim) = delimiter {
+            let header = lines.iter().copied().find(|line| !line.trim().is_empty())?;
+            if (delim != b'|' || header_len == 1) && ambiguous_quoted_header(header, delim) {
+                return None;
+            }
         }
         let data = &lines[header_len..];
         let budget = max_rows.saturating_sub(header_len);
@@ -108,7 +116,6 @@ impl TabularCompressor {
         {
             *slot = true;
         }
-        let delimiter = detect_delimiter(content);
         let first_separator = lines.iter().position(|line| is_markdown_separator(line));
         for (i, line) in data.iter().enumerate() {
             if is_protected_data_row(line, delimiter, first_separator, header_len + i) {
@@ -229,6 +236,50 @@ fn has_duplicate_header(content: &str) -> bool {
     let fields = header_fields(content);
     let mut seen = std::collections::HashSet::new();
     fields.iter().any(|field| !seen.insert(field.to_string()))
+}
+
+// The raw-name guard above is deliberately retained. CSV readers also decode
+// quotes *before* trimming header names, so '"id",name,id' collides. Only
+// inspect one physical header; never guess across lines or alter row bytes.
+fn ambiguous_quoted_header(header: &str, delimiter: u8) -> bool {
+    if !header.contains('"') {
+        return false;
+    }
+    // A BOM can be data or a transport signature. Leave that choice to the
+    // caller. A bare carriage return is not a trustworthy field boundary.
+    if header.starts_with('\u{feff}') || header.contains('\r') {
+        return true;
+    }
+    let delimiter = char::from(delimiter);
+    let mut seen = std::collections::HashSet::new();
+    let mut chars = header.chars().peekable();
+    loop {
+        let mut field = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            loop {
+                match chars.next() {
+                    Some('"') if chars.next_if_eq(&'"').is_none() => break,
+                    Some(ch) => field.push(ch),
+                    None => return true,
+                }
+            }
+        } else {
+            while let Some(ch) = chars.next_if(|&ch| ch != delimiter) {
+                if ch == '"' {
+                    return true;
+                }
+                field.push(ch);
+            }
+        }
+        if !seen.insert(field.trim().to_owned()) {
+            return true;
+        }
+        match chars.next() {
+            None => return false,
+            Some(ch) if ch == delimiter => {}
+            _ => return true,
+        }
+    }
 }
 
 fn is_protected_data_row(
@@ -370,6 +421,70 @@ mod tests {
             content.push_str(&format!("{i},row{i},{i}\n"));
         }
         assert!(TabularCompressor.compress(&content, 8).is_none());
+    }
+
+    #[test]
+    fn decoded_duplicate_headers_keep_all_rows() {
+        for (header, delimiter) in [
+            ("\"id\",name,id", ','),
+            ("id,name,\" id \"", ','),
+            ("\"\",name,", ','),
+            ("\"a\"\"b\",name,\" a\"\"b \"", ','),
+            ("\"東京\"\tname\t東京", '\t'),
+            ("\"id\"|name|id", '|'),
+        ] {
+            let mut content = format!("{header}\r\n");
+            for i in 0..40 {
+                content.push_str(&format!("{i}{delimiter}row{i}{delimiter}v{i}\r\n"));
+            }
+            assert_eq!(detect_delimiter(&content), Some(delimiter as u8));
+            assert!(ambiguous_quoted_header(header, delimiter as u8));
+            assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_none());
+        }
+    }
+
+    #[test]
+    fn quoted_delimiters_and_escaped_quotes_are_data() {
+        for delimiter in [',', '\t', '|', ';'] {
+            let unique = format!("\"a{delimiter}b\"{delimiter}ab{delimiter}\"a\"\"b\"");
+            let repeated = format!("{unique}{delimiter}\" a{delimiter}b \"");
+            assert!(!ambiguous_quoted_header(&unique, delimiter as u8));
+            assert!(ambiguous_quoted_header(&repeated, delimiter as u8));
+        }
+        let content = csv_rows(40).replacen("id,name,value", "\"id\",name,\"ID\"", 1);
+        assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_some());
+    }
+
+    #[test]
+    fn quoted_header_controls_respect_the_detected_format() {
+        let table = |header: &str, row: &str| format!("{header}\r\n{}", row.repeat(40));
+        let repeated = table("\"a,b\",name,\" a,b \"", "\"a,b\",\"c,d\",v\r\n");
+        assert_eq!(detect_delimiter(&repeated), Some(b','));
+        assert!(TabularCompressor.compress(&repeated, DEFAULT_MAX_ROWS).is_none());
+        let distinct = table("\"a,b\",ab,\"a\"\"b\"", "\"a,b\",c,v\r\n");
+        assert!(TabularCompressor.compress(&distinct, DEFAULT_MAX_ROWS).is_some());
+        let markdown = table("| \"id\" | name | id |\n|---|---|---|", "| 1 | a | b |\r\n");
+        assert!(TabularCompressor.compress(&markdown, DEFAULT_MAX_ROWS).is_some());
+        // No new delimiter autodetection or compression routes.
+        let other = table("\"id\";name;id", "1;Alice;2\r\n");
+        assert_eq!(detect_delimiter(&other), None);
+        assert!(TabularCompressor.compress(&other, DEFAULT_MAX_ROWS).is_none());
+    }
+
+    #[test]
+    fn ambiguous_csv_headers_preserve_the_original() {
+        for header in [
+            "\"id,name,value",
+            "\"id\"extra,name,value",
+            "i\"d,name,value",
+            "\u{feff}\"id\",name,id",
+            "\u{feff}user,\"id\",id",
+            "\"id\rkey\",name,value",
+        ] {
+            let content = csv_rows(40).replacen("id,name,value", header, 1);
+            assert_eq!(detect_delimiter(&content), Some(b','));
+            assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_none());
+        }
     }
 
     #[test]

@@ -247,13 +247,19 @@ enum Commands {
         #[arg(long)]
         lesson: Option<String>,
     },
-    /// Render a token-savings profile env.
+    /// Print a savings profile. Nothing is applied to the current process or proxy.
     AgentSavings {
-        /// Profile name (agent-90, balanced, coding).
-        #[arg(default_value = "agent-90")]
-        profile: String,
-        /// Output format (shell, json).
-        #[arg(long, default_value = "shell")]
+        /// Legacy positional summary (defaults to agent-90): agent-90, balanced or coding.
+        #[arg(value_name = "PROFILE")]
+        legacy_profile: Option<String>,
+        /// Render the complete v0.46.0 environment instead of the legacy summary.
+        /// Review before applying: some settings compress user or system text
+        /// or allow lossy compression, so the original text may not be recoverable.
+        /// This command only prints the settings.
+        #[arg(long, value_enum, conflicts_with = "legacy_profile", value_name = "NAME")]
+        profile: Option<headroom_cli::misc::SavingsProfile>,
+        /// Output format.
+        #[arg(long, default_value = "shell", value_parser = ["shell", "json"])]
         format: String,
     },
     /// Show output-token reduction report.
@@ -575,9 +581,16 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
-        Commands::AgentSavings { profile, format } => {
-            headroom_cli::misc::agent_savings(&profile, &format)
-        }
+        Commands::AgentSavings { legacy_profile, profile, format } => match profile {
+            Some(name) => {
+                println!("{}", name.render(format == "json")?);
+                Ok(())
+            }
+            None => headroom_cli::misc::agent_savings(
+                legacy_profile.as_deref().unwrap_or("agent-90"),
+                &format,
+            ),
+        },
         Commands::OutputSavings => headroom_cli::misc::output_savings(),
         Commands::Dashboard { port } => headroom_cli::misc::dashboard(port),
         Commands::Deploy { port } => headroom_cli::misc::deploy(port),
@@ -1029,6 +1042,56 @@ mod tests {
     use super::*;
 
     const DEFAULT_ANTHROPIC: &str = "https://api.anthropic.com";
+
+    #[test]
+    fn agent_savings_named_profiles_do_not_replace_positional_summaries() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["headroom", "agent-savings"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        for name in ["agent-90", "balanced", "coding", "general"] {
+            let command = parse(&["--format=json", "--profile", name]).unwrap().command;
+            let Commands::AgentSavings { legacy_profile: None, profile: Some(profile), format } =
+                command
+            else {
+                panic!("named profile expected");
+            };
+            assert_eq!(format, "json");
+            let output: serde_json::Value =
+                serde_json::from_str(&profile.render(true).unwrap()).unwrap();
+            assert_eq!(output["HEADROOM_SAVINGS_PROFILE"], name);
+        }
+        assert!(matches!(
+            parse(&["--profile=coding"]).unwrap().command,
+            Commands::AgentSavings { profile: Some(_), format, .. } if format == "shell"
+        ));
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            Commands::AgentSavings { legacy_profile: None, profile: None, .. }
+        ));
+        for name in ["agent-90", "balanced", "coding"] {
+            assert!(matches!(
+                parse(&[name, "--format", "json"]).unwrap().command,
+                Commands::AgentSavings { legacy_profile: Some(p), profile: None, format }
+                    if p == name && format == "json"
+            ));
+        }
+        for args in [
+            &["--profile"][..],
+            &["--profile="],
+            &["--profile", "unknown"],
+            &["--profile", "Coding"],
+            &["--profile", "coding", "--format", "bad"],
+            &["coding", "--profile", "general"],
+            &["--profile", "general", "coding"],
+            &["--profile", "general", "--profile", "general"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
 
     #[test]
     fn savings_days_is_bounded_and_never_combines_with_reset() {

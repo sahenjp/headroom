@@ -722,7 +722,8 @@ impl Totals {
             if b == 0 {
                 0.
             } else {
-                100. * a as f64 / b as f64
+                // Divide before scaling, as in v0.46.0's ledger JSON view.
+                (a as f64 / b as f64) * 100.0
             }
         };
         v["savings_usd"] = json!(self.compression_savings_usd + self.cache_savings_usd);
@@ -1190,6 +1191,7 @@ async fn timeseries(
     let mut totals = TotalsMap::new();
     for (key, total) in source {
         let k = match bucket.as_str() {
+            "hour" => format!("{key}:00:00Z"),
             "month" => key[..7].to_string(),
             "week" => {
                 let Some(day) = parse_day(&key) else { continue };
@@ -1385,6 +1387,94 @@ mod tests {
         assert_eq!(s["session"]["output_cost_usd"], 0.00012);
         assert_eq!(s["session"]["cache_savings_usd"], 0.000075);
         assert!(!s.to_string().contains("openai/gpt-4o"));
+    }
+
+    #[tokio::test]
+    async fn cache_hit_percent_uses_the_native_json_number_in_every_scope() {
+        // af9f752c observability/ledger.rs:359. No tolerance: changing the
+        // operation order changes the actual JSON number, not just a KPI.
+        for (input, read, write, expected) in [
+            (0, 0, 0, "0.0"),
+            (13, 0, 0, "0.0"),
+            (1, 1, 1, "33.33333333333333"),
+            (1, 2, 0, "66.66666666666666"),
+            (6, 1, 0, "14.285714285714285"),
+            (18, 17, 2, "45.94594594594595"),
+            (0, 37, 0, "100.0"),
+        ] {
+            let ledger = Ledger::open(None);
+            let body = json!({"model":"claude-haiku-4-5","usage":{
+                "input_tokens":input, "cache_read_input_tokens":read,
+                "cache_creation_input_tokens":write
+            }});
+            row(&ledger, "anthropic", body.to_string().as_bytes());
+            let response = snapshot(Extension(ledger)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let raw = to_bytes(response.into_body(), MAX_CAPTURE).await.unwrap();
+            let stats: Value = serde_json::from_slice(&raw).unwrap();
+            for scope in [
+                &stats["session"],
+                &stats["session_by_provider"]["anthropic"],
+                &stats["lifetime"],
+                &stats["lifetime_by_provider"]["anthropic"],
+                &stats["lifetime_by_model"]["claude-haiku-4-5"],
+            ] {
+                assert_eq!(scope["cache_hit_percent"].to_string(), expected);
+            }
+        }
+        let totals = Totals {
+            input_tokens: 2,
+            tokens_saved: 1,
+            tokens_before: 3,
+            tokens_after: 2,
+            ..Default::default()
+        };
+        for field in ["savings_percent", "compression_percent"] {
+            assert_eq!(totals.view()[field].to_string(), "33.33333333333333");
+        }
+    }
+
+    #[tokio::test]
+    async fn hourly_points_expand_utc_labels_only_on_the_wire() {
+        let ledger = Ledger::open(None);
+        let keys = ["2023-12-31T23", "2024-01-01T00", "2024-02-29T05"];
+        {
+            let mut counters = lock(&ledger.counters);
+            for hour in keys {
+                let totals = Totals {
+                    requests: 1,
+                    input_tokens: 2,
+                    cache_read_tokens: 1,
+                    ..Default::default()
+                };
+                counters.saved.hours.insert(hour.into(), totals.clone());
+                counters.saved.days.insert(hour[..10].into(), totals);
+            }
+            assert!(counters.saved.valid());
+        }
+        for (bucket, labels) in [
+            ("hour", ["2023-12-31T23:00:00Z", "2024-01-01T00:00:00Z", "2024-02-29T05:00:00Z"]),
+            ("day", ["2023-12-31", "2024-01-01", "2024-02-29"]),
+            ("week", ["2023-12-25", "2024-01-01", "2024-02-26"]),
+            ("month", ["2023-12", "2024-01", "2024-02"]),
+        ] {
+            let query = RawQuery(Some(format!("bucket={bucket}")));
+            let response = timeseries(Extension(ledger.clone()), query).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let raw = to_bytes(response.into_body(), MAX_CAPTURE).await.unwrap();
+            let series: Value = serde_json::from_slice(&raw).unwrap();
+            let points = series["points"].as_array().unwrap();
+            assert_eq!(points.len(), labels.len());
+            for (point, label) in points.iter().zip(labels) {
+                assert_eq!(point["timestamp"], label);
+                assert_eq!(point["requests"], 1);
+                assert_eq!(point["cache_hit_percent"].to_string(), "33.33333333333333");
+            }
+        }
+        let counters = lock(&ledger.counters);
+        assert!(counters.saved.valid());
+        assert!(counters.saved.hours.keys().map(String::as_str).eq(keys));
     }
 
     #[test]

@@ -474,7 +474,35 @@ if plan is not None:
   rather than copying them (both copy operations raise `TypeError`).
   Do not share a returned stateful planner across clients or threads.
 
-Run `python -IB adapters/python-compat/verify_cache_dispatch.py` in the
+For private lookups, name a built-in planner for a provider or tier:
+
+```python
+from headroom_native import CacheOptimizerRegistry, OpenAICacheOptimizer
+
+registry = CacheOptimizerRegistry()
+registry.register("lab", OpenAICacheOptimizer)
+registry.register("lab-fast", OpenAICacheOptimizer)
+assert registry.get("lab", tier="fast") is registry.get("lab-fast")
+assert registry.get("lab", tier="other") is registry.get("lab")
+registry.unregister("lab-fast")
+registry.reset_to_defaults()
+```
+
+- Only registry **instances** support these operations. They never change
+  class lookups, other registries, automatic client selection or provider
+  routing. Only the exact three local built-in optimizer classes are allowed.
+  No custom factories, subclasses or plugin discovery.
+- Use up to 64 names including defaults, each 1–128 ASCII letters, digits,
+  hyphens, underscores or periods, starting with a letter or digit.
+  A non-`oss` tier tries `provider-tier` before `provider`. As in v0.46,
+  `list_providers()` returns text before the first hyphen, not full names.
+- `override=True` and `unregister` invalidate all cached configurations for
+  that exact name. `clear()` removes every registration and cached planner;
+  `reset_to_defaults()` replaces them with fresh built-ins. Previously
+  returned objects remain usable; this does not erase their contents.
+
+Run `python3 -IBS adapters/python-compat/verify_registry.py` for the local
+registration checks. Run `python -IB adapters/python-compat/verify_cache_dispatch.py` in the
 pinned environment to compare configurations, lookup errors and client
 selection without a provider transport. The full `--reference` suite
 compares explicit plans after real Rust and SDK simulations. It does

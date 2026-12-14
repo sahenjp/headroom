@@ -106,6 +106,66 @@ pub fn learn(lesson: &str) -> Result<()> {
     Ok(())
 }
 
+/// Explicit v0.46.0 profile exports (headroom/agent_savings.py at af9f752).
+/// These are data, not a request to load a profile, start a proxy or run a shell.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum SavingsProfile {
+    #[value(name = "agent-90")]
+    Agent90,
+    Balanced,
+    Coding,
+    General,
+}
+
+impl SavingsProfile {
+    pub fn render(self, json: bool) -> Result<String> {
+        use std::collections::BTreeMap;
+
+        // Keep the release's shell order. Empty cells mean "leave unset",
+        // never a zero ratio or an assignment that clears a caller's setting.
+        let column = match self {
+            Self::Agent90 => 0,
+            Self::Balanced => 1,
+            Self::Coding => 2,
+            Self::General => 3,
+        };
+        let fields = [
+            ("HEADROOM_MODE", ["token", "token", "cache", "token"]),
+            ("HEADROOM_SAVINGS_PROFILE", ["agent-90", "balanced", "coding", "general"]),
+            ("HEADROOM_SAVINGS_TARGET", ["0.90", "0.70", "0.50", "0.60"]),
+            ("HEADROOM_COMPRESS_USER_MESSAGES", ["1", "0", "1", "0"]),
+            ("HEADROOM_COMPRESS_SYSTEM_MESSAGES", ["1", "0", "0", "0"]),
+            ("HEADROOM_PROTECT_RECENT", ["2", "4", "0", "0"]),
+            ("HEADROOM_PROTECT_ANALYSIS_CONTEXT", ["1"; 4]),
+            ("HEADROOM_MIN_TOKENS", ["120", "250", "10", "25"]),
+            ("HEADROOM_MAX_ITEMS", ["8", "15", "15", "15"]),
+            ("HEADROOM_SMART_CRUSHER_COMPACTION", ["0", "1", "1", "1"]),
+            ("HEADROOM_FORCE_KOMPRESS", ["1", "0", "0", "0"]),
+            ("HEADROOM_ACCURACY_GUARD", ["strict"; 4]),
+            ("HEADROOM_TOOL_SEARCH", ["0", "0", "1", "0"]),
+            ("HEADROOM_DEDUPE", ["0", "0", "1", "0"]),
+            ("HEADROOM_LOSSLESS_THEN_LOSSY", ["0", "0", "1", "0"]),
+            ("HEADROOM_PROTECT_READS", ["0", "0", "1", "0"]),
+            ("HEADROOM_CODE_AWARE_ENABLED", ["1"; 4]),
+            ("HEADROOM_LOSSLESS", ["0"; 4]),
+            ("HEADROOM_TARGET_RATIO", ["0.10", "0.30", "", ""]),
+            ("HEADROOM_MIN_CHARS_FOR_BLOCK", ["", "", "25", ""]),
+        ];
+        let pairs = fields.into_iter().filter_map(|(key, values)| {
+            let value = values[column];
+            (!value.is_empty()).then_some((key, value))
+        });
+        if json {
+            return Ok(serde_json::to_string_pretty(&pairs.collect::<BTreeMap<_, _>>())?);
+        }
+        // Only reviewed literal keys and values, never text from argv or the environment.
+        Ok(pairs
+            .map(|(key, value)| format!("export {key}=\"{value}\""))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
 /// Agent savings profile: render the env seeds for a profile.
 pub fn agent_savings(profile: &str, format: &str) -> Result<()> {
     let (target, ratio, min_tokens) = match profile {
@@ -146,6 +206,41 @@ pub fn dashboard(port: u16) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_savings_exports_are_literal_and_omit_unpinned_ratios() {
+        use super::SavingsProfile::*;
+        use std::collections::BTreeMap;
+
+        for (profile, name, target, ratio, floor, mode) in [
+            (Agent90, "agent-90", "0.90", Some("0.10"), None, "token"),
+            (Balanced, "balanced", "0.70", Some("0.30"), None, "token"),
+            (Coding, "coding", "0.50", None, Some("25"), "cache"),
+            (General, "general", "0.60", None, None, "token"),
+        ] {
+            let json = profile.render(true).unwrap();
+            let env: BTreeMap<String, String> = serde_json::from_str(&json).unwrap();
+            assert_eq!(json, serde_json::to_string_pretty(&env).unwrap());
+            assert_eq!(env.len(), if name == "general" { 18 } else { 19 });
+            assert_eq!(env["HEADROOM_SAVINGS_PROFILE"], name);
+            assert_eq!(env["HEADROOM_SAVINGS_TARGET"], target);
+            assert_eq!(env["HEADROOM_MODE"], mode);
+            assert_eq!(env.get("HEADROOM_TARGET_RATIO").map(String::as_str), ratio);
+            assert_eq!(env.get("HEADROOM_MIN_CHARS_FOR_BLOCK").map(String::as_str), floor);
+
+            let shell = profile.render(false).unwrap();
+            assert!(shell.starts_with(&format!("export HEADROOM_MODE=\"{mode}\"\n")));
+            assert_eq!(shell.lines().count(), env.len());
+            for (key, value) in env {
+                assert!(key.starts_with("HEADROOM_"));
+                assert!(key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+                assert!(!value.is_empty());
+                assert!(value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)));
+                let expected = format!("export {key}=\"{value}\"");
+                assert!(shell.lines().any(|line| line == expected));
+            }
+        }
+    }
+
     #[test]
     fn evals_runs() {
         super::evals().unwrap();
