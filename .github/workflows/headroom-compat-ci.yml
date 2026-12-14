@@ -1,4 +1,4 @@
-name: Headroom combined PR 13 local regression
+name: Headroom standalone calibration for the offline 30-row gate
 
 on:
   push:
@@ -9,19 +9,14 @@ permissions:
 
 concurrency:
   group: headroom-compat-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  pr13:
-    name: PR13 / Rust ${{ matrix.rust }} / 820 tests and offline wrapper checks
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        rust: ["1.89.0", "1.100.1"]
+  bc046:
+    name: Strict runtime calibration only
     if: >-
-      github.event.before == '71b7b9a2cf0a25c612db21c78d5e6a210124459f' &&
-      github.event.head_commit.message == 'ci: check wrap and integration 45b813ca 0149b49c 71b7b9a2 f7607980'
+      github.event.before == '5032070f8fc7067e52b335c91830e1c0703bc12a' &&
+      github.event.head_commit.message == 'ci: calibrate strict 30 inputs 45b813ca 5032070f 3e12c670'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -29,14 +24,13 @@ jobs:
         github.event.forced == false && github.run_attempt == '1' &&
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
-      TEST_RUST: ${{ matrix.rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     defaults:
       run:
         shell: bash
     steps:
-      - name: Require the exact one-shot job shape
+      - name: Require exact trial shape
         run: |
           set -euo pipefail
           test "$APPROVED_SHAPE" = true
@@ -50,6 +44,8 @@ jobs:
           test "$RUNNER_ARCH" = X64
           test "$ImageOS" = ubuntu24
           test "$ImageVersion" = 20261129.29.1
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,2265 +53,473 @@ jobs:
           persist-credentials: false
           set-safe-directory: false
           fetch-depth: 2
-          ref: ${{ github.sha }}
-      - name: Require exactly one workflow-only child; preserve the public product
-        run: |
-          set -euo pipefail
-          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
-          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
-          test "$RUNNER_TEMP" = /home/runner/work/_temp
-          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
-          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
-          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=71b7b9a2cf0a25c612db21c78d5e6a210124459f
-          workflow=.github/workflows/headroom-compat-ci.yml
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 6bc69eb580553468fd8b6aac67cb0065c4afe855
-          test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
-          test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: check wrap and integration 45b813ca 0149b49c 71b7b9a2 f7607980'
-          test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 32075737b0136b46cf138a57f3d3df9221e4ed4b
-          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 519d64009eb99a79bd6f3e5a19965b7b097cb00729e56d51d5e487d45446163b
-          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
-          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
-          test -z "$(git status --porcelain --untracked-files=all)"
-          sha256sum "$workflow"
-      - name: Reviewed product diff 1 of 3 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH1'
-          diff --git a/Cargo.lock b/Cargo.lock
-          index ccd098881da805875665a4d2598860bb660179c1..3ff85029d4b380ab4831a6b9e67d3c7e18e68fd8 100644
-          --- a/Cargo.lock
-          +++ b/Cargo.lock
-          @@ -224,6 +224,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
-           checksum = "375989decec1a0fa424442bed520fa12ede43a48475ce8c7417d2c69b32b5f6b"
-           dependencies = [
-            "find-msvc-tools",
-          + "jobserver",
-          + "libc",
-            "shlex",
-           ]
-          =ctx=
-          @@ -689,6 +691,7 @@ dependencies = [
-            "tower",
-            "url",
-            "webpki-roots 1.0.11",
-          + "zstd",
-           ]
-          =ctx=
-           [[package]]
-          @@ -1047,6 +1050,16 @@ version = "1.0.18"
-           source = "registry+https://github.com/rust-lang/crates.io-index"
-           checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-          =ctx=
-          +[[package]]
-          +name = "jobserver"
-          +version = "0.1.35"
-          +source = "registry+https://github.com/rust-lang/crates.io-index"
-          +checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-          +dependencies = [
-          + "getrandom 0.4.3",
-          + "libc",
-          +]
-          +
-           [[package]]
-           name = "js-sys"
-           version = "0.3.107"
-          @@ -2390,3 +2403,31 @@ dependencies = [
-            "log",
-            "simd-adler32",
-           ]
-          +
-          +[[package]]
-          +name = "zstd"
-          +version = "0.13.6"
-          +source = "registry+https://github.com/rust-lang/crates.io-index"
-          +checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
-          +dependencies = [
-          + "zstd-safe",
-          +]
-          +
-          +[[package]]
-          +name = "zstd-safe"
-          +version = "7.4.2"
-          +source = "registry+https://github.com/rust-lang/crates.io-index"
-          +checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
-          +dependencies = [
-          + "zstd-sys",
-          +]
-          +
-          +[[package]]
-          +name = "zstd-sys"
-          +version = "2.2.0+zstd.1.6.0"
-          +source = "registry+https://github.com/rust-lang/crates.io-index"
-          +checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
-          +dependencies = [
-          + "cc",
-          + "pkg-config",
-          +]
-          diff --git a/README.md b/README.md
-          index 89885a1ea4972b9b1241d8f022fd954c53f48ee6..3d6ce577df950110fc4f2a53fd35924a965a3c57 100644
-          --- a/README.md
-          +++ b/README.md
-          @@ -342,6 +342,53 @@ Client wiring (same as Python headroom):
-               export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
-               export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
-          =ctx=
-          +### Run an agent through the proxy
-          +
-          +Start `headroom proxy` in one terminal. In another, choose a command for
-          +your login method. The overrides apply to the child process only.
-          +
-          +    headroom wrap grok                  # xAI API key or Grok login
-          +    headroom wrap codex                 # OpenAI API key
-          +    headroom wrap codex --chatgpt       # ChatGPT login over HTTP
-          +    headroom wrap agy                   # explicit OpenAI gateway only
-          +
-          +Use `--port 9000` to select another local listener and `--` to separate
-          +agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
-          +
-          +Grok, Codex and agy launches check the selected loopback listener with a
-          +credential-free `HEAD /health`. Use a trusted, updated local listener; this
-          +check detects configuration mismatches, not the identity of a local process.
-          +These wrappers cannot provide a separate `X-Headroom-Token` and do not
-          +support proxies requiring `HEADROOM_PROXY_TOKEN`. For those proxies use a
-          +client that can send the local token separately from provider authorization.
-          +Never use a proxy token as a provider API key.
-          +
-          +Codex uses a temporary HTTP provider. Run it through the wrapper directly.
-          +For Codex, `--print-env` only exports the legacy API base URL and cannot
-          +supply provider options. It is incompatible with `--chatgpt`.
-          +
-          +Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
-          +(`/grok/v1`). Codex with `--chatgpt` uses the ChatGPT Codex backend
-          +(`/chatgpt`). These HTTP routes have fixed destinations for model
-          +lookups and other auxiliary requests, too. They ignore `--openai-api-url` and
-          +`X-Headroom-Base-URL`. On eligible Responses requests, the proxy
-          +decodes a single zstd body before processing tool outputs. The body limit
-          +applies to both representations. A bypassed, signed or digest-bound body
-          +stays opaque. The three fixed agent routes reject other content codings
-          +except identity with HTTP 415; ordinary proxy routes still relay other
-          +codings unchanged. Grok's Chat Completions fallback is not compressed.
-          +Use the regular proxy, not a fixed-origin listener. Agent-specific routes
-          +do not support WebSocket upgrades or project prefixes.
-          +
-          +For Antigravity CLI, explicitly set `AGY_LLM_GATEWAY_URL=https://api.openai.com/v1`
-          +with its matching `AGY_LLM_GATEWAY_API_KEY` and `AGY_LLM_GATEWAY_MODELS`
-          +(comma-separated model IDs). Do not repurpose credentials from other gateways.
-          +The wrapper checks the listener even for `--print-env`. The dedicated
-          +`/agy/v1` route accepts only Chat Completions and model listing on the
-          +OpenAI upstream. Custom gateways and base URL overrides are unsupported.
-          +The wrapper uses the [OpenAI Chat Completions gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
-          +It does not use Google OAuth or the native Gemini protocol.
-          +
-           ## Tests
-          =ctx=
-               cargo test --workspace --locked # full unit + integration suite
-          diff --git a/crates/headroom-cli/src/main.rs b/crates/headroom-cli/src/main.rs
-          index 3b69950b6ff0a01928b7d8e1011db5945e31d7f2..c91f09cdfc1f134cb258c774d2d319be435b1616 100644
-          --- a/crates/headroom-cli/src/main.rs
-          +++ b/crates/headroom-cli/src/main.rs
-          @@ -172,7 +172,7 @@ enum Commands {
-               },
-               /// Wrap a CLI tool to run through the proxy.
-               Wrap {
-          -        /// Tool to wrap (claude, codex, ...).
-          +        /// Tool to wrap (claude, codex, grok, agy, ...).
-                   tool: String,
-                   /// Proxy port.
-                   #[arg(short, long, default_value_t = 8787)]
-          @@ -183,6 +183,9 @@ enum Commands {
-                   /// Enable the Claude 1M-context beta (claude only).
-                   #[arg(long = "1m")]
-                   one_m: bool,
-          +        /// Use Codex with ChatGPT login instead of the OpenAI API.
-          +        #[arg(long, conflicts_with = "print_env")]
-          +        chatgpt: bool,
-                   /// Args passed to the tool.
-                   args: Vec<String>,
-               },
-          @@ -524,8 +527,8 @@ async fn main() -> Result<()> {
-                   Commands::Perf { hours, format } => headroom_cli::perf::run(hours, format),
-                   Commands::Inspect { last, json } => headroom_cli::inspect::run(last, json),
-                   Commands::AuditReads { path, json } => headroom_cli::audit_reads::run(path, json),
-          -        Commands::Wrap { tool, port, print_env, one_m, args } => {
-          -            headroom_cli::wrap::wrap(&tool, port, &args, print_env, one_m)
-          +        Commands::Wrap { tool, port, print_env, one_m, chatgpt, args } => {
-          +            headroom_cli::wrap::wrap_with_auth(&tool, port, &args, print_env, one_m, chatgpt)
-                   }
-                   Commands::Unwrap { tool } => headroom_cli::wrap::unwrap(&tool),
-                   Commands::Install { cmd } => match cmd {
-          diff --git a/crates/headroom-cli/src/wrap.rs b/crates/headroom-cli/src/wrap.rs
-          index a1c57390dd91688b91c75672e0e6ba165ba22c77..431170e1c22adea5e2320931047465d429a27e7b 100644
-          --- a/crates/headroom-cli/src/wrap.rs
-          +++ b/crates/headroom-cli/src/wrap.rs
-          @@ -1,16 +1,7 @@
-           //! wrap / unwrap — launch a CLI tool through the proxy.
-          -//!
-          -//! `headroom wrap claude` execs the tool with ANTHROPIC_BASE_URL /
-          -//! OPENAI_BASE_URL pointed at the proxy. `unwrap` prints the unset lines.
-          =ctx=
-           use anyhow::Result;
-          =ctx=
-          -/// Tools whose API base env vars we know.
-          -const KNOWN_TOOLS: &[(&str, &str, &str)] = &[
-          -    ("claude", "ANTHROPIC_BASE_URL", "http://127.0.0.1:{port}"),
-          -    ("codex", "OPENAI_BASE_URL", "http://127.0.0.1:{port}/v1"),
-          -];
-          -
-           /// Claude 1M-context beta gate (opt-in via `headroom wrap claude --1m`).
-           const CLAUDE_1M_BETA: &str = "context-1m-2025-08-07";
-          =ctx=
-          @@ -23,14 +14,18 @@ const CLAUDE_1M_BETA: &str = "context-1m-2025-08-07";
-           ///   name unless already set, so the proxy can group sessions per project.
-           pub fn wrap_envs(tool: &str, port: u16, one_m: bool) -> Vec<(String, String)> {
-               let tool_l = tool.to_lowercase();
-          -    let mut envs: Vec<(String, String)> = match KNOWN_TOOLS.iter().find(|(n, _, _)| *n == tool_l) {
-          -        Some((_, key, template)) => {
-          -            vec![(key.to_string(), template.replace("{port}", &port.to_string()))]
-          -        }
-          -        None => vec![(
-          -            "ANTHROPIC_BASE_URL".to_string(),
-          -            format!("http://127.0.0.1:{port}"),
-          -        )],
-          +    let base = format!("http://127.0.0.1:{port}");
-          +    let mut envs = match tool_l.as_str() {
-          +        "codex" => vec![("OPENAI_BASE_URL".to_string(), format!("{base}/v1"))],
-          +        "grok" => vec![
-          +            ("GROK_XAI_API_BASE_URL".to_string(), format!("{base}/xai/v1")),
-          +            ("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), format!("{base}/grok/v1")),
-          +        ],
-          +        "agy" => vec![
-          +            ("AGY_LLM_GATEWAY_URL".to_string(), format!("{base}/agy/v1")),
-          +            ("AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(), "openai".to_string()),
-          +        ],
-          +        _ => vec![("ANTHROPIC_BASE_URL".to_string(), base)],
-               };
-               if one_m && tool_l == "claude" {
-                   envs.push(("ANTHROPIC_BETAS".to_string(), CLAUDE_1M_BETA.to_string()));
-          @@ -66,9 +61,108 @@ fn shell_quote(value: &str) -> String {
-               format!("'{}'", value.replace('\'', "'\\''"))
-           }
-          =ctx=
-          +fn codex_args(port: u16, chatgpt: bool, args: &[String]) -> Vec<String> {
-          +    let path = if chatgpt { "chatgpt" } else { "v1" };
-          +    let mut overrides = vec![
-          +        "-c".into(),
-          +        r#"model_provider="headroom""#.into(),
-          +        "-c".into(),
-          +        format!(
-          +            r#"model_providers.headroom={{name="Headroom",base_url="http://127.0.0.1:{port}/{path}",wire_api="responses",requires_openai_auth=true,supports_websockets=false}}"#
-          +        ),
-          +    ];
-          +    overrides.extend_from_slice(args);
-          +    overrides
-          +}
-          +
-          +fn check_gateway(existing: Option<&str>) -> Result<()> {
-          +    anyhow::ensure!(
-          +        matches!(existing, Some("https://api.openai.com/v1" | "https://api.openai.com/v1/")),
-          +        "agy requires explicit AGY_LLM_GATEWAY_URL=https://api.openai.com/v1; other gateways are not supported"
-          +    );
-          +    Ok(())
-          +}
-          +
-          +// Preserve the synchronous wrapper API even when called inside the CLI's Tokio runtime.
-          +// Never send a credential during discovery, follow a redirect, or use a system proxy.
-          +fn check_listener(port: u16, agy: bool) -> Result<()> {
-          +    std::thread::Builder::new()
-          +        .spawn(move || -> Result<()> {
-          +            tokio::runtime::Builder::new_current_thread()
-          +                .enable_all()
-          +                .build()?
-          +                .block_on(async {
-          +                    let response = reqwest::Client::builder()
-          +                        .no_proxy()
-          +                        .redirect(reqwest::redirect::Policy::none())
-          +                        .timeout(std::time::Duration::from_secs(3))
-          +                        .build()?
-          +                        .head(format!("http://127.0.0.1:{port}/health"))
-          +                        .send()
-          +                        .await?;
-          +                    let routes = response.headers().get("x-headroom-wrap").and_then(|h| h.to_str().ok());
-          +                    anyhow::ensure!(
-          +                        response.status() == reqwest::StatusCode::OK
-          +                            && response.headers().get_all("x-headroom-wrap").iter().count() == 1
-          +                            && (routes == Some("agents-openai-v1")
-          +                                || (!agy && routes == Some("agents-v1"))),
-          +                        "requires an updated Headroom listener without proxy authentication; agy also requires the OpenAI upstream"
-          +                    );
-          +                    Ok(())
-          +                })
-          +        })?
-          +        .join()
-          +        .map_err(|_| anyhow::anyhow!("Headroom listener check failed"))?
-          +}
-          +
-           /// Print (or exec) the wrapped environment for a tool.
-           pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool) -> Result<()> {
-          -    let envs = wrap_envs(tool, port, one_m);
-          +    wrap_with_auth(tool, port, args, print_env, one_m, false)
-          +}
-          +
-          +pub fn wrap_with_auth(
-          +    tool: &str,
-          +    port: u16,
-          +    args: &[String],
-          +    print_env: bool,
-          +    one_m: bool,
-          +    chatgpt: bool,
-          +) -> Result<()> {
-          +    let mut envs = wrap_envs(tool, port, one_m);
-          +    if chatgpt {
-          +        anyhow::ensure!(tool.eq_ignore_ascii_case("codex"), "--chatgpt requires codex");
-          +        anyhow::ensure!(!print_env, "--chatgpt requires command-line options");
-          +        envs.retain(|(key, _)| key != "OPENAI_BASE_URL");
-          +    }
-          +    let overrides;
-          +    let args = if tool.eq_ignore_ascii_case("codex") && !print_env {
-          +        overrides = codex_args(port, chatgpt, args);
-          +        &overrides
-          +    } else {
-          +        args
-          +    };
-          +    let agy = tool.eq_ignore_ascii_case("agy");
-          +    if agy {
-          +        check_gateway(std::env::var("AGY_LLM_GATEWAY_URL").ok().as_deref())?;
-          +        if !print_env {
-          +            for key in ["AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_MODELS"] {
-          +                anyhow::ensure!(
-          +                    std::env::var(key).is_ok_and(|v| !v.trim().is_empty()),
-          +                    "set {key} for the OpenAI gateway before running agy"
-          +                );
-          +            }
-          +        }
-          +    }
-          +    let agent = agy || tool.eq_ignore_ascii_case("codex") || tool.eq_ignore_ascii_case("grok");
-          +    if agent {
-          +        anyhow::ensure!(
-          +            std::env::var_os("HEADROOM_PROXY_TOKEN").is_none_or(|v| v.is_empty()),
-          +            "these wrappers do not support HEADROOM_PROXY_TOKEN; use a client with a separate X-Headroom-Token header"
-          +        );
-          +        if !print_env || agy {
-          +            check_listener(port, agy)?;
-          +        }
-          +    }
-               if print_env {
-                   for (k, v) in &envs {
-                       println!("export {k}={}", shell_quote(v));
-          @@ -77,6 +171,12 @@ pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool
-               }
-               let program = which_or_fail(tool)?;
-               let mut cmd = build_command(&program, args, &envs);
-          +    if agent {
-          +        cmd.env_remove("HEADROOM_PROXY_TOKEN");
-          +    }
-          +    if chatgpt {
-          +        cmd.env_remove("OPENAI_BASE_URL");
-          +    }
-               #[cfg(unix)]
-               {
-                   use std::os::unix::process::CommandExt;
-          @@ -91,7 +191,15 @@ pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool
-           }
-          =ctx=
-           /// Remove proxy env overrides (prints the unset lines).
-          -pub fn unwrap(_tool: &str) -> Result<()> {
-          +pub fn unwrap(tool: &str) -> Result<()> {
-          +    if tool.eq_ignore_ascii_case("grok") || tool.eq_ignore_ascii_case("agy") {
-          +        for (key, _) in wrap_envs(tool, 0, false) {
-          +            if key != "HEADROOM_PROJECT" {
-          FN_PATCH1
-      - name: Reviewed product diff 2 of 3 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH2'
-          +                println!("unset {key}");
-          +            }
-          +        }
-          +        return Ok(());
-          +    }
-               println!("unset ANTHROPIC_BASE_URL");
-               println!("unset OPENAI_BASE_URL");
-               println!("unset ANTHROPIC_BETAS");
-          @@ -205,6 +313,69 @@ mod tests {
-                   );
-               }
-          =ctx=
-          +    #[test]
-          +    fn grok_routes_api_keys_and_login_separately() {
-          +        let envs = wrap_envs("Grok", 9090, false);
-          +        assert!(envs.contains(&("GROK_XAI_API_BASE_URL".into(), "http://127.0.0.1:9090/xai/v1".into())));
-          +        assert!(envs.contains(&("GROK_CLI_CHAT_PROXY_BASE_URL".into(), "http://127.0.0.1:9090/grok/v1".into())));
-          +    }
-          +
-          +    #[test]
-          +    fn agy_selects_openai_without_exporting_credentials() {
-          +        let envs = wrap_envs("agy", 9090, false);
-          +        assert!(envs.contains(&("AGY_LLM_GATEWAY_URL".into(), "http://127.0.0.1:9090/agy/v1".into())));
-          +        assert!(envs.contains(&("AGY_LLM_GATEWAY_WIRE_PROTOCOL".into(), "openai".into())));
-          +        assert!(!envs.iter().any(|(key, _)| key.contains("KEY")));
-          +        assert!(check_gateway(None).is_err());
-          +        assert!(check_gateway(Some("")).is_err());
-          +        assert!(check_gateway(Some("https://other.example/v1")).is_err());
-          +        assert!(check_gateway(Some("https://api.openai.com/v1/")).is_ok());
-          +        assert!(check_gateway(Some("https://api.openai.com/v1")).is_ok());
-          +        assert!(check_gateway(Some("http://127.0.0.1:9090/v1")).is_err());
-          +    }
-          +
-          +    #[tokio::test]
-          +    async fn wrap_listener_probe_checks_the_selected_route_without_credentials() {
-          +        use std::io::{BufRead, BufReader, Write};
-          +        for (status, routes, agy, ok) in [
-          +            ("200 OK", "agents-openai-v1", true, true),
-          +            ("200 OK", "agents-v1", true, false),
-          +            ("200 OK", "agents-v1", false, true),
-          +            ("200 OK", "", false, false),
-          +            ("401 Unauthorized", "agents-v1", false, false),
-          +            ("200 OK", "agents-v1\r\nx-headroom-wrap: agents-v1", false, false),
-          +        ] {
-          +            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-          +            let port = listener.local_addr().unwrap().port();
-          +            let server = std::thread::spawn(move || {
-          +                let (mut stream, _) = listener.accept().unwrap();
-          +                let reader = BufReader::new(&stream);
-          +                let mut lines = reader.lines().map(std::io::Result::unwrap);
-          +                assert_eq!(lines.next().unwrap(), "HEAD /health HTTP/1.1");
-          +                for line in lines.take_while(|line| !line.is_empty()) {
-          +                    let name = line.split_once(':').unwrap().0.to_ascii_lowercase();
-          +                    assert!(!matches!(name.as_str(), "authorization" | "x-headroom-token"));
-          +                }
-          +                write!(stream, "HTTP/1.1 {status}\r\nx-headroom-wrap: {routes}\r\nContent-Length: 0\r\n\r\n").unwrap();
-          +            });
-          +            assert_eq!(check_listener(port, agy).is_ok(), ok);
-          +            server.join().unwrap();
-          +        }
-          +    }
-          +
-          +    #[test]
-          +    fn chatgpt_uses_http_provider_and_preserves_user_arguments() {
-          +        assert!(codex_args(9090, false, &[])[3].contains("http://127.0.0.1:9090/v1"));
-          +        let args = codex_args(9090, true, &["exec".into(), "hello".into()]);
-          +        assert_eq!(&args[..3], &["-c", r#"model_provider="headroom""#, "-c"]);
-          +        assert!(args[3].contains("http://127.0.0.1:9090/chatgpt"));
-          +        assert!(args[3].contains("requires_openai_auth=true"));
-          +        assert!(args[3].contains("supports_websockets=false"));
-          +        assert_eq!(&args[4..], &["exec", "hello"]);
-          +        assert!(wrap_with_auth("grok", 9090, &[], false, false, true).is_err());
-          +        assert!(wrap_with_auth("codex", 9090, &[], true, false, true).is_err());
-          +    }
-          +
-               #[test]
-               fn env_generation_respects_case_and_ports() {
-                   let envs = wrap_envs("CLAUDE", 99, false);
-          diff --git a/crates/headroom-proxy/Cargo.toml b/crates/headroom-proxy/Cargo.toml
-          index e3143ca65ab507b807ff0550e6f31165f0089232..48b758d0d76e1e3de40bc9232822149352478710 100644
-          --- a/crates/headroom-proxy/Cargo.toml
-          +++ b/crates/headroom-proxy/Cargo.toml
-          @@ -31,6 +31,7 @@ percent-encoding = "2.3"
-           rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-           webpki-roots = "1.0.11"
-           subtle = "2.6.1"
-          +zstd = { version = "0.13", default-features = false }
-          =ctx=
-           [dev-dependencies]
-           tower = { version = "0.5", features = ["util"] }
-          diff --git a/crates/headroom-proxy/src/server.rs b/crates/headroom-proxy/src/server.rs
-          index 04425936888d55f404ba775caaebea2f540d7fd9..1ea3a287dbe22dbcf149cbacf574d613b780ae7c 100644
-          --- a/crates/headroom-proxy/src/server.rs
-          +++ b/crates/headroom-proxy/src/server.rs
-          @@ -127,6 +127,7 @@ impl ProxyState {
-                           "https://api.openai.com".into(),
-                       )
-                       .expect("fallback upstream")
-          +            .into_fallback()
-                   });
-                   let store = match store {
-                       Some(shared) => match Arc::try_unwrap(shared) {
-          @@ -181,7 +182,7 @@ pub fn build_router_with_body_limits(
-               let control_routes = Router::new()
-                   .route("/livez", get(livez))
-                   .route("/readyz", get(readyz))
-          -        .route("/health", get(livez))
-          +        .route("/health", get(livez).head(wrap_probe))
-                   .route("/favicon.ico", get(favicon))
-                   .route("/stats", get(stats))
-                   .route("/metrics", get(metrics_endpoint))
-          @@ -190,7 +191,15 @@ pub fn build_router_with_body_limits(
-                   .route("/v1/retrieve/{hash}", get(retrieve_get))
-                   .layer(DefaultBodyLimit::max(control_max_body_bytes));
-          =ctx=
-          +    // Both AGY entry points must pass the same request-time check. Unknown
-          +    // paths are refused in passthrough_inner, before any other dispatch.
-          +    let agy = Router::new()
-          +        .route("/agy/v1/chat/completions", post(openai_handler))
-          +        .route("/agy/v1/models", get(agy_models))
-          +        .route_layer(middleware::from_fn_with_state(state.clone(), agy_guard));
-          +
-               Router::new()
-          +        .merge(agy)
-                   .route("/v1/compress", post(compress_endpoint))
-                   .route("/v1/messages", post(anthropic_handler))
-                   .route("/anthropic/v1/messages", post(anthropic_handler))
-          @@ -213,6 +222,9 @@ pub fn build_router_with_body_limits(
-                       post(responses_handler).get(websocket::upgrade),
-                   )
-                   .route("/responses", post(responses_handler))
-          +        .route("/xai/v1/responses", post(responses_handler))
-          +        .route("/grok/v1/responses", post(responses_handler))
-          +        .route("/chatgpt/responses", post(responses_handler))
-                   .route("/p/{project}/v1/messages", post(anthropic_project_handler))
-                   .route(
-                       "/p/{project}/anthropic/v1/messages",
-          @@ -256,6 +268,7 @@ pub fn build_router_with_body_limits(
-                   )))
-                   .layer(axum::Extension(bedrock_messages::Bridge::from_env()))
-                   .layer(middleware::from_fn(security_middleware))
-          +        .layer(axum::Extension(AgentRoutes { max_body_bytes }))
-                   .with_state(state)
-           }
-          =ctx=
-          @@ -263,6 +276,49 @@ async fn favicon() -> StatusCode {
-               StatusCode::NO_CONTENT
-           }
-          =ctx=
-          +#[derive(Clone, Copy)]
-          +struct AgentRoutes {
-          +    max_body_bytes: usize,
-          +}
-          +
-          +fn agy_upstream(state: &ProxyState) -> bool {
-          +    state.upstream.allows_openai_gateway()
-          +}
-          +
-          +async fn wrap_probe(State(state): State<SharedState>) -> Response {
-          +    let routes = if agy_upstream(&state) {
-          +        "agents-openai-v1"
-          +    } else {
-          +        "agents-v1"
-          +    };
-          +    let mut response = livez(State(state)).await;
-          +    if configured_proxy_token().is_none() {
-          +        response
-          +            .headers_mut()
-          +            .insert("x-headroom-wrap", HeaderValue::from_static(routes));
-          +    }
-          +    response
-          +}
-          +
-          +fn agy_headers_allowed(headers: &HeaderMap) -> bool {
-          +    !["x-headroom-base-url", "x-bedrock-gateway-token", "x-headroom-bedrock", "upgrade"]
-          +        .iter()
-          +        .any(|name| headers.contains_key(*name))
-          +}
-          +
-          +async fn agy_guard(State(state): State<SharedState>, req: Request, next: Next) -> Response {
-          +    if !agy_upstream(&state) || !agy_headers_allowed(req.headers()) {
-          +        return error_response(StatusCode::BAD_REQUEST, "agy requires the OpenAI upstream");
-          +    }
-          +    next.run(req).await
-          +}
-          +
-          +// Never send model discovery through the generic dispatcher's provider selection.
-          +async fn agy_models(State(state): State<SharedState>, req: Request) -> Response {
-          +    let path = provider_path("/v1/models", req.uri());
-          +    forward_passthrough(state, req, Api::OpenAi, &path, None).await
-          +}
-          +
-           // A fixed listener may override the environment without mutating it. Only
-           // the SHA-256 verifier lives in the router, never the command-line bytes.
-           #[derive(Clone, Copy)]
-          @@ -319,6 +375,13 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
-                       if proxy_bearer(headers, &token)
-                           || (explicit.is_some() && ambient.is_some_and(|k| proxy_bearer(headers, &k)))
-                       {
-          +                // Only the new HTTP agent prefixes need a separate provider
-          +                // credential. Existing routes still consume a local bearer here.
-          +                if req.extensions().get::<AgentRoutes>().is_some()
-          +                    && matches!(path.split('/').nth(1), Some("xai" | "grok" | "chatgpt" | "agy"))
-          +                {
-          +                    return error_response(StatusCode::UNAUTHORIZED, "separate proxy token required");
-          +                }
-                           req.headers_mut().remove("authorization");
-                       }
-                   }
-          @@ -749,17 +812,23 @@ async fn openai_project_handler(
-           async fn responses_handler(
-               State(state): State<SharedState>,
-               axum::Extension(native): axum::Extension<Native>,
-          +    axum::Extension(routes): axum::Extension<AgentRoutes>,
-               uri: Uri,
-               headers: HeaderMap,
-               body: axum::body::Bytes,
-           ) -> Response {
-          +    let path = match uri.path() {
-          +        "/xai/v1/responses" | "/grok/v1/responses" | "/chatgpt/responses" => uri.path(),
-          +        _ => "/v1/responses",
-          +    };
-               handle_responses_request(
-                   state,
-                   native,
-                   headers,
-                   body,
-          -        &provider_path("/v1/responses", &uri),
-          +        &provider_path(path, &uri),
-                   None,
-          +        routes.max_body_bytes,
-               )
-               .await
-           }
-          @@ -767,6 +836,7 @@ async fn responses_project_handler(
-               State(state): State<SharedState>,
-               axum::Extension(native): axum::Extension<Native>,
-               Path(project): Path<String>,
-          +    axum::Extension(routes): axum::Extension<AgentRoutes>,
-               uri: Uri,
-               headers: HeaderMap,
-               body: axum::body::Bytes,
-          @@ -778,10 +848,22 @@ async fn responses_project_handler(
-                   body,
-                   &provider_path("/v1/responses", &uri),
-                   Some(project),
-          +        routes.max_body_bytes,
-               )
-               .await
-           }
-          =ctx=
-          +fn decode_zstd(body: Bytes, limit: usize) -> std::io::Result<Vec<u8>> {
-          +    use std::io::Read;
-          +    let mut decoder = zstd::Decoder::with_buffer(body.as_ref())?;
-          +    decoder.window_log_max(MAX_BODY_BYTES.ilog2())?;
-          +    let mut decoded = Vec::new();
-          +    decoder
-          +        .take((limit as u64).saturating_add(1))
-          +        .read_to_end(&mut decoded)?;
-          +    Ok(decoded)
-          +}
-          +
-           fn now_ms() -> i64 {
-               std::time::SystemTime::now()
-                   .duration_since(std::time::UNIX_EPOCH)
-          @@ -970,8 +1052,11 @@ fn native_wire_enabled() -> bool {
-          =ctx=
-           // Never alter a body that the client compressed, signed or checksummed.
-           fn immutable_body(headers: &HeaderMap) -> bool {
-          +    headers.contains_key("content-encoding") || integrity_bound(headers)
-          +}
-          +
-          +fn integrity_bound(headers: &HeaderMap) -> bool {
-               [
-          -        "content-encoding",
-                   "content-md5",
-                   "content-digest",
-                   "digest",
-          @@ -1005,10 +1090,11 @@ fn responses_config(state: &SharedState, parsed: &Value) -> RequestCompressConfi
-           async fn handle_responses_request(
-               state: SharedState,
-               native: Native,
-          -    headers: HeaderMap,
-          +    mut headers: HeaderMap,
-               body: axum::body::Bytes,
-               path: &str,
-               path_project: Option<String>,
-          +    limit: usize,
-           ) -> Response {
-               state.requests_total.fetch_add(1, Ordering::Relaxed);
-               state
-          @@ -1020,13 +1106,49 @@ async fn handle_responses_request(
-                   .and_then(|v| v.to_str().ok())
-                   .map(sanitize_project)
-                   .or(path_project);
-          -    let base_override = match base_override_from_headers(&headers).await {
-          -        Ok(v) => v,
-          -        Err(resp) => return *resp,
-          +    let agent = ValidatedUpstreamBaseUrl::agent_route(path);
-          +    let fixed_agent = agent.is_some();
-          +    let (base_override, path) = match agent {
-          +        Some((base, rest)) => (Some(base), rest),
-          +        None => match base_override_from_headers(&headers).await {
-          +            Ok(v) => (v, path),
-          +            Err(resp) => return *resp,
-          +        },
-               };
-          -    if bypass(&headers) || immutable_body(&headers) {
-          +    if bypass(&headers) || integrity_bound(&headers) {
-                   return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
-               }
-          +    // Only a single zstd coding may be decoded. Preserve the existing
-          +    // transparent handling of other codings on the ordinary proxy.
-          +    let mut encodings = headers.get_all("content-encoding").iter();
-          +    let body = match (encodings.next(), encodings.next()) {
-          +        (None, _) => body,
-          +        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"zstd") => {
-          +            let decoded = match tokio::task::spawn_blocking(move || decode_zstd(body, limit)).await {
-          +                Ok(Ok(decoded)) if decoded.len() <= limit => decoded,
-          +                Ok(Ok(_)) => {
-          +                    return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large")
-          +                }
-          +                Ok(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "invalid zstd body"),
-          +                Err(_) => {
-          +                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "decoder failed")
-          +                }
-          +            };
-          +            // Decoded bytes may still take a raw path, e.g. non-JSON input.
-          +            headers.remove("content-encoding");
-          +            Bytes::from(decoded)
-          +        }
-          +        (Some(v), None) if fixed_agent && v.as_bytes().eq_ignore_ascii_case(b"identity") => body,
-          +        _ if !fixed_agent => {
-          +            return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
-          +        }
-          +        _ => {
-          +            return error_response(
-          +                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-          +                "unsupported content encoding",
-          +            )
-          +        }
-          +    };
-               let Some(mut parsed) = parse_provider_body(&body) else {
-                   return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
-               };
-          @@ -1302,6 +1424,20 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
-           }
-          =ctx=
-           async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
-          FN_PATCH2
-      - name: Reviewed product diff 3 of 3 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH3'
-          +    // No fallback for the gateway, including project-prefixed requests.
-          +    if path_query.split(['/', '?']).nth(1) == Some("agy") {
-          +        return error_response(StatusCode::NOT_FOUND, "unknown agy route");
-          +    }
-          +    // Handle auxiliary HTTP calls on the same origin as their Responses
-          +    // endpoint, before any WS upgrade or dynamic provider selection.
-          +    if let Some((base, rest)) = ValidatedUpstreamBaseUrl::agent_route(&path_query) {
-          +        if req.headers().contains_key("upgrade")
-          +            || req.uri().path().starts_with("/p/")
-          +        {
-          +            return error_response(StatusCode::BAD_REQUEST, "unsupported agent route");
-          +        }
-          +        return forward_passthrough(state, req, Api::OpenAi, rest, Some(base)).await;
-          +    }
-               if req
-                   .headers()
-                   .get("upgrade")
-          @@ -1323,11 +1459,21 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
-               } else {
-                   select_api(&path_query)
-               };
-          -    let method = req.method().clone();
-               let base_override = match base_override_from_headers(req.headers()).await {
-                   Ok(v) => v,
-                   Err(resp) => return *resp,
-               };
-          +    forward_passthrough(state, req, api, &path_query, base_override).await
-          +}
-          +
-          +async fn forward_passthrough(
-          +    state: SharedState,
-          +    req: Request,
-          +    api: Api,
-          +    path: &str,
-          +    base_override: Option<ValidatedUpstreamBaseUrl>,
-          +) -> Response {
-          +    let method = req.method().clone();
-               let headers = header_vec(req.headers());
-               // The extractor applies the route's limit and detects LengthLimitError
-               // inside Axum's body error wrappers before selecting the rejection status.
-          @@ -1343,7 +1489,7 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
-                   .forward_with_base(
-                       api,
-                       method,
-          -            &path_query,
-          +            path,
-                       &headers,
-                       body,
-                       ForwardOptions {
-          @@ -1487,6 +1633,33 @@ pub async fn run(state: SharedState, addr: std::net::SocketAddr) -> std::io::Res
-           mod tests {
-               use super::*;
-          =ctx=
-          +    #[test]
-          +    fn agy_rejects_route_overrides() {
-          +        let mut headers = HeaderMap::new();
-          +        headers.insert("authorization", HeaderValue::from_static("Bearer dummy"));
-          +        assert!(agy_headers_allowed(&headers));
-          +        for name in ["x-headroom-base-url", "x-bedrock-gateway-token", "x-headroom-bedrock", "upgrade"] {
-          +            headers.insert(name, HeaderValue::from_static("dummy"));
-          +            assert!(!agy_headers_allowed(&headers));
-          +            headers.remove(name);
-          +        }
-          +    }
-          +
-          +    #[test]
-          +    fn agy_requires_an_intentional_openai_upstream() {
-          +        for (url, accepted) in [
-          +            ("https://api.openai.com", true),
-          +            ("https://api.openai.com/v1/", true),
-          +            ("https://api.openai.com/v1//", false),
-          +            ("https://api.openai.com/other", false),
-          +            ("https://other.example/v1", false),
-          +        ] {
-          +            let upstream = Upstream::new("https://other.example".into(), url.into()).unwrap();
-          +            assert_eq!(upstream.allows_openai_gateway(), accepted);
-          +            assert!(!upstream.into_fallback().allows_openai_gateway());
-          +        }
-          +    }
-          +
-               #[test]
-               fn model_ids_are_sanitized() {
-                   assert_eq!(sanitize_model_id("claude\nsonnet"), "claudesonnet");
-          diff --git a/crates/headroom-proxy/src/upstream.rs b/crates/headroom-proxy/src/upstream.rs
-          index c529d0f3e4cab10a50af59c82bfb6bda9e2a1ca7..da3d670a844efcc41e0051322782e9e636a95a15 100644
-          --- a/crates/headroom-proxy/src/upstream.rs
-          +++ b/crates/headroom-proxy/src/upstream.rs
-          @@ -32,6 +32,7 @@ pub struct Upstream {
-               client: Client,
-               anthropic_base: String,
-               openai_base: String,
-          +    fallback: bool,
-               max_retries: u32,
-               retry_max_delay_ms: u64,
-           }
-          @@ -46,6 +47,7 @@ impl Upstream {
-                       client,
-                       anthropic_base,
-                       openai_base,
-          +            fallback: false,
-                       max_retries: env_u32("HEADROOM_UPSTREAM_MAX_RETRIES", 2),
-                       retry_max_delay_ms: env_u64("HEADROOM_RETRY_MAX_DELAY_MS", 5000),
-                   })
-          @@ -59,6 +61,20 @@ impl Upstream {
-                   &self.client
-               }
-          =ctx=
-          +    pub(crate) fn into_fallback(mut self) -> Self {
-          +        self.fallback = true;
-          +        self
-          +    }
-          +
-          +    pub(crate) fn allows_openai_gateway(&self) -> bool {
-          +        !self.fallback
-          +            && matches!(
-          +                self.openai_base.as_str(),
-          +                "https://api.openai.com" | "https://api.openai.com/"
-          +                    | "https://api.openai.com/v1" | "https://api.openai.com/v1/"
-          +            )
-          +    }
-          +
-               pub fn openai_base(&self) -> &str {
-                   &self.openai_base
-               }
-          @@ -300,6 +316,20 @@ pub struct ValidatedUpstreamBaseUrl {
-           }
-          =ctx=
-           impl ValidatedUpstreamBaseUrl {
-          +    /// Keep auxiliary requests (models, compact, etc.) on the same host as
-          +    /// responses. Falling back to the default API would leak credentials.
-          +    pub(crate) fn agent_route(path: &str) -> Option<(Self, &str)> {
-          +        let path = path.strip_prefix('/')?;
-          +        let (prefix, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
-          +        let base = match prefix {
-          +            "xai" => "https://api.x.ai",
-          +            "grok" => "https://cli-chat-proxy.grok.com",
-          +            "chatgpt" => "https://chatgpt.com/backend-api/codex",
-          +            _ => return None,
-          +        };
-          +        Some((Self::new(base.into(), None), rest))
-          +    }
-          +
-               fn new(base_url: String, dns_pin: Option<DnsPin>) -> Self {
-                   Self { base_url, dns_pin }
-               }
-          @@ -544,6 +574,32 @@ mod tests {
-                   );
-               }
-          =ctx=
-          +    #[test]
-          +    fn agent_routes_keep_responses_and_auxiliary_requests_on_their_provider() {
-          +        for (path, expected) in [
-          +            ("/chatgpt", "https://chatgpt.com/backend-api/codex/"),
-          +            ("/grok?check=1", "https://cli-chat-proxy.grok.com/?check=1"),
-          +            ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
-          +            ("/xai/v1/api-key", "https://api.x.ai/v1/api-key"),
-          +            (
-          +                "/grok/v1/responses",
-          +                "https://cli-chat-proxy.grok.com/v1/responses",
-          +            ),
-          +            (
-          +                "/chatgpt/responses",
-          +                "https://chatgpt.com/backend-api/codex/responses",
-          +            ),
-          +            (
-          +                "/chatgpt/models?client_version=1",
-          +                "https://chatgpt.com/backend-api/codex/models?client_version=1",
-          +            ),
-          +        ] {
-          +            let (base, rest) = ValidatedUpstreamBaseUrl::agent_route(path).unwrap();
-          +            assert_eq!(join_base_and_path(base.as_str(), rest), expected);
-          +        }
-          +        assert!(ValidatedUpstreamBaseUrl::agent_route("/v1/responses").is_none());
-          +    }
-          +
-               #[test]
-               fn joins_without_duplicate_v1() {
-                   assert_eq!(
-          diff --git a/crates/headroom-proxy/tests/proxy_integration.rs b/crates/headroom-proxy/tests/proxy_integration.rs
-          index 05da4b5d8818db15e7290f1ea7139031195f6891..e9570586b415967e878f225182d77daa60e9115e 100644
-          --- a/crates/headroom-proxy/tests/proxy_integration.rs
-          +++ b/crates/headroom-proxy/tests/proxy_integration.rs
-          @@ -200,6 +200,79 @@ async fn upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1() {
-                   .contains("authorization: bearer keep"));
-           }
-          =ctx=
-          +#[tokio::test]
-          +async fn wrap_local_auth_is_separate_from_provider_authorization() {
-          +    let env = isolated_proxy_env().await;
-          +    env.set_var("HEADROOM_PROXY_TOKEN", "local-dummy");
-          +    let (addr, seen) = spawn_sequence(vec![json_response(); 3]).await;
-          +    let app = build_router(test_state(&format!("http://{addr}")));
-          +    for req in [
-          +        Request::builder().method("HEAD").uri("/health"),
-          +        Request::get("/v1/models").header("authorization", "Bearer provider-dummy"),
-          +        Request::get("/agy/v1/models").header("authorization", "Bearer local-dummy"),
-          +        Request::get("/agy/v1/models")
-          +            .header("x-headroom-token", "local-dummy")
-          +            .header("x-headroom-proxy-token", "local-dummy"),
-          +        Request::get("/v1/models")
-          +            .header("authorization", "Bearer local-dummy")
-          +            .header("x-headroom-token", "wrong"),
-          +    ] {
-          +        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-          +        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-          +        assert!(!res.headers().contains_key("x-headroom-wrap"));
-          +    }
-          +    for value in ["Bearer local-dummy", "Bearer provider-dummy"] {
-          +        let req = Request::get("/v1/models")
-          +            .header("authorization", value)
-          +            .header("x-headroom-token", "local-dummy")
-          +            .body(Body::empty()).unwrap();
-          +        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
-          +    }
-          +    // Ordinary Responses clients can authorize the listener without a
-          +    // provider header. That listener credential must stop at the proxy.
-          +    let legacy = Request::post("/v1/responses")
-          +        .header("authorization", "Bearer local-dummy")
-          +        .body(Body::from("{}"))
-          +        .unwrap();
-          +    assert_eq!(app.oneshot(legacy).await.unwrap().status(), StatusCode::OK);
-          +
-          +    let seen = seen.lock().unwrap();
-          +    assert_eq!(seen.len(), 3);
-          +    assert!(seen[2].starts_with("POST /v1/responses "));
-          +    assert!(!seen[2].to_ascii_lowercase().contains("authorization:"));
-          +    assert!(!seen[2].to_ascii_lowercase().contains("x-headroom-"));
-          +    assert!(seen.iter().all(|r| !r.contains("local-dummy")));
-          +    assert!(!seen[0].to_ascii_lowercase().contains("authorization:"));
-          +    assert!(seen[1].to_ascii_lowercase().contains("authorization: bearer provider-dummy"));
-          +}
-          +
-          +#[tokio::test]
-          +async fn wrap_agy_refuses_a_different_listener_upstream() {
-          +    let _env = isolated_proxy_env().await;
-          +    let (addr, seen) = spawn_sequence(vec![json_response()]).await;
-          +    let app = build_router(test_state(&format!("http://{addr}")));
-          +    let probe = || Request::builder().method("HEAD").uri("/health").body(Body::empty()).unwrap();
-          +    let res = app.clone().oneshot(probe()).await.unwrap();
-          +    assert_eq!(res.headers()["x-headroom-wrap"], "agents-v1");
-          +    for req in [
-          +        Request::post("/agy/v1/chat/completions"),
-          +        Request::get("/agy/v1/models"),
-          +        Request::get("/agy/v1/unsupported"),
-          +        Request::get("/agy?mode=list"),
-          +        Request::get("/p/example/agy/v1/models"),
-          +        Request::post("/p/example/agy/v1/chat/completions"),
-          +    ] {
-          +        let req = req.header("authorization", "Bearer dummy").body(Body::empty()).unwrap();
-          +        let res = app.clone().oneshot(req).await.unwrap();
-          +        assert!(matches!(res.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND));
-          +    }
-          +    assert!(seen.lock().unwrap().is_empty());
-          +    // Local HEAD handler only; no provider request.
-          +    let app = build_router(test_state("https://api.openai.com"));
-          +    let res = app.oneshot(probe()).await.unwrap();
-          +    assert_eq!(res.headers()["x-headroom-wrap"], "agents-openai-v1");
-          +}
-          +
-           #[tokio::test]
-           async fn security_favicon_compress_retrieve_and_stats_endpoints() {
-               let _env = isolated_proxy_env().await;
-          @@ -962,3 +1035,92 @@ async fn release_046_log_context_and_marker_require_a_retrievable_original() {
-                   assert_eq!(stored["original_content"], *log);
-               }
-           }
-          +
-          +#[tokio::test]
-          +async fn zstd_responses_are_decoded_before_transformation_and_forwarding() {
-          +    let _env = isolated_proxy_env().await;
-          +    let (addr, seen) = spawn_sequence(vec![json_response(), json_response()]).await;
-          +    let app = build_router(test_state(&format!("http://{addr}")));
-          +    let input = br#"{"input":[{"type":"web_search_call"},{"type":"message","content":"keep"}]}"#;
-          +    for payload in [&input[..], b"malformed JSON"] {
-          +        let request = Request::post("/v1/responses")
-          +            .header("content-encoding", "ZSTD")
-          +            .header("authorization", "Bearer test")
-          +            .body(Body::from(zstd::encode_all(payload, 1).unwrap()))
-          +            .unwrap();
-          +        assert_eq!(
-          +            app.clone().oneshot(request).await.unwrap().status(),
-          +            StatusCode::OK
-          +        );
-          +    }
-          +    let seen = seen.lock().unwrap();
-          +    for request in seen.iter() {
-          +        let headers = request.split_once("\r\n\r\n").unwrap().0.to_lowercase();
-          +        assert!(!headers.contains("content-encoding"));
-          +        assert!(headers.contains("authorization: bearer test"));
-          +    }
-          +    assert!(seen[1].ends_with("\r\n\r\nmalformed JSON"));
-          +    let body = seen[0].split_once("\r\n\r\n").unwrap().1;
-          +    assert_eq!(
-          +        serde_json::from_str::<serde_json::Value>(body).unwrap(),
-          +        serde_json::json!({"input":[{"type":"message","content":"keep"}]})
-          +    );
-          +}
-          +
-          +#[tokio::test]
-          +async fn responses_reject_oversized_or_corrupt_zstd_before_forwarding() {
-          +    let _env = isolated_proxy_env().await;
-          +    let app = build_router_with_body_limits(test_state("http://127.0.0.1:1"), 64, 128);
-          +    let oversized = zstd::encode_all(&[b'a'; 129][..], 1).unwrap();
-          +    assert!(oversized.len() < 128);
-          +    for path in [
-          +        "/v1/responses",
-          +        "/p/test/v1/codex/responses",
-          +        "/chatgpt/responses",
-          +        "/xai/v1/responses",
-          +        "/grok/v1/responses",
-          +    ] {
-          +        for (data, expected) in [
-          +            (oversized.clone(), StatusCode::PAYLOAD_TOO_LARGE),
-          +            (b"invalid".to_vec(), StatusCode::BAD_REQUEST),
-          +        ] {
-          +            let request = Request::post(path)
-          +                .header("content-encoding", "zstd")
-          +                .body(Body::from(data))
-          +                .unwrap();
-          +            assert_eq!(
-          +                app.clone().oneshot(request).await.unwrap().status(),
-          +                expected,
-          +                "{path}"
-          +            );
-          +        }
-          +    }
-          +}
-          +
-          +#[tokio::test]
-          +async fn responses_zstd_preserves_project_queries_and_integrity_bound_bytes() {
-          +    let _env = isolated_proxy_env().await;
-          +    let (addr, seen) = spawn_sequence(vec![json_response(); 4]).await;
-          +    let app = build_router(test_state(&format!("http://{addr}")));
-          +    let uri = "/p/project/v1/codex/responses?mode=a%2Bb&mode=b";
-          +    for guard in [None, Some("x-headroom-bypass"), Some("content-digest"), Some("signature")] {
-          +        let mut request = Request::post(uri).header("content-encoding", "zstd");
-          +        let payload = if let Some(name) = guard {
-          +            request = request.header(name, "true");
-          +            // Deliberately not a zstd frame: a protected body is opaque.
-          +            b"opaque".to_vec()
-          +        } else {
-          +            zstd::encode_all(&b"non-JSON"[..], 1).unwrap()
-          +        };
-          +        let response = app.clone().oneshot(request.body(Body::from(payload)).unwrap()).await.unwrap();
-          +        assert_eq!(response.status(), StatusCode::OK);
-          +    }
-          +    let seen = seen.lock().unwrap();
-          +    assert_eq!(seen.len(), 4);
-          +    for (index, request) in seen.iter().enumerate() {
-          +        assert!(request.starts_with("POST /v1/responses?mode=a%2Bb&mode=b "));
-          +        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
-          +        assert_eq!(body, if index == 0 { "non-JSON" } else { "opaque" });
-          +        assert_eq!(headers.to_lowercase().contains("content-encoding: zstd"), index != 0);
-          +    }
-          +}
-          FN_PATCH3
-      - name: Isolated 249 node verifier and archive manifest
-        run: |
-          set -euo pipefail
-          : <<'FN_GRAPH'
-          """Audit the locked workspace before compiling; retain the old pilots separately."""
-          from hashlib import sha256
-          from pathlib import Path
-          from types import ModuleType
-          import hashlib, json, re, sys, tomllib
+          ref: 3e12c670b2811ae779a3e4f413f2f8750423af41
+      - name: Authenticate isolated native inputs without execution
+        timeout-minutes: 33
+        env:
+          CALIBRATE: |
+            import contextlib, hashlib, io, json, os, re, resource, shutil, signal, stat, subprocess as sp
+            import sys, tempfile, time
+            from pathlib import Path as P
+            from types import ModuleType
 
-          ROOT = Path.cwd()
-          CI = ROOT/".github/ci"
-          LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          GIT = "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce"
-          HELPER = "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b"
-          phase = "inputs"
+            W = P("/home/runner/work/headroom/headroom")
+            T = P("/home/runner/work/_temp")
+            S,D,C,I,H,O = (T/n for n in ("phase-a","dense-work","strict-core","strict-inputs","headroom-ci","strict-core.jsonl"))
+            B,J = W/"target",T/"strict-sse.jsonl"
+            TOOL = S/"rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+            BIN = TOOL/"bin"
+            SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
+            FLAGS = os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW
+            stage = "identity"
+            diag = ""
+            class Deadline(BaseException):
+                pass
 
-          def check(ok):
-              if not ok:
-                  raise ValueError("invalid evidence")
+            def need(ok):
+                if not ok:
+                    raise ValueError()
 
-          def load(name, pin):
-              file = CI/name
-              check(file.resolve(strict=True)==file)
-              raw = file.read_bytes()
-              check(sha256(raw).hexdigest()==pin)
-              module = ModuleType(name)
-              exec(compile(raw,str(file),"exec"),module.__dict__)
-              return module
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
 
-          def project_and_reverse(old, git, raw, rows):
-              # Cargo's lock for the prior 46-node co-link pilot is independently pinned.
-              # Project only for a byte comparison. Neither projection is used by cargo.
-              chunks = raw.decode().split("[[package]]")
-              selected = [chunks[0]]
-              inverse = [chunks[0]]
-              required = {
-                  "potential_utf": ("serde_core","writeable"),
-                  "tinystr": ("serde_core",),
-                  "zerotrie": ("zerovec",),
-                  "zerovec": ("serde",),
-              }
-              for block,pkg in zip(chunks[1:],rows,strict=True):
-                  n,v,s = pkg["name"],pkg["version"],pkg.get("source")
-                  if s==git.SOURCE or (s==old.REGISTRY and n in old.VENDOR and v==old.VENDOR[n][0]):
-                      # Only one syn version is selected by the pilot.
-                      selected.append(block.replace(' "syn 3.0.9",\n',' "syn",\n'))
-                  if n in required:
-                      check(s==old.REGISTRY and v==old.VENDOR[n][0])
-                      for name in required.pop(n):
-                          line = f' "{name}",\n'
-                          check(block.count(line)==1 and pkg["dependencies"].count(name)==1)
-                          block = block.replace(line,"",1)
-                  inverse.append(block)
-              check(not required and len(selected)==46)
-              before = "[[package]]".join(inverse)
-              check(old.digest(before.encode())=="31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81")
-              selected.insert(2,'\nname = "cjk046-proof"\nversion = "0.0.0"\ndependencies = [\n'
-                                ' "icu_segmenter",\n "idna",\n "regex",\n]\n\n')
-              projection = "[[package]]".join(selected).removesuffix("\n").encode()
-              check(old.digest(projection)==git.GIT_LOCK)
-              line = f'source = "{git.SOURCE}"\n'.encode()
-              check(projection.count(line)==7 and old.digest(projection.replace(line,b""))==git.PILOT_LOCK)
-              print("Five registry edges; projected Git:",git.GIT_LOCK,"path:",git.PILOT_LOCK,flush=True)
-              return inverse
+            def sha(p):
+                need(p.resolve(strict=True)==p and p.is_file())
+                with p.open("rb") as f:
+                    return hashlib.file_digest(f,"sha256").hexdigest()
 
-          PREVIOUS = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
-          DELTA = {
-              "jobserver": [
-                  "0.1.35",
-                  "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-              ],
-              "zstd": [
-                  "0.13.6",
-                  "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
-              ],
-              "zstd-safe": [
-                  "7.4.2",
-                  "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
-              ],
-              "zstd-sys": [
-                  "2.2.0+zstd.1.6.0",
-                  "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
-              ]
-          }
+            def stamp(st,folder=True):
+                need(st.st_uid==os.getuid() and (stat.S_ISDIR(st.st_mode) if folder else
+                     stat.S_ISREG(st.st_mode) and st.st_nlink==1))
+                return st.st_dev,st.st_ino
 
-          def inverse_delta(raw, rows, registry):
-              # Evidence only: reconstruct the exact prior product lock for the historical
-              # ICU subgraph. Never stage this projection as a build or fetch input.
-              chunks = raw.split(b"[[package]]")
-              out, found = [chunks[0]], set()
-              for block, row in zip(chunks[1:], rows, strict=True):
-                  name = row["name"]
-                  if name in DELTA:
-                      check(name not in found and row["source"] == registry)
-                      check([row["version"], row["checksum"]] == DELTA[name])
-                      found.add(name)
-                      continue
-                  if name in ("cc", "headroom-proxy"):
-                      edge = b' "jobserver",\n "libc",\n' if name == "cc" else b' "zstd",\n'
-                      check(block.count(edge) == 1)
-                      block = block.replace(edge,b"",1)
-                  out.append(block)
-              check(found == DELTA.keys() and len(out) == 246)
-              prior = b"[[package]]".join(out).removesuffix(b"\n")
-              check(sha256(prior).hexdigest() == PREVIOUS)
-              return prior, tomllib.loads(prior.decode())["package"]
+            class Owner:
+                def __init__(self):
+                    self.held,self.writer = {},None
+                    self.fds = {p:os.open(p,FLAGS|os.O_DIRECTORY) for p in (W,T)}
+                    need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0)
+                    self.check()
 
-          def registry_receipt(old, rows, work):
-              cache = work/"cargo-home/registry/cache/index.crates.io-1949cf8c6b5b557f"
-              check(cache.is_dir() and cache.resolve(strict=True) == cache)
-              files = {}
-              for package in rows + old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK):
-                  if package.get("source") != old.REGISTRY:
-                      continue
-                  name = package["name"]+"-"+package["version"]+".crate"
-                  check(name == Path(name).name)
-                  check(files.setdefault(name, package["checksum"]) == package["checksum"])
-              check(len(files) == 267 and {p.name for p in cache.iterdir()} == files.keys())
-              for name,digest in files.items():
-                  p = cache/name
-                  check(p.is_file() and p.resolve(strict=True) == p and p.stat().st_nlink == 1)
-                  check(0 < p.stat().st_size <= (64 << 20))
-                  with p.open("rb") as f:
-                      check(hashlib.file_digest(f,"sha256").hexdigest() == digest)
-              print("Verified 267 pinned public registry archives from both locks.",flush=True)
+                def check(self):
+                    for p,fd in self.fds.items():
+                        need(p.resolve(strict=True)==p and stamp(p.lstat())==stamp(os.fstat(fd)))
+                    for p,(fd,mode,d) in self.held.items():
+                        parent = self.fds[p.parent]
+                        st = os.stat(p.name,dir_fd=parent,follow_symlinks=False)
+                        need(stamp(st,d)==stamp(os.fstat(fd),d) and st.st_dev==os.fstat(parent).st_dev)
+                        need(p.resolve(strict=True)==p and stat.S_IMODE(st.st_mode)==mode)
 
-          def lock_audit(old, git, work):
-              raw = old.read(ROOT/"Cargo.lock")
-              check(old.digest(raw)==LOCK)
-              data = tomllib.loads(raw.decode())
-              check(data.keys()=={"version","package"} and data["version"]==4)
-              rows = data["package"]
-              ids = {(r["name"],r["version"],r.get("source")) for r in rows}
-              check(len(ids)==len(rows)==249)
-              check({i for i in ids if i[2] not in (None,old.REGISTRY)}==
-                    {(n,"2.2.0",git.SOURCE) for n in git.TREES})
-              check({n for n,v,s in ids if s is None}==
-                    {"headroom-"+k for k in ("cli","core","store","mcp","proxy")})
-              manifest = tomllib.loads(old.read(ROOT/"Cargo.toml").decode())
-              check(manifest["patch"]=={git.URL:{n:"="+old.VENDOR[n][0] for n in git.PATCHES}})
-              # Reconstruct a separate, byte-identical prior lock, never a fallback for the product.
-              prior_raw,prior_rows = inverse_delta(raw, rows, old.REGISTRY)
-              blocks = project_and_reverse(old,git,prior_raw,prior_rows)
-              previous = "[[package]]".join(b for b in blocks if git.SOURCE not in b)
-              check(previous.count(' "icu_segmenter",\n')==1)
-              previous = previous.replace(' "icu_segmenter",\n',"")
-              previous = re.sub(r'"(icu_collections|icu_locale_core|icu_provider) 2\.4\.0"',r'"\1"',previous)
-              check(old.digest(previous.encode())==old.ROOT_LOCK)
-              prior = work/"prior"
-              old.put(prior/"Cargo.lock",previous.encode())
-              for key in [*old.SOURCES,"Cargo.lock","Cargo.toml","tests/fixtures/unicode_d46b3fb761b1.json"]:
-                  path = old.ADAPTER/key
-                  old.put(prior/path.relative_to(ROOT),old.read(path))
-              for key in ("icu046.rs","icu046.toml","icu046-git/Cargo.toml","verify_icu046.py","verify_icu046_git.py"):
-                  old.put(prior/".github/ci"/key,old.read(CI/key))
-              print("Candidate lock:",LOCK,"separate prior lock:",old.ROOT_LOCK,flush=True)
-              return ids,rows
+                def acquire(self,p):
+                    self.check()
+                    need(p in (S,D,C,I,H,B,O,J) and p not in self.held)
+                    d,fd = p not in (O,J),self.fds[p.parent]
+                    mode = 0o755 if p==I else 0o700 if d else 0o600
+                    prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                    try:
+                        if d:
+                            os.mkdir(p.name,mode,dir_fd=fd)
+                            child = os.open(p.name,FLAGS|os.O_DIRECTORY,dir_fd=fd)
+                        else:
+                            child = os.open(p.name,FLAGS|os.O_CREAT|os.O_EXCL|os.O_RDWR,mode,dir_fd=fd)
+                        self.held[p] = (child,mode,d)
+                        self.check()
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK,prior)
 
-          def source_check(old, git, work, env, rows):
-              home = work/"cargo-home"
-              cache = home/"registry/cache/index.crates.io-1949cf8c6b5b557f"
-              for n,pin in old.PATHS.items():
-                  files,m = old.archive(cache,n,"2.2.0",pin)
-                  old.path_source(n,files,m)
-                  for k,content in files.items():
-                      old.put(work/"icu"/n/k,content)
-              bases = git.git_checkout(home,work,env)
-              for n,(v,license_id) in old.VENDOR.items():
-                  row, = [p for p in rows if p["name"]==n and p["version"]==v]
-                  check(row["source"]==old.REGISTRY)
-                  files,m = old.archive(cache,n,v,row["checksum"])
-                  check(m["package"]["license"]==license_id)
-                  base = bases[n,v] = home/"registry/src"/cache.name/(n+"-"+v)
-                  check(git.inventory(base)==files.keys()|{".cargo-ok"})
-                  for key,content in files.items():
-                      check(old.read(base/key)==content)
-              return bases
+                def settle(self):
+                    p = self.writer
+                    if p is None:
+                        return
+                    if p.poll() is None:
+                        need(os.getpgid(p.pid)==p.pid)
+                        try:
+                            os.killpg(p.pid,signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        p.wait(timeout=3)
+                    for _ in range(40):
+                        try:
+                            os.killpg(p.pid,0)
+                        except ProcessLookupError:
+                            self.writer = None
+                            return
+                        time.sleep(.05)
+                    raise ValueError()
 
-          def metadata(old, git, data, ids, bases):
-              packages = {p["id"]:p for p in data["packages"]}
-              nodes = {r["id"]:r for r in data["resolve"]["nodes"]}
-              check(packages.keys()==nodes.keys() and len(packages)==len(data["packages"])==len(data["resolve"]["nodes"]))
-              check(data["workspace_root"]==str(ROOT))
-              check(set(data["workspace_members"])=={k for k,p in packages.items() if p["source"] is None})
-              check({(p["name"],p["version"],p["source"]) for p in packages.values()}==ids)
-              pair = {(p["name"],p["version"]):k for k,p in packages.items()}
-              check(len(pair)==len(packages)==249)
-              for (n,v),base in bases.items():
-                  p = packages[pair[n,v]]
-                  check(Path(p["manifest_path"])==base/"Cargo.toml" and base.resolve(strict=True)==base)
-                  check(p["license"]==("Unicode-3.0" if p["source"]==git.SOURCE else old.VENDOR[n][1]))
-                  git.targets(p,base,None)
-              def deps(k):
-                  return set(nodes[k]["dependencies"])
-              def closure(seed):
-                  left,seen = [seed],set()
-                  while left:
-                      k = left.pop()
-                      if k not in seen:
-                          seen.add(k)
-                          left.extend(deps(k))
-                  return seen
-              for dep, expected in {
-                  "zstd": {"zstd-safe"},
-                  "zstd-safe": {"zstd-sys"},
-                  "zstd-sys": {"cc", "pkg-config"},
-                  "jobserver": {"getrandom", "libc"},
-              }.items():
-                  direct = deps(pair[dep, DELTA[dep][0]])
-                  check(len(direct) == len(expected) and {packages[k]["name"] for k in direct} == expected)
-              check(pair["zstd","0.13.6"] in deps(pair["headroom-proxy","0.1.0"]))
-              check(pair["jobserver","0.1.35"] in deps(pair["cc","1.11.0"]))
-              check(pair["getrandom","0.4.3"] in deps(pair["jobserver","0.1.35"]))
-              segmenter = pair["icu_segmenter","2.2.0"]
-              check(segmenter in deps(pair["headroom-core","0.1.0"]) and nodes[segmenter]["features"]==["compiled_data"])
-              check(pair["idna_adapter","1.2.2"] in deps(pair["idna","1.1.0"]))
-              check(deps(pair["idna_adapter","1.2.2"])=={pair[n,"2.4.0"] for n in ("icu_normalizer","icu_properties")})
-              for seed,names,v in ((segmenter,git.TREES,"2.2.0"),(pair["idna","1.1.0"],old.MODERN,"2.4.0")):
-                  check({k for k in closure(seed) if packages[k]["name"].startswith("icu_")}=={pair[n,v] for n in names})
-              touched = set()
-              for n in git.TREES:
-                  d = deps(pair[n,"2.2.0"])
-                  check({k for k in d if packages[k]["name"].startswith("icu_")}==
-                        {pair[t,"2.2.0"] for t in old.EDGES.get(n,set())})
-                  touched |= d
-              check({pair[n,old.VENDOR[n][0]] for n in git.PATCHES}<=touched)
-              print("Frozen product graph: 249 nodes; 7 ICU Git + 7 ICU registry; 9 internal edges; 8 registry patches",flush=True)
+                def execute(self,args,cwd=W,env=None,timeout=30,collect=False,stream=None):
+                    self.check()
+                    need(not self.writer and not (stream and collect))
+                    if stream:
+                        need(stream in (O,J))
+                        self.acquire(stream)
+                    with (os.fdopen(os.dup(self.held[stream][0]),"wb") if stream else tempfile.TemporaryFile(dir=S)) as out:
+                        prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                        try:
+                            self.writer = sp.Popen(args,cwd=cwd,env=PLAIN if env is None else env,start_new_session=True,
+                                preexec_fn=lambda:signal.pthread_sigmask(signal.SIG_SETMASK,prior),
+                                stdin=sp.DEVNULL,stdout=out if stream or collect else sp.DEVNULL,stderr=sp.DEVNULL)
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+                        rc = self.writer.wait(timeout=timeout)
+                        self.settle()
+                        self.check()
+                        need(rc==0)
+                        if stream:
+                            need(0<out.tell()<16<<20)
+                        elif collect:
+                            need(out.tell()<1<<20)
+                            out.seek(0)
+                            return out.read()
 
-          def tests(path):
-              text = path.read_text()
-              results = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",text,re.M)
-              names = re.findall(r"^test (.+) \.\.\. ok$",text,re.M)
-              check(len(results)==text.count("test result:")==29 and sum(map(int,results))==len(names)==len(set(names))==801)
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = set(names)-{prefix+n for n in added}
-              check(len(kept)==792 and sha256("".join(n+"\n" for n in sorted(kept)).encode()).hexdigest()==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              check(sha256("".join(n+"\n" for n in sorted(prior)).encode()).hexdigest()==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              print("Verified 792 retained test names, one replaced fallback assertion and 8 additional tests.")
+                def erase(self):
+                    self.settle()
+                    self.check()
+                    for p in reversed(tuple(self.held)):
+                        self.check()
+                        fd,_,directory = self.held.pop(p)
+                        parent = self.fds[p.parent]
+                        if directory:
+                            shutil.rmtree(p.name,dir_fd=parent)
+                        else:
+                            os.unlink(p.name,dir_fd=parent)
+                        try:
+                            os.stat(p.name,dir_fd=parent,follow_symlinks=False)
+                        except FileNotFoundError:
+                            need(os.fstat(fd).st_nlink==0)
+                        else:
+                            raise ValueError()
+                        os.close(fd)
+                    self.check()
+                    for fd in self.fds.values():
+                        os.close(fd)
 
-          def main():
-              global phase
-              check(sys.flags.isolated and sys.flags.no_site and len(sys.argv)==5)
-              action,release = sys.argv[1:3]
-              work,compiler = map(Path,sys.argv[3:])
-              check(work.is_dir() and work.resolve(strict=True)==work and not work.is_relative_to(ROOT))
-              global git
-              old,git = load("verify_icu046.py",HELPER),load("verify_icu046_git.py",GIT)
-              git.old = old
-              if action=="prepare":
-                  check(not list(work.iterdir()))
-                  (work/"home").mkdir()
-                  (work/"cargo-home").mkdir()
-              env = old.tools(work,release,compiler)|{
-                  "CARGO_PROFILE_TEST_DEBUG":"0","GIT_TERMINAL_PROMPT":"0",
-                  "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1",
-              }
-              for parent in [work/"cargo-home",*(p/".cargo" for p in (ROOT,*ROOT.parents))]:
-                  for f in ("config","config.toml"):
-                      check(not (parent/f).exists() and not (parent/f).is_symlink())
-              check(old.digest(old.read(ROOT/"Cargo.lock"))==LOCK)
-              old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK)
-              if action=="prepare":
-                  phase = "lock"
-                  ids,rows = lock_audit(old,git,work)
-                  fetch = env.copy()
-                  del fetch["CARGO_NET_OFFLINE"]
-                  for path,label,pin in ((ROOT,"root",LOCK),(old.ADAPTER,"adapter",old.ADAPTER_LOCK)):
-                      phase = "pinned_fetch_"+label
-                      print("Locked fetch:",label,pin,flush=True)
-                      old.locked(path/"Cargo.lock",pin)
-                      git.run(["cargo","fetch","--locked","--manifest-path",str(path/"Cargo.toml")],fetch,ROOT,timeout=360)
-                      old.locked(path/"Cargo.lock",pin)
-                  phase = "locked_archives"
-                  registry_receipt(old,rows,work)
-                  phase = "checkout"
-                  bases = source_check(old,git,work,env,rows)
-                  phase = "frozen_metadata"
-                  data = json.loads(git.run(["cargo","metadata","--frozen","--format-version=1"],env,ROOT))
-                  metadata(old,git,data,ids,bases)
-              elif action=="tests":
-                  phase = "test_names"
-                  tests(work.parent/"headroom-tests.log")
-              else:
-                  check(False)
-              check(old.digest(old.read(ROOT/"Cargo.lock"))==LOCK)
-              old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK)
+            def guard():
+                global stage
+                end = time.monotonic()+1640
+                until,cleaning,interrupted,owner = end,False,False,None
+                def alarm(sig,_):
+                    nonlocal interrupted
+                    if sig==signal.SIGALRM:
+                        if time.monotonic()<until:
+                            signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                            return
+                        raise Deadline()
+                    interrupted = True
+                    if not cleaning:
+                        raise KeyboardInterrupt()
+                for sig in SIGS:
+                    signal.signal(sig,alarm)
+                signal.setitimer(signal.ITIMER_REAL,1640)
+                try:
+                    owner = Owner()
+                    for p in (S,D,C,I,H,B,O,J):
+                        need(not os.path.lexists(p))
+                    for p in (S,D,C,H):
+                        owner.acquire(p)
+                    result = calibrate(owner)
+                    need(time.monotonic()<end and not interrupted)
+                finally:
+                    before,stage = stage,"cleanup"
+                    cleaning = True
+                    until = min(end+75,time.monotonic()+75)
+                    signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                    if owner:
+                        owner.erase()
+                    need(time.monotonic()<until and not interrupted)
+                    signal.setitimer(signal.ITIMER_REAL,0)
+                    cleaning = False
+                    stage = before
+                return result
 
-          if __name__=="__main__":
-              try:
-                  main()
-              except Exception:
-                  label = git.stage if phase=="checkout" else phase
-                  print("Candidate verification stopped at",label,"category:",git.reason if "git" in globals() else "input")
-                  sys.exit(2)
-          FN_GRAPH
-      - name: Private directory ownership and verified cleanup
-        run: |
-          set -euo pipefail
-          : <<'FN_OWNER'
-          import os, shutil, signal, stat, time, sys, re, hashlib, tempfile, subprocess as sp
-          from types import ModuleType
-          from pathlib import Path
+            PLAIN = {"HOME":str(S/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                     "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+            PARENT = "5032070f8fc7067e52b335c91830e1c0703bc12a"
+            WORKING = "3e12c670b2811ae779a3e4f413f2f8750423af41"
+            TREE = "45b813caf608326f6a931ab34eee104acd9e7914"
+            OLD = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+            LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
+            RUST = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            COMPILER = BIN/"cargo"
+            GRAPH = S/"graph"
+            WF = ".github/workflows/headroom-compat-ci.yml"
+            CI = {
+                "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
+                "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+                "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+                "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
+                "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
+                "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
+            }
+            STAGER = "strict_native_046.py"
+            GRAPH_KEY = "verify_dense_cargo_046.py"
+            GRAPH_PIN = "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"
 
-          T = Path("/home/runner/work/_temp")
-          S,D = T/"phase-a",T/"dense-work"
-          OPEN = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
-          SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
-          class Deadline(BaseException):
-              pass
+            def clean(repo):
+                for d in [D/"cargo-home",*(q/".cargo" for q in (repo,*repo.parents))]:
+                    for name in ("config","config.toml","credentials","credentials.toml"):
+                        need(not os.path.lexists(d/name))
+                return PLAIN|dict(PATH=str(BIN)+":/usr/bin:/bin",HOME=str(D/"home"),CARGO_HOME=str(D/"cargo-home"),
+                    CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
+                    CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
 
-          def need(ok):
-              if not ok:
-                  raise ValueError()
+            def trial_source(owner):
+                global stage
+                stage = "trial"
+                folder = S/"objects"
+                owner.execute(["git","init","--bare","-q",folder],cwd=S)
+                def g(*args):
+                    return owner.execute(["git",*args],cwd=folder,collect=True)
+                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=2",
+                               "https://github.com/sahenjp/headroom.git",trial],cwd=folder,timeout=90)
+                need(g("rev-parse","FETCH_HEAD").strip()==trial.encode())
+                need(g("show","-s","--format=%P",trial).strip()==PARENT.encode())
+                need(g("cat-file","commit",trial).split(b"\n\n",1)[1].rstrip(b"\n")==
+                     b"ci: calibrate strict 30 inputs 45b813ca 5032070f 3e12c670")
+                need(g("rev-parse",PARENT+"^{tree}").strip()==b"d6d70694ab220d7f22e13acd85223bc1e7396c75")
+                need(g("diff","--name-status","--no-renames",PARENT,trial)==("M\t"+WF+"\n").encode())
+                need(g("ls-tree",trial,"--",WF).startswith(b"100644 blob "))
+                previous = g("cat-file","blob",PARENT+":"+WF)
+                need(len(previous)==123832 and digest(previous)=="e36a03740123f8af6c4b5bce84b3b7ae730dcb9f14f7da042a7c2ca360c830ca")
+                _,rest = previous.split(b"\n          : <<'FN_GRAPH'\n")
+                segment,_ = rest.split(b"\n          FN_GRAPH\n")
+                rows = segment.split(b"\n")
+                need(all(not line or line.startswith(b" "*10) for line in rows))
+                graph = b"".join(line[10:]+b"\n" for line in rows)
+                need(digest(graph)==GRAPH_PIN)
+                need(g("rev-parse",trial+":.github/ci").strip()==b"136892bb43676729db2792d4c386b307fcfaeab4")
+                raw = g("cat-file","blob",trial+":"+WF)
+                need(len(raw)<480000)
+                files = {}
+                for name,pin in dict(CI,**{STAGER:"cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329"}).items():
+                    body = g("cat-file","blob",trial+":.github/ci/"+name)
+                    need(digest(body)==pin)
+                    files[name] = body
+                files[GRAPH_KEY] = graph
+                return files,digest(raw)
 
-          def stamp(st):
-              need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid())
-              return st.st_dev,st.st_ino
+            def product(owner,build=False,copy=False):
+                def git(*args):
+                    return owner.execute(["git",*args],collect=True)
+                need(git("show","-s","--format=%H %T %P","HEAD").split()==
+                     [WORKING.encode(),TREE.encode(),b"0149b49cac806027f5e53a16b4035d19fb5ec7f7"])
+                need(git("show","-s","--format=%T","HEAD^").strip()==b"2a05b58e723ad74bdaf245756c7b14507a259216")
+                need(not os.path.lexists(W/".github") and not git("status","--porcelain","-uno"))
+                need(not git("ls-files","--others","-z","--",".",":(exclude)target"))
+                if not build:
+                    need(not os.path.lexists(B))
+                data = git("ls-tree","-rz","HEAD")
+                rows = data.removesuffix(b"\0").split(b"\0")
+                need(len(rows)==303 and data.endswith(b"\0"))
+                proof = []
+                for row in rows:
+                    item,key = row.split(b"\t",1)
+                    mode,kind,oid = item.split()
+                    rel = key.decode("ascii")
+                    p = W/rel
+                    need(kind==b"blob" and mode in (b"100644",b"100755") and p.resolve(strict=True)==p)
+                    st = p.stat()
+                    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o6022)
+                    need(bool(st.st_mode&0o111)==(mode==b"100755"))
+                    raw = p.read_bytes()
+                    need(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest().encode()==oid)
+                    if rel.startswith(("adapters/python-compat/","scripts/")):
+                        proof.append((rel,f"{mode.decode()}\t{oid.decode()}\t{len(raw)}\t{rel}\n"))
+                    dest = GRAPH/rel
+                    if copy:
+                        dest.parent.mkdir(parents=True,exist_ok=True)
+                        need(not os.path.lexists(dest))
+                        shutil.copy(p,dest)
+                    need(dest.resolve(strict=True)==dest and dest.read_bytes()==raw)
+                need(digest(git("diff","--name-only","--no-renames","HEAD^","HEAD"))==
+                     "051d72ba0669c94e9fbbefe6f44d7ceb394a0e7db1bc170e69b2cafedb452c14")
+                need(sha(W/"Cargo.lock")==LOCK and len(proof)==59)
+                need(digest("".join(r for _,r in sorted(proof)).encode())=="d0c598141936816cfb41efb6cbca5f430cd6eed84c2a909b7aced8213a4cf39c")
+                need(sha(W/"scripts/compat_046.py")=="03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d")
 
-          class Roots:
-              def __init__(self):
-                  self.held = {}
-                  self.writer = None
-                  need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0 and T.resolve(strict=True)==T)
-                  self.fd = os.open(T,OPEN)
-                  self.anchor = stamp(os.fstat(self.fd))
-                  self.parent()
+            def prepare(owner,files):
+                global stage
+                stage = "compiler"
+                setup = P(rustup)
+                need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
+                (S/"bootstrap").mkdir(mode=0o700)
+                owner.execute([setup,"toolchain","install","1.100.1","--profile","minimal","--no-self-update"],cwd=S,
+                    env=dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C.UTF-8",RUSTUP_HOME=str(S/"rustup"),
+                             CARGO_HOME=str(S/"bootstrap")),timeout=150)
+                for name,pin in (("rustc",RUST),("cargo","3acc79c0c841844675bc53a605922dbfc441e750")):
+                    path = BIN/name
+                    need(path.resolve(strict=True)==path and os.access(path,os.X_OK))
+                    rows = owner.execute([path,"-Vv"],collect=True).decode().splitlines()
+                    need(rows[0].startswith(name+" 1.100.1 (") and "commit-hash: "+pin in rows and
+                         "host: x86_64-unknown-linux-gnu" in rows)
+                stage = "graph"
+                helper = GRAPH/".github/ci"
+                for name in CI:
+                    p = helper/name
+                    p.parent.mkdir(parents=True,exist_ok=True)
+                    with p.open("xb") as f:
+                        f.write(files[name])
+                    need(sha(p)==(GRAPH_PIN if name==GRAPH_KEY else CI[name]))
+                clean(GRAPH)
+                need(not list(D.iterdir()))
+                owner.execute([sys.executable,"-IBS",helper/"verify_dense_cargo_046.py","prepare","1.100.1",D,BIN],
+                              cwd=GRAPH,timeout=840)
+                product(owner)
 
-              def parent(self):
-                  need(T.resolve(strict=True)==T and stamp(T.lstat())==self.anchor==stamp(os.fstat(self.fd)))
+            def package(owner):
+                global stage,diag
+                stage = "candidate"
+                owner.acquire(B)
+                need(not list(B.iterdir()) and not list(C.iterdir()))
+                def cargo(*args,stream=None):
+                    owner.execute([COMPILER,*args],env=clean(W),timeout=480,stream=stream)
+                    need(sha(W/"Cargo.lock")==LOCK)
+                cargo("build","--locked","--offline","-p","headroom-cli","--bin","headroom","--example","headroom-proxy")
+                cargo("build","--locked","--offline","-p","headroom-core","--lib","--example","verify_046","--example","sdk_046")
+                pair = []
+                for name in ("headroom","examples/headroom-proxy"):
+                    p = B/"debug"/name
+                    st = p.lstat()
+                    need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=256<<20 and st.st_mode&0o111 and not st.st_mode&0o6022)
+                    with p.open("rb") as f:
+                        header = f.read(20)
+                        need(header[:6]==b"\x7fELF\x02\x01" and header[18:]==b">\x00")
+                    raw = sha(p)
+                    dest = H/p.name
+                    need(not os.path.lexists(dest))
+                    shutil.copy(p,dest)
+                    need(raw==sha(dest))
+                    pair.append((str(st.st_size),raw))
+                (_,cli),(_,example) = pair
+                diag = ":".join(v for row in pair for v in row)
+                need(cli!=example and all(re.fullmatch("[0-9a-f]{64}",d) for _,d in pair))
+                with (H/"fingerprint.txt").open("x") as f:
+                    f.write(f"commit={trial}\nsource_tree={TREE}\nrust=1.100.1\ncompiler={RUST}\n"
+                            f"lock_sha256={LOCK}\n{cli}  headroom\n{example}  headroom-proxy\n")
+                stage = "workspace"
+                cargo("test","--locked","--offline","--workspace","--no-run")
+                stage = "strict"
+                cargo("build","--locked","--offline","-p","headroom-core","--lib","--target-dir",C,
+                      "--message-format=json-render-diagnostics",stream=O)
+                cargo("test","--locked","--offline","-p","headroom-proxy","--test","sse_contract_046","--no-run",
+                      "--message-format=json-render-diagnostics",stream=J)
+                product(owner,build=True)
+                need(sha(H/"headroom")==cli and sha(H/"headroom-proxy")==example)
+                return cli
 
-              def verify(self,p):
-                  self.parent()
-                  fd,key = self.held[p]
-                  current = os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
-                  need(stamp(current)==key==stamp(os.fstat(fd)) and key[0]==self.anchor[0])
-                  need(stat.S_IMODE(current.st_mode)==0o700 and p.resolve(strict=True)==p)
+            def witness(owner,raw,cli):
+                global stage,diag
+                stage = "stage"
+                line = ('TREE = "'+OLD+'"').encode()
+                mkdir = b"    out.mkdir(mode=0o755)\n"
+                need(len(raw)==7242 and raw.count(line)==raw.count(mkdir)==1)
+                bound = raw.replace(line,('TREE = "'+TREE+'"').encode())
+                prior_lock = b'LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"'
+                need(bound.count(prior_lock)==1)
+                bound = bound.replace(prior_lock,('LOCK = "'+LOCK+'"').encode())
+                bound = bound.replace(mkdir,b"    acquire_stage_dir(out, mode=0o755)\n")
+                need(digest(bound)=="978a5f5e69c5cbb9ed042aa648b0b081bf2ae78b195cb009a86dcaf1a2c07532")
+                def acquire_stage_dir(out,*,mode):
+                    need(out==I and mode==0o755 and not owner.writer)
+                    owner.acquire(I)
+                mod = ModuleType("bound_stage")
+                mod.acquire_stage_dir = acquire_stage_dir
+                exec(compile(bound,STAGER,"exec"),mod.__dict__)
+                owner.check()
+                need(mod.TREE==TREE and mod.LOCK==LOCK and not owner.writer and not os.path.lexists(I))
+                with contextlib.redirect_stdout(io.StringIO()) as msg:
+                    mod.stage(T)
+                owner.check()
+                need(I in owner.held)
+                stage = "manifest"
+                prov = I/"provenance.json"
+                meta = json.loads(prov.read_bytes())
+                files = meta["sha256"]
+                need(meta=={"trial":trial,"source_tree":TREE,"rust":"1.100.1","compiler":RUST,"cli_sha256":cli,"sha256":files})
+                def seal(value):
+                    return digest((json.dumps(value,sort_keys=True,indent=2)+"\n").encode())
+                def compact(value):
+                    return digest(json.dumps(value,sort_keys=True,separators=(",",":")).encode())
+                manifest = sha(prov)
+                need(manifest==seal(meta))
+                need(msg.getvalue()==f"strict inputs: {len(files)} manifest: {manifest} candidate core: {files['debug/libheadroom_core.rlib']}\n")
+                abi = {k:v for k,v in files.items() if k.endswith((".rlib",".so"))}
+                keys = ["debug/libheadroom_core.rlib","debug/examples/verify_046","debug/examples/sdk_046","debug/sse_contract_046"]
+                diag += ":"+":".join((manifest,str(len(files)),compact(files),str(len(abi)),compact(abi),*(files[k] for k in keys)))
+                need(files["Cargo.lock"]==LOCK and len(files)==92 and len(abi)==88)
+                need(set(files)==set(abi)|set(keys)|{"Cargo.lock"} and keys[0] in abi)
+                need(len(set(files[k] for k in keys))==4 and all(re.fullmatch("[0-9a-f]{64}",v) for v in files.values()))
+                entries = list(I.rglob("*"))
+                need(all(not p.is_symlink() and (p.is_file() or p.is_dir()) for p in entries))
+                need({p.relative_to(I).as_posix() for p in entries if p.is_file()}==set(files)|{"provenance.json"})
+                need(sum(p.stat().st_size for p in entries if p.is_file())<=256<<20)
+                for name,pin in files.items():
+                    p = I/name
+                    need(sha(p)==pin and stat.S_IMODE(p.stat().st_mode)==(0o555 if name in keys[1:] else 0o444))
+                rows = [json.loads(l) for l in O.read_bytes().splitlines()]
+                seg, = [r for r in rows if r["reason"]=="compiler-artifact" and r["target"]["name"]=="icu_segmenter"]
+                need(seg["features"]==["compiled_data"])
+                need(sha(H/"headroom")==cli==sha(B/"debug/headroom"))
+                need(sha(H/"headroom-proxy")==sha(B/"debug/examples/headroom-proxy"))
+                need(sha(C/keys[0])==files[keys[0]] and all(sha(B/k)==files[k] for k in keys[1:3]))
 
-              def create(self,p):
-                  need(p in (S,D) and p.parent==T and p not in self.held)
-                  old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                  try:
-                      self.parent()
-                      os.mkdir(p.name,mode=0o700,dir_fd=self.fd)  # pre-existing => never adopt
-                      fd = os.open(p.name,OPEN,dir_fd=self.fd)
-                      self.held[p] = (fd,stamp(os.fstat(fd)))
-                      self.verify(p)
-                  finally:
-                      signal.pthread_sigmask(signal.SIG_SETMASK,old)
+            def calibrate(owner):
+                global stage
+                (S/"home").mkdir(mode=0o700)
+                need(shutil.disk_usage(T).free>=10<<30)
+                stage = "product"
+                GRAPH.mkdir(mode=0o700)
+                product(owner,copy=True)
+                files,workflow = trial_source(owner)
+                prepare(owner,files)
+                cli = package(owner)
+                witness(owner,files[STAGER],cli)
+                stage = "post"
+                product(owner,build=True)
+                return ":".join(("BC046",trial,workflow,WORKING,TREE,LOCK,RUST,GRAPH_PIN,diag))
 
-              def both(self):
-                  self.verify(S)
-                  self.verify(D)
-
-              def settle(self):
-                  p = self.writer
-                  if p is None:
-                      return
-                  if p.poll() is None:
-                      need(os.getpgid(p.pid)==p.pid)
-                      try:
-                          os.killpg(p.pid,signal.SIGKILL)
-                      except ProcessLookupError:
-                          pass
-                      p.wait(timeout=3)
-                  for _ in range(40):
-                      try:
-                          os.killpg(p.pid,0)
-                      except ProcessLookupError:
-                          self.writer = None
-                          return
-                      time.sleep(.05)
-                  raise ValueError()
-
-              def execute(self,args,cwd,env,timeout,collect):
-                  self.both()
-                  need(self.writer is None)
-                  with tempfile.TemporaryFile(dir=S) as out:
-                      old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                      try:
-                          self.writer = sp.Popen(args,cwd=cwd,env=env,start_new_session=True,stdin=sp.DEVNULL,
-                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,old),
-                              stdout=out if collect else sp.DEVNULL,stderr=sp.DEVNULL)
-                      finally:
-                          signal.pthread_sigmask(signal.SIG_SETMASK,old)
-                      rc = self.writer.wait(timeout=timeout)
-                      self.settle()
-                      self.both()
-                      need(rc==0 and out.tell()<1<<20)
-                      out.seek(0)
-                      return out.read()
-
-              def erase(self,end):
-                  failures = 0
-                  try:
-                      self.settle()
-                      for p in (D,S):
-                          if p not in self.held:
-                              continue
-                          fd,_ = self.held[p]
-                          try:
-                              need(time.monotonic()<end)
-                              self.verify(p)
-                              shutil.rmtree(p.name,dir_fd=self.fd)
-                              self.parent()
-                              try:
-                                  os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
-                              except FileNotFoundError:
-                                  need(os.fstat(fd).st_nlink==0)
-                              else:
-                                  raise ValueError()
-                          except Exception:
-                              failures += 1
-                          finally:
-                              os.close(fd)
-                  finally:
-                      os.close(self.fd)
-                  need(not failures and time.monotonic()<end)
-
-          def guarded(role,make_transport,work):
-              # Single-use owner in the step's main thread. No untrusted child or file before this point.
-              global cleanup_error
-              need(role in ("calibrate","measure"))
-              start = time.monotonic()
-              work_end = start+(1650 if role=="calibrate" else 2330)
-              phase,until,interrupted = "work",work_end,False
-              roots = transport = None
-              def alarm(sig,_):
-                  nonlocal interrupted
-                  if sig==signal.SIGALRM:
-                      if time.monotonic()<until:  # stale timer during transition
-                          signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
-                          return
-                      raise Deadline()
-                  interrupted = True
-                  if phase=="work":
-                      raise KeyboardInterrupt()
-              for signum in SIGS:
-                  signal.signal(signum,alarm)
-              def arm(label,end):
-                  nonlocal phase,until
-                  prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                  try:
-                      phase,until = label,end
-                      signal.setitimer(signal.ITIMER_REAL,max(.001,end-time.monotonic()))
-                  finally:
-                      signal.pthread_sigmask(signal.SIG_SETMASK,prior)
-              arm("work",work_end)
-              try:
-                  roots = Roots()
-                  roots.create(S)
-                  roots.create(D)
-                  if role=="measure":
-                      transport = make_transport(work_end,roots)  # constructor: NO Docker operations
-                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
-                  need(time.monotonic()<work_end and not interrupted)
-                  roots.both()
-              finally:
-                  try:
-                      arm("transport",min(time.monotonic()+100,work_end+100))
-                      if transport is not None:
-                          transport.purge(until)
-                      need(time.monotonic()<until)
-                  except BaseException:
-                      cleanup_error = "transport-cleanup"
-                      raise
-                  finally:
-                      try:
-                          arm("local",min(time.monotonic()+45,work_end+145))
-                          if roots is not None:
-                              roots.erase(until)
-                          need(time.monotonic()<until)
-                          signal.setitimer(signal.ITIMER_REAL,0)
-                          phase = "work"
-                      except BaseException:
-                          cleanup_error = "local-cleanup"
-                          raise
-              need(not interrupted)
-              return result
-          FN_OWNER
-      - name: Bound source, verified compiler, locked graph and fresh CLI
-        run: |
-          set -euo pipefail
-          : <<'FN_BUILD'
-          """Build only the sealed scratch product. Workspace regression is separate from the offline CLI proof."""
-          import hashlib, os, re, shutil, stat, sys
-          from pathlib import Path as P
-
-          W = P("/home/runner/work/headroom/headroom")
-          T = P("/home/runner/work/_temp")
-          S,D = T/"phase-a",T/"dense-work"
-          R = S/"product"
-          PY = P("/usr/bin/python3.12")
-          WORKING = "0149b49cac806027f5e53a16b4035d19fb5ec7f7"
-          BASE = "2a05b58e723ad74bdaf245756c7b14507a259216"
-          TREE = "45b813caf608326f6a931ab34eee104acd9e7914"
-          PATCH = "f76079803891535a2cc77a0ed4f1ddb08ecfc0cbeede3becdbb12842ac636874"
-          BASE_LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
-          LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          CHANGES = {
-              "Cargo.lock": "3ff85029d4b380ab4831a6b9e67d3c7e18e68fd8",
-              "README.md": "3d6ce577df950110fc4f2a53fd35924a965a3c57",
-              "crates/headroom-cli/src/main.rs": "c91f09cdfc1f134cb258c774d2d319be435b1616",
-              "crates/headroom-cli/src/wrap.rs": "431170e1c22adea5e2320931047465d429a27e7b",
-              "crates/headroom-proxy/Cargo.toml": "48b758d0d76e1e3de40bc9232822149352478710",
-              "crates/headroom-proxy/src/server.rs": "1ea3a287dbe22dbcf149cbacf574d613b780ae7c",
-              "crates/headroom-proxy/src/upstream.rs": "da3d670a844efcc41e0051322782e9e636a95a15",
-              "crates/headroom-proxy/tests/proxy_integration.rs": "e9570586b415967e878f225182d77daa60e9115e"
-          }
-          CI = {
-              "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
-              "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
-              "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
-              "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
-              "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
-              "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
-          }
-          GRAPH_CI = CI | {"verify_dense_cargo_046.py":"bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"}
-          REVS = {
-              "1.89.0": ("29483883eed69d5fb4db01964cdf2af4d86e9cb2","c24e1064277fe51ab72011e2612e556ac56addf7"),
-              "1.100.1": ("20ddd01716a87c0fcf06ae4752d85a4abc15bcdf","3acc79c0c841844675bc53a605922dbfc441e750"),
-          }
-          PLAIN = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C.UTF-8",
-                       GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
-          stage = "setup"
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def digest(p):
-              need(p.resolve(strict=True)==p and p.is_file())
-              with p.open("rb") as f:
-                  return hashlib.file_digest(f,"sha256").hexdigest()
-
-          def gitobj(label,data):
-              return hashlib.sha1(label+b" "+str(len(data)).encode()+b"\0"+data).digest()
-
-          def invoke(*args,cwd=R,env=PLAIN,timeout=30,collect=False):
-              return roots.execute(args,cwd,env,timeout,collect)
-
-          def checked(rev):
-              need(invoke("git","rev-parse","HEAD",cwd=W,collect=True)==(rev+"\n").encode())
-              data = invoke("git","ls-tree","-rz","HEAD",cwd=W,collect=True)
-              for row in data.removesuffix(b"\0").split(b"\0"):
-                  desc,path = row.split(b"\t",1)
-                  mode,kind,oid = desc.split()
-                  key = path.decode("ascii")
-                  p = W/key
-                  need(not P(key).is_absolute() and ".." not in P(key).parts and p.resolve(strict=True)==p)
-                  need(p.is_file() and kind==b"blob" and mode in (b"100644",b"100755"))
-                  need(gitobj(b"blob",p.read_bytes()).hex().encode()==oid)
-                  need(bool(p.stat().st_mode&0o100)==(mode==b"100755"))
-
-          def published():
-              # Distinct public object database; never patch or source the trial product.
-              db = S/"working.git"
-              need(not os.path.lexists(db) and not list(R.iterdir()))
-              invoke("/usr/bin/git","init","--quiet","--bare","--template=",db,cwd=S)
-              need(db.resolve(strict=True)==db and db.is_dir())
-              def git(*args,timeout=30):
-                  return invoke("/usr/bin/git","--git-dir="+str(db),"--work-tree="+str(R),
-                      "-c","http.followRedirects=false","-c","credential.helper=",
-                      "-c","protocol.allow=never","-c","protocol.https.allow=always",
-                      *args,cwd=R,timeout=timeout,collect=True)
-              git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
-                  "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
-              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "65060f2aad326ede2ba1a87d796e68f72c75cabe"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"865219713ba5d056924ca3989c35a0ab630ee1eb\n")
-              git("read-tree",WORKING)
-              need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
-              git("checkout-index","--all")
-              need(not any(os.path.lexists(R/k) for k in (".git",".github","target")))
-
-          def source(patched=True,built=False,base=R):
-              need(base.resolve(strict=True)==base)
-              seen,proof,ci = {},[],{}
-              def scan(d):
-                  rows = []
-                  for p in d.iterdir():
-                      st = p.lstat()
-                      name = p.name.encode("ascii")
-                      rel = p.relative_to(base).as_posix()
-                      if rel=="target":
-                          need(built and stat.S_ISDIR(st.st_mode))
-                          continue
-                      if stat.S_ISDIR(st.st_mode):
-                          mode,key,oid = b"40000",name+b"/",scan(p)
-                          if rel==".github":
-                              continue
-                      else:
-                          need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o6022 and st.st_size<=8<<20)
-                          if rel.startswith(".github/"):
-                              need(rel.startswith(".github/ci/"))
-                              ci[rel[11:]] = digest(p)
-                              continue
-                          raw = p.read_bytes()
-                          mode = b"100755" if st.st_mode&0o100 else b"100644"
-                          key,oid = name,gitobj(b"blob",raw)
-                          seen[rel] = (mode,oid.hex())
-                          if rel.startswith(("scripts/","adapters/python-compat/")):
-                              proof.append((rel,f"{mode.decode()}\t{oid.hex()}\t{len(raw)}\t{rel}\n"))
-                      rows.append((key,mode+b" "+name+b"\0"+oid))
-                  need(rows or d.is_relative_to(base/".github"))
-                  return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
-              need(base in (R,S/"graph") and (base!=R or not os.path.lexists(base/".github")))
-              need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==(LOCK if patched else BASE_LOCK))
-              need(ci==(GRAPH_CI if base==S/"graph" else {}))
-              need(len(seen)==303 and len(proof)==59)
-              expected = "d0c598141936816cfb41efb6cbca5f430cd6eed84c2a909b7aced8213a4cf39c"
-              need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
-              return seen
-
-          def clean(repo=R):
-              for d in (D/"cargo-home",*(q/".cargo" for q in (repo,*repo.parents))):
-                  for name in ("config","config.toml","credentials","credentials.toml"):
-                      need(not os.path.lexists(d/name))
-              return PLAIN|dict(PATH=str(BIN)+":/usr/bin:/bin",HOME=str(D/"home"),CARGO_HOME=str(D/"cargo-home"),
-                  CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
-                  CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
-
-          def build(owner,encoded,graph,rev,run,rust,setup):
-              global stage,roots,TOOL,BIN
-              roots = owner
-              roots.both()
-              TOOL = S/"rustup/toolchains"/(rust+"-x86_64-unknown-linux-gnu")
-              BIN = TOOL/"bin"
-              need(rust in REVS and re.fullmatch("[a-f0-9]{40}",rev) and re.fullmatch("[0-9]{1,20}",run))
-              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
-              need(os.getuid()!=0 and P(sys.executable)==PY and P.cwd()==W and S.resolve(strict=True)==S)
-              need(S.stat().st_mode&0o777==0o700 and shutil.disk_usage(T).free>=10*1024**3)
-              need(not os.path.lexists(W/"target") and not list(D.iterdir()))
-              R.mkdir(mode=0o700)
-              checked(rev)
-              stage = "published"
-              published()
-              stage = "patch"
-              old = source(False)
-              lines = encoded.split(b"\n")
-              need(len(encoded)==44581 and lines.count(b"=ctx=")==23 and not lines[-1])
-              data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==44489 and hashlib.sha256(data).hexdigest()==PATCH)
-              patch = S/"integrated.patch"
-              with patch.open("xb") as f:
-                  f.write(data)
-              for flags in (["--check"],[]):
-                  need(digest(patch)==PATCH)
-                  invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
-              updated = source()
-              need(old.keys()==updated.keys())
-              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
-              stage = "rustup"
-              need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
-              invoke(setup,"toolchain","install",rust,"--profile","minimal","--no-self-update",timeout=150,
-                     cwd=S,env=dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C.UTF-8",
-                                    RUSTUP_HOME=str(S/"rustup"),CARGO_HOME=str(S/"bootstrap")))
-              stage = "compiler"
-              need(TOOL.resolve(strict=True)==TOOL)
-              for name,commit in zip(("rustc","cargo"),REVS[rust],strict=True):
-                  exe = BIN/name
-                  need(exe.resolve(strict=True)==exe and os.access(exe,os.X_OK))
-                  lines = invoke(exe,"-Vv",collect=True).decode().splitlines()
-                  need(lines[0].startswith(name+" "+rust+" (") and "commit-hash: "+commit in lines and
-                       "host: x86_64-unknown-linux-gnu" in lines)
-              stage = "locked-graph"
-              # Metadata uses an identical clean source copy and cannot populate the actual build target.
-              probe = S/"graph"
-              shutil.copytree(R,probe,symlinks=True,copy_function=shutil.copy)
-              for key,pin_ci in CI.items():
-                  src,dst = W/".github/ci"/key,probe/".github/ci"/key
-                  need(digest(src)==pin_ci and not os.path.lexists(dst))
-                  dst.parent.mkdir(parents=True,exist_ok=True)
-                  if key=="verify_dense_cargo_046.py":
-                      need(hashlib.sha256(graph).hexdigest()==GRAPH_CI[key])
-                      with dst.open("xb") as f:
-                          f.write(graph)
-                  else:
-                      shutil.copy(src,dst)
-              source(base=probe)
-              clean(probe)
-              invoke(PY,"-IBS",probe/".github/ci/verify_dense_cargo_046.py","prepare",rust,D,BIN,
-                     timeout=840,cwd=probe)
-              source(base=probe,built=True)
-              source()
-              need(not os.path.lexists(R/"target"))
-              stage = "normal-build"
-              invoke(BIN/"cargo","build","--locked","--offline","-p","headroom-cli","--bin","headroom",
-                     "--example","headroom-proxy",env=clean(),timeout=480)
-              source(built=True)
-              checked(rev)
-              stage = "receipt"
-              binary = R/"target/debug/headroom"
-              st = binary.lstat()
-              need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=256<<20 and st.st_mode&0o111 and not st.st_mode&0o6022)
-              with binary.open("rb") as f:
-                  magic = f.read(20)
-                  need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
-              sha = digest(binary)
-              receipt = ":".join(("pr13",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
-              roots.both()
-              return receipt
-          FN_BUILD
-      - name: Local wrapper smoke with inert children and no external provider
-        run: |
-          set -euo pipefail
-          : <<'FN_SMOKE'
-          """Smoke the newly built binary with local-only discovery and inert stand-ins."""
-          import os, socket, stat, subprocess, sys, threading
-          from hashlib import sha256
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          _, binary, pin, work = sys.argv
-          binary,work = Path(binary),Path(work)
-          need(binary.resolve(strict=True)==binary and work.resolve(strict=True)==work and Path.cwd()==work)
-          need(binary.is_file() and not list(work.iterdir()) and stat.S_IMODE(work.stat().st_mode)==0o700)
-          need(sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode)
-          def identity():
-              with binary.open("rb") as f:
-                  import hashlib
-                  need(hashlib.file_digest(f,"sha256").hexdigest()==pin)
-          identity()
-          binpath = work/"stubs"
-          binpath.mkdir(mode=0o700)
-          marker=work/"called"
-          # Builtins only. No vendor binaries, configuration, login, or live API requests.
-          stub=b"""#!/bin/sh
-          set -eu
-          printf 'invoked' > called
-          test -z "${HEADROOM_PROXY_TOKEN+x}"
-          case "$0" in
-            */agy)
-              test "$AGY_LLM_GATEWAY_URL" = "$EXPECTED/agy/v1"
-              test "$AGY_LLM_GATEWAY_WIRE_PROTOCOL" = openai
-              test "$AGY_LLM_GATEWAY_API_KEY" = demo-key
-              test "$AGY_LLM_GATEWAY_MODELS" = demo-model
-              ;;
-            */grok)
-              test "$GROK_XAI_API_BASE_URL" = "$EXPECTED/xai/v1"
-              test "$GROK_CLI_CHAT_PROXY_BASE_URL" = "$EXPECTED/grok/v1"
-              ;;
-            */codex)
-              test "$1" = -c && test "$2" = 'model_provider="headroom"' && test "$3" = -c || exit 3
-              if test "$MODE" = chatgpt; then
-                test -z "${OPENAI_BASE_URL+x}"
-              else
-                test "$OPENAI_BASE_URL" = "$EXPECTED/v1"
-              fi
-              case "$4" in
-                *"base_url=\\\"$EXPECTED/$MODE\\\""*'supports_websockets=false'*) ;;
-                *) exit 4 ;;
-              esac
-              shift 4
-              ;;
-            *) exit 5 ;;
-          esac
-          test "$#" = 2 && test "$1" = exec && test "$2" = 'local only' || exit 6
-          printf 'stub-ok'
-          """
-          for tool in ("grok","codex","agy"):
-              p=binpath/tool
-              with p.open("xb") as file:
-                  file.write(stub)
-              p.chmod(0o700)
-
-          def run(tool,mode,status,routes,success):
-              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
-                  listener.bind(("127.0.0.1",0))
-                  listener.listen(1)
-                  listener.settimeout(6)
-                  port=str(listener.getsockname()[1])
-                  base="http://127.0.0.1:"+port
-                  env=dict(PATH=str(binpath), HOME=str(work), LANG="C.UTF-8", HEADROOM_PROJECT="fixture",
-                           MODE=mode, EXPECTED=base, HEADROOM_OFFLINE="1", AWS_EC2_METADATA_DISABLED="true")
-                  if tool=="agy":
-                      env.update(AGY_LLM_GATEWAY_URL="https://api.openai.com/v1",
-                                 AGY_LLM_GATEWAY_API_KEY="demo-key",AGY_LLM_GATEWAY_MODELS="demo-model")
-                  args=[binary,"wrap",tool,"--port",port]
-                  if mode=="chatgpt":
-                      env["OPENAI_BASE_URL"]="unused"
-                      args.append("--chatgpt")
-                  args.extend(("--","exec","local only"))
-                  seen=[]
-                  def serve():
-                      conn,addr=listener.accept()
-                      with conn:
-                          need(addr[0]=="127.0.0.1")
-                          conn.settimeout(4)
-                          data=b""
-                          while b"\r\n\r\n" not in data:
-                              chunk=conn.recv(1024)
-                              need(chunk and len(data)+len(chunk)<8192)
-                              data+=chunk
-                          need(data.startswith(b"HEAD /health HTTP/1.1\r\n") and data.endswith(b"\r\n\r\n"))
-                          need(all(k not in data.lower() for k in (b"authorization:",b"x-headroom-token:",
-                              b"x-headroom-proxy-token:",b"demo-key")))
-                          info="x-headroom-wrap: "+routes+"\r\n" if routes else ""
-                          conn.sendall(("HTTP/1.1 "+status+"\r\n"+info+"Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
-                          seen.append(True)
-                  server=threading.Thread(target=serve,daemon=True)
-                  server.start()
-                  need(not os.path.lexists(marker))
-                  result=subprocess.run(args,cwd=work,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=9)
-                  server.join(7)
-                  need(not server.is_alive() and seen==[True])
-                  need(b"demo-key" not in result.stdout+result.stderr)
-                  if success:
-                      need(result.returncode==0 and result.stdout==b"stub-ok" and marker.read_bytes()==b"invoked")
-                      marker.unlink()
-                  else:
-                      need(result.returncode!=0 and not result.stdout and not os.path.lexists(marker))
-                      need(b"requires an updated Headroom listener" in result.stderr)
-
-          for tool,mode in (("grok","grok"),("codex","v1"),("codex","chatgpt"),("agy","agy")):
-              run(tool,mode,"200 OK","agents-openai-v1",True)
-              run(tool,mode,"401 Unauthorized","",False)
-          run("agy","agy","200 OK","agents-v1",False)
-          identity()
-          print("WRAP13:4:5")
-          FN_SMOKE
-      - name: Named workspace suite and unchanged SDK import guards
-        run: |
-          set -euo pipefail
-          : <<'FN_REGRESS'
-          """Pin all 808 previous tests plus 12 reviewed additions. Retain both import orders."""
-          import hashlib, os, re, shutil, stat, time
-
-          OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
-          CLI = "cf34ed90a353bc94b65d391ed69eb6130574b6ad789bfcad7ac564f7220ee2cd"
-          EXTRA = {"expand_046::tests::exact_wire_and_numeric_tokens","expand_046::tests::byte_limits_and_framing"}
-          ORIGINAL = "35937f595aebc51ac7b4279744a8853c73e01712182084a99e5f0da5657a3deb"
-          FACTOR = {"expand_046::tests::factor_preserves_rejected_tied_and_larger_inputs",
-                    "expand_046::tests::factor_keeps_order_and_number_tokens"}
-          stage = "preflight"
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def sha(raw):
-              return hashlib.sha256(raw).hexdigest()
-
-          def names_pin(names):
-              return sha("".join(n+"\n" for n in sorted(names)).encode())
-
-          def validate(log):
-              # Each original name exactly once; no invented summary or replacement.
-              text = log.decode("utf-8")
-              summary = r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
-              tests = r"^test (.+) \.\.\. ok$"
-              groups,all_names,pos = [],[],0
-              for m in re.finditer(summary,text,re.M):
-                  names = re.findall(tests,text[pos:m.start()],re.M)
-                  need(len(names)==int(m[1]))
-                  groups.append(set(names))
-                  all_names.extend(names)
-                  pos = m.end()
-              need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              need(len(all_names)==len(set(all_names))==820)
-              additions = set("""responses_reject_oversized_or_corrupt_zstd_before_forwarding
-          responses_zstd_preserves_project_queries_and_integrity_bound_bytes
-          server::tests::agy_rejects_route_overrides
-          server::tests::agy_requires_an_intentional_openai_upstream
-          upstream::tests::agent_routes_keep_responses_and_auxiliary_requests_on_their_provider
-          wrap::tests::agy_selects_openai_without_exporting_credentials
-          wrap::tests::chatgpt_uses_http_provider_and_preserves_user_arguments
-          wrap::tests::grok_routes_api_keys_and_login_separately
-          wrap::tests::wrap_listener_probe_checks_the_selected_route_without_credentials
-          wrap_agy_refuses_a_different_listener_upstream
-          wrap_local_auth_is_separate_from_provider_authorization
-          zstd_responses_are_decoded_before_transformation_and_forwarding
-          """.splitlines())
-              need(len(additions)==12 and names_pin(additions)=="9a287b2c7905aa1e4747df429bbd1e89cdc3b0b3a1b5cacd746b9004e954bbaa")
-              need(additions<=set(all_names))
-              for representative,subset in (
-                  ("wrap::tests::unwrap_prints_unset",{n for n in additions if n.startswith("wrap::")}),
-                  ("server::tests::model_ids_are_sanitized",{n for n in additions if n.startswith(("server::","upstream::"))}),
-                  ("upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1",{n for n in additions if "::" not in n}),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & additions == subset)
-              retained=set(all_names)-additions
-              need(len(retained)==808)
-              cli_added = {"tests::savings_days_is_bounded_and_never_combines_with_reset",
-                           "tests::savings_days_bounds_all_sections_at_one_instant"}
-              store_added = {"ledger::tests::explicit_report_dates_respect_offsets_and_reject_malformed_values"}
-              extras = cli_added|store_added
-              need(extras<=set(all_names))
-              previous = retained-extras
-              need(len(previous)==805 and names_pin(previous)=="cdf99a9e719c73b4794019eabf15b4dda2a2d13456e612aaeb16763534fcdc29")
-              store, = [g for g in groups if "ledger::tests::iso8601_roundtrip" in g]
-              need(store_added<=store)
-              four = EXTRA|FACTOR
-              cli, = [g for g in groups if g & four]
-              need(len(cli)==23 and (four|cli_added)<=cli and names_pin(cli-four-cli_added)==CLI and not cli&store)
-              need(len(FACTOR)==2 and names_pin(FACTOR)=="77b7b24436e9c3035139dfd7328a0f60e569d32567000895ce0cba7f3f18e00c")
-              need(len(four)==4 and names_pin(four)=="76dbc1123c4e734164d2a65b39fadf29e85565ef768ae11ce9a5d88059887f46")
-              original = previous-FACTOR
-              need(len(original)==803 and names_pin(original)==ORIGINAL)
-              kept = original-EXTRA
-              need(len(kept)==801 and names_pin(kept)==OLD)
-              # Re-run the original locked graph helper's two historical subset seals too.
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = kept-{prefix+n for n in added}
-              need(len(kept)==792 and names_pin(kept)==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              need(names_pin(prior)==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              return len(groups),len(all_names),names_pin(all_names)
-
-          IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
-          import importlib, os, sys
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def guard(event, args):
-              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec")) or event in {
-                      "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
-                  denied.append(event)
-                  raise PermissionError()
-
-          def module(name):
-              m = importlib.import_module(name)
-              need(Path(m.__file__).resolve(strict=True) == root / (name + ".py"))
-              return m
-
-          def optional():
-              c = module("headroom_codec")
-              need(callable(c.bind_cli) and not hasattr(c, "expand_compacted"))
-              need(not hasattr(c, "factor_if_smaller"))
-              need(c.__all__ == ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"])
-              return c
-
-          def defaults():
-              old = module("headroom_rust_compat")
-              local = module("headroom_local")
-              names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
-              exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
-              need(all(map(callable, exports)))
-              for target in (old, local):
-                  need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
-                  need(not hasattr(target, "factor_if_smaller"))
-              need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
-              try:
-                  importlib.import_module("headroom_rust_sdk")
-              except RuntimeError as error:
-                  need(str(error) == "use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
-              else:
-                  raise ValueError()
-              return (old, local, *exports)
-
-          _, path, order = sys.argv
-          root = Path(path)
-          need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__)
-          need(sys.version_info[:3] == (3,12,3) and not os.environ.get("HEADROOM_OFFLINE"))
-          need(root.resolve(strict=True) == root and root.is_dir() and order in ("default","optional"))
-          need(not any(k.startswith("headroom") for k in sys.modules))
-          denied = []
-          sys.addaudithook(guard)
-          sys.path.insert(0, str(root))
-          start = (sys.path[:], dict(os.environ), os.getcwd())
-          if order == "default":
-              first = defaults()
-              need("headroom_codec" not in sys.modules)
-              codec = optional()
-          else:
-              codec = optional()
-              need(not any(k.startswith("headroom") and k != "headroom_codec" for k in sys.modules))
-              first = defaults()
-          need(optional() is codec)
-          need(all(x is y for x,y in zip(first,defaults(),strict=True)))
-          need(not any(k == "headroom" or k.startswith("headroom.") for k in sys.modules))
-          need("headroom_rust_sdk" not in sys.modules and not denied)
-          need(start == (sys.path, dict(os.environ), os.getcwd()))
-          print("import046:" + order)
-          '''
-
-          def regress(b,roots,commit,run,receipt,end,rust,smoke):
-              global stage
-              roots.both()
-              stage = "snapshot"
-              need(receipt and rust in b.REVS)
-              binary,saved = b.R/"target/debug/headroom",b.S/"pretest.bin"
-              size,pin = receipt.split(":")[-2:]
-              need(b.digest(binary)==pin and str(binary.stat().st_size)==size)
-              with binary.open("rb") as src, saved.open("xb") as dst:
-                  shutil.copyfileobj(src,dst)
-              saved.chmod(0o400)
-              saved_id = saved.lstat()
-              def unchanged():
-                  st = saved.lstat()
-                  need(os.path.samestat(st,saved_id) and stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid())
-                  need(stat.S_IMODE(st.st_mode)==0o400 and st.st_nlink==1 and str(st.st_size)==size and b.digest(saved)==pin)
-              unchanged()
-              (b.S/"tmp").mkdir(mode=0o700)
-              stage = "imports"
-              need(sha(IMPORTS.encode())=="515328d1b814ba5ad81d2b9d7f9ffa2e0fa73ba90830ccad83c6be65df7cc7c9")
-              orders = ("default","optional")
-              for order in orders:
-                  out = b.invoke(b.PY,"-IBS","-c",IMPORTS,b.R/"adapters/python-compat",order,
-                                 cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8"},timeout=15,collect=True)
-                  need(out==("import046:"+order+"\n").encode())
-              b.source(built=True)
-              stage = "wrap"
-              work=b.S/"wrap"
-              work.mkdir(mode=0o700)
-              need(sha(smoke)=="6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832")
-              need(b.digest(binary)==pin)
-              out=b.invoke(b.PY,"-IBS","-c",smoke.decode(),binary,pin,work,
-                           cwd=work,env={"HOME":str(work),"LANG":"C.UTF-8"},timeout=100,collect=True)
-              need(out==b"WRAP13:4:5\n" and b.digest(binary)==pin)
-              unchanged()
-              b.source(built=True)
-
-              stage = "workspace"
-              need(end-time.monotonic()>490)
-              log = b.invoke(b.BIN/"cargo","test","--locked","--offline","--workspace","--no-fail-fast",
-                             env=b.clean()|{"TMPDIR":str(b.S/"tmp")},timeout=480,collect=True)
-              stage = "names"
-              suites,count,digest = validate(log)
-              stage = "post"
-              b.source(built=True)
-              b.checked(commit)
-              roots.both()
-              unchanged()
-              return ":".join(("prreg13",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
-                               "4","5",sha(smoke),
-                               str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode())))
-          FN_REGRESS
-      - name: Require fresh wrapper and workspace receipts after teardown
-        timeout-minutes: 34
+            try:
+                _,rustup = sys.argv
+                trial = os.environ["GITHUB_SHA"]
+                need(re.fullmatch("[a-f0-9]{40}",trial))
+                need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+                need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12" and P.cwd()==W)
+                resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+                result = guard()
+                need(len(result)<1400 and re.fullmatch("BC046:[0-9a-f:]+",result))
+            except BaseException as exc:
+                kind = "timeout" if isinstance(exc,(Deadline,sp.TimeoutExpired)) else "invalid"
+                safe = diag if len(diag)<850 and re.fullmatch("[0-9a-f:]*",diag) else ""
+                print(f"stop:{stage}:{kind}:{safe}")
+                sys.exit(2)
+            print(result)
         run: |
           set -euo pipefail
           umask 022
           setup=$(command -v rustup)
-          test -f "$setup" && test -x "$setup" || exit 2
-          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
-          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
-            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          test -x "$setup"
           rc=0
-          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
-            /usr/bin/timeout -k 70s 1850s /usr/bin/python3.12 -IBS - \
-            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "$TEST_RUST" 2>/dev/null <<'FN_CONTROLLER'
-          import hashlib, re, sys, subprocess as sp
-          from types import ModuleType
-          from pathlib import Path
-
-          WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
-          PINS = {
-              "FN_PATCH1": "60fbff22b97369390d1bc4b29e5c15cbdc8fcc5354791d4192583ccc8c82952e",
-              "FN_PATCH2": "999c7bf4717852238572c78233b68a25aa0bd3f665fc92af92872da7eaf489d3",
-              "FN_PATCH3": "c42c64239d95be60cc445cd50b58bf5b3821cbd906816e8ff5f7e4089754b9ca",
-              "FN_GRAPH": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3",
-              "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_BUILD": "f4e04efb84cae63d6c19223030ba7e9de0f8b5ae57983f727f25984ddf0a7c57",
-              "FN_SMOKE": "6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832",
-              "FN_REGRESS": "2f1883957c801ad27a4684821302105aee403e781306c555159e224843cc0e80"
-          }
-          stage = "preflight"
-          driver = owner = None
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def payloads():
-              need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<480000)
-              lines = WF.read_bytes().split(b"\n")
-              data = {}
-              for block,pin in PINS.items():
-                  mark = ("          : <<'"+block+"'").encode("ascii")
-                  stop = ("          "+block).encode("ascii")
-                  need(lines.count(mark)==lines.count(stop)==1)
-                  start = lines.index(mark)+1
-                  rows = lines[start:lines.index(stop,start)]
-                  need(rows and all(not l or l.startswith(b" "*10) for l in rows))
-                  raw = b"".join(l[10:]+b"\n" for l in rows)
-                  need(hashlib.sha256(raw).hexdigest()==pin)
-                  data[block] = raw
-              return data
-
-          def module(name,raw):
-              need(hashlib.sha256(raw).hexdigest()==PINS[name])
-              m = ModuleType(name)
-              exec(compile(raw,name,"exec"),m.__dict__)
-              return m
-
-          def work(roots,transport,end):
-              global stage,driver
-              stage = "sources"
-              roots.both()
-              build = driver = module("FN_BUILD",data["FN_BUILD"])
-              need(build.W==Path.cwd() and build.S==owner.S and build.D==owner.D)
-              need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
-              need(transport is None and rust in build.REVS)
-              (build.S/"home").mkdir(mode=0o700)
-              (build.S/"bootstrap").mkdir(mode=0o700)
-              roots.both()
-              joined = data["FN_PATCH1"] + data["FN_PATCH2"] + data["FN_PATCH3"]
-              need(hashlib.sha256(joined).hexdigest()=="95ae32710898aad3fb8b7cf92b7fce73f8488862b357d3658c9beee17442fd9d")
-              receipt = build.build(roots,joined,data["FN_GRAPH"],commit,runid,rust,Path(setup))
-              roots.both()
-              need(350<len(receipt)<1024 and re.fullmatch(r"pr13:[a-f0-9:.]+",receipt))
-              driver = module("FN_REGRESS",data["FN_REGRESS"])
-              suite = driver.regress(build,roots,commit,runid,receipt,end,rust,data["FN_SMOKE"])
-              need(350<len(suite)<1024 and re.fullmatch(r"prreg13:[0-9a-f:.]+",suite))
-              return receipt+" "+suite
-
-          try:
-              _,commit,runid,setup,rust = sys.argv
-              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-              need(sys.version_info[:3]==(3,12,3) and Path(sys.executable)==Path("/usr/bin/python3.12"))
-              data = payloads()
-              owner = module("FN_OWNER",data["FN_OWNER"])
-              owner.cleanup_error = None
-              report = owner.guarded("calibrate",None,work)
-          except BaseException as error:
-              label = getattr(owner,"cleanup_error",None) or getattr(driver,"stage",stage)
-              if label not in ("preflight","sources","setup","published","patch","rustup","compiler","locked-graph",
-                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
-                               "create","transport","post","transport-cleanup","local-cleanup",
-                               "snapshot","wrap","imports","workspace","names"):
-                  label = "invalid"
-              kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("PR13 stop:"+label+":"+kind)
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" GITHUB_SHA="$GITHUB_SHA" \
+          CALIBRATE="$CALIBRATE" \
+            /usr/bin/timeout -k 70s 1810s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'BC_CONTROLLER'
+          import hashlib, os, sys
+          source = os.environ.pop("CALIBRATE")
+          if hashlib.sha256(source.encode()).hexdigest()!="966279cdc250bd01aebed3bc96ba43dd991dc497b878f5c85731592d5ca1fda8":
               sys.exit(2)
-          print(report)
-          FN_CONTROLLER
+          exec(compile(source,"calibrate","exec"),{"__name__":"__main__"})
+          BC_CONTROLLER
           ) || rc=$?
-          if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^PR13\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
-              printf '%s\n' "$report"
-            else
-              echo 'PR13 guard failed'
-            fi
+          test "$(git rev-parse HEAD)" = 3e12c670b2811ae779a3e4f413f2f8750423af41 || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          for path in target "$RUNNER_TEMP"/{phase-a,dense-work,headroom-ci,strict-core,strict-inputs,strict-core.jsonl,strict-sse.jsonl}; do
+            test ! -e "$path" && test ! -L "$path" || { echo 'BC cleanup unverified'; exit 2; }
+          done
+          if [[ "$rc" == 2 && "$report" =~ ^stop:[a-z-]+:(invalid|timeout):[0-9a-f:]*$ ]]; then
+            printf '%s\n' "$report"
             exit 2
           fi
-          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
-          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
-            test ! -e "$dir" && test ! -L "$dir" || exit 2
-          done
-          [[ "$report" =~ ^pr13:[a-f0-9:.]+\ prreg13:[a-f0-9:.]+$ ]] || exit 2
-          printf '%s\n' "$report"
+          if [[ "$rc" == 0 && "$report" =~ ^BC046:[0-9a-f:]+$ ]]; then
+            printf '%s\n' "$report"
+            exit 0
+          fi
+          echo 'BC unverified'
+          exit 2
