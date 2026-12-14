@@ -41,7 +41,44 @@ def _records():
     return records
 
 
+def _threshold_rows(extra):
+    # Reach all four strict recommendation boundaries together, then cross them.
+    score = 50 - extra
+    rows = [RequestMetrics("tool", _START, "demo", False, "optimize", 60_000 + 2 * extra, 0,
+                           cache_alignment_score=score, waste_signals={"json_bloat": 10_000 + extra,
+                                                                      "reread": 12, "reread_compressed": 8})]
+    return rows + [RequestMetrics(str(i), _START, "demo", False, "audit", 0, 0,
+                                  cache_alignment_score=score) for i in range(2 + extra)]
+
+
 class HistoryTests(unittest.TestCase):
+    def test_report_preview(self):
+        for records, titles in (
+            ([], ["Improve Cache Alignment", "Get Started"]),
+            (_records()[:1], ["Improve Cache Alignment", "Get Started"]),
+            (_threshold_rows(0), ["Continue Monitoring"]),
+            (_threshold_rows(1), ["Improve Cache Alignment", "Enable Tool Output Compression",
+                                  "Review Rolling Window Settings", "Switch to Optimize Mode", "Continue Monitoring"]),
+        ):
+            history = MetricHistory(records)
+            view = history.report_preview()
+            self.assertEqual([r["title"] for r in view["recommendations"]], titles)
+            self.assertEqual(view["stats"]["estimated_savings"], "unavailable")
+            self.assertEqual(view["period"], "All time")
+            view["recommendations"].clear()
+            self.assertEqual(len(history.report_preview()["recommendations"]), len(titles))
+            self.assertNotIn("estimated_savings", history.report_data()["stats"])
+            self.assertNotIn("estimated_savings", history.get_summary())
+        # Calendar labels stay local even when the UTC interval crosses midnight.
+        history = MetricHistory(_records())
+        start = datetime(2026, 1, 1, tzinfo=_JST)
+        end = _START.replace(tzinfo=timezone.utc)
+        self.assertEqual(history.report_preview(start)["period"], "Since 2026-01-01")
+        self.assertEqual(history.report_preview(end_time=end)["period"], "Until 2026-01-01")
+        view = history.report_preview(start, end)
+        self.assertEqual(view["period"], "2026-01-01 to 2026-01-01")
+        self.assertEqual(view["stats"]["total_requests"], 2)
+
     def test_summary_is_not_page_limited_or_clamped(self):
         history = MetricHistory(_records())
         self.assertEqual(len(history.get_metrics()), 100)
@@ -148,6 +185,32 @@ def _reference(path, original):
 
 
 class PairedHistoryTests(unittest.TestCase):
+    def test_unpriced_report_inputs(self):
+        import headroom as sdk
+        from headroom.reporting.generator import (
+            _build_waste_histogram, _generate_recommendations, _get_top_waste_requests,
+        )
+        from headroom.storage import SQLiteStorage
+
+        for rows in ([], _records(), _threshold_rows(0), _threshold_rows(1)):
+            history = MetricHistory(rows)
+            with SQLiteStorage(":memory:") as store:
+                for row in rows:
+                    store.save(sdk.RequestMetrics(**asdict(row)))
+                for lo, hi, period in ((None, None, "All time"), (_START, None, "Since 2026-01-01"),
+                                       (None, _START, "Until 2026-01-01"),
+                                       (_START + timedelta(days=1), _START, "2026-01-02 to 2026-01-01")):
+                    stats = store.get_summary_stats(lo, hi)
+                    before, after = stats["total_tokens_before"], stats["total_tokens_after"]
+                    stats["tpm_multiplier"] = before / max(after, 1) if before else 1.0
+                    stats["estimated_savings"] = "unavailable"
+                    bars = _build_waste_histogram(store, lo, hi)
+                    top = _get_top_waste_requests(store, lo, hi)
+                    self.assertEqual(history.report_preview(lo, hi), dict(
+                        period=period, stats=stats, waste_histogram=bars, top_requests=top,
+                        recommendations=_generate_recommendations(stats, bars, top),
+                    ))
+
     def test_public_create_usage_failure_and_stream_close(self):
         from headroom.tokenizers.estimator import EstimatingTokenCounter
 

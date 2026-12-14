@@ -122,13 +122,16 @@ impl SearchCompressor {
     /// `context` supplies BM25 relevance terms and `bias` scales them.
     /// Returns the input unchanged when every match is kept.
     pub fn compress(&self, content: &str, context: &str, bias: f64) -> SearchCompressionResult {
-        let lines: Vec<&str> = content.lines().collect();
-
         // Parse and group matches by file, preserving first-appearance order.
         let mut files: Vec<String> = Vec::new();
         let mut matches: Vec<ParsedMatch> = Vec::new();
         let mut per_file: Vec<Vec<usize>> = Vec::new();
-        for line in &lines {
+        for segment in content.split_inclusive('\n') {
+            // Score and group the same body as str::lines(), but keep the CR
+            // on verbatim rows: join_lines supplies only the LF. A lone final
+            // CR is part of the body, not a CRLF terminator.
+            let raw = segment.strip_suffix('\n').unwrap_or(segment);
+            let line = segment.strip_suffix("\r\n").unwrap_or(raw);
             if let Some(c) = match_line_re().captures(line) {
                 let file = c[1].to_string();
                 let index = match files.iter().position(|f| f == &file) {
@@ -143,7 +146,7 @@ impl SearchCompressor {
                 matches.push(ParsedMatch {
                     line_no: c[2].parse().unwrap_or(0),
                     content: c[3].to_string(),
-                    raw: line.to_string(),
+                    raw: raw.to_string(),
                 });
             }
             // Context lines (file-line-content), "--" separators and "N-M"
@@ -457,6 +460,66 @@ mod tests {
         assert!(lines[1].starts_with("  1:match content number 1"));
         assert!(lines[2].starts_with("  2:match content number 2"));
         assert!(result.compressed.contains("(5 of 8 matches shown)"));
+    }
+
+    #[test]
+    fn retained_rows_preserve_individual_line_endings() {
+        let compressor = SearchCompressor::default();
+        for (odd, even, final_ending) in [
+            ("\r\n", "\r\n", "\r\n"),
+            ("\n", "\n", "\n"),
+            ("\r\n", "\n", ""),
+            ("\n", "\r\n", "\r\n"),
+        ] {
+            let mut content = String::new();
+            let mut expected = String::new();
+            for i in 1..=12 {
+                let ending = if i == 12 { final_ending } else if i % 2 == 1 { odd } else { even };
+                let row = format!("src/a.rs:{i}:一致 {i}  \t{ending}");
+                content.push_str(&row);
+                if i <= 4 || i == 12 {
+                    expected.push_str(&row);
+                }
+            }
+            let result = compressor.compress(&content, "", 1.0);
+            let hash = ccr::ccr_hash(&content);
+            if final_ending.is_empty() {
+                expected.push('\n');
+            }
+            expected.push_str("(5 of 12 matches shown)");
+            if !final_ending.is_empty() {
+                expected.push('\n');
+            }
+            expected.push_str(&format!("\n[5 of 12 matches shown. Retrieve original: hash={hash}]"));
+            assert_eq!(result.compressed, expected);
+            assert_eq!(result.original, content);
+            assert_eq!(result.cache_key, Some(hash));
+            assert_eq!(result.original_match_count, 12);
+            assert_eq!(result.compressed_match_count, 5);
+            assert_eq!(result.files_affected, 1);
+            assert_eq!(result.compression_ratio, 5.0 / 12.0);
+        }
+    }
+
+    #[test]
+    fn crlf_does_not_change_keyword_selection_or_grouped_output() {
+        let compressor = SearchCompressor::new(SearchCompressorConfig {
+            group_by_file: true,
+            context_keywords: vec!["\r".into()],
+            ..Default::default()
+        });
+        let lf = grep_output(&[("src/a.rs", 12)]);
+        let mixed = lf.replace("number 6\n", "number 6\r\n");
+        let before = compressor.compress(&lf, "", 1.0);
+        let after = compressor.compress(&mixed, "", 1.0);
+        assert_ne!(lf, mixed);
+        assert!(!after.compressed.contains("  6:"));
+        assert_eq!(
+            after.compressed,
+            before.compressed.replace(&ccr::ccr_hash(&lf), &ccr::ccr_hash(&mixed))
+        );
+        assert_eq!(after.cache_key, Some(ccr::ccr_hash(&mixed)));
+        assert_eq!(after.original, mixed);
     }
 
     #[test]

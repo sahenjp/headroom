@@ -544,20 +544,22 @@ fn compress_tool_output(
         ContentType::JsonArray => compress_json_array(&original, query, store, summary)?,
         ContentType::SearchResults => {
             let r = SearchCompressor::default().compress(&original, query, 1.0);
-            if r.compressed.len() >= original.len() {
+            // A search preview can omit matches without emitting a marker.
+            // Only send a shorter result if the original is retrievable.
+            let Some(key) = r.cache_key.as_deref() else {
                 return Ok(false);
-            }
-            if let Some(key) = r.cache_key.as_deref() {
-                if !stash(
+            };
+            if r.compressed.len() >= original.len()
+                || !stash(
                     store,
                     key,
                     &original,
                     &r.compressed,
                     "search_compressor",
                     summary,
-                ) {
-                    return Ok(false);
-                }
+                )
+            {
+                return Ok(false);
             }
             summary.strategies.push("search_compressor".into());
             r.compressed
@@ -1681,6 +1683,123 @@ mod tests {
             assert!(!compress_text_in_place(&mut candidate, "", &cfg, None, &mut summary).unwrap());
             assert_eq!(candidate, text);
             assert!(summary.strategies.is_empty());
+        }
+    }
+
+    fn search_output(rows: usize) -> String {
+        let context = "chapter title and description ".repeat(8);
+        (1..=rows)
+            .map(|i| format!("docs/index.md:{i}:Chapter {i} {context}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn search_preview_without_a_marker_preserves_every_match() {
+        let cfg = RequestCompressConfig {
+            protect_all_tool_results: false,
+            protect_tool_results: Vec::new(),
+            ..Default::default()
+        };
+        let store = CompressionStore::open_memory().unwrap();
+        for rows in [6, 9] {
+            let original = search_output(rows);
+            assert!(original.len() >= cfg.min_chars_for_block_compression);
+            let tokens = EstimatingTokenCounter::default().count_text(&original);
+            assert!(tokens >= cfg.min_tokens_to_compress);
+            assert_eq!(detect_for_compression(&original), Some(ContentType::SearchResults));
+            let preview = SearchCompressor::default().compress(&original, "final", 1.0);
+            assert!(preview.compressed.len() < original.len());
+            assert!(preview.compressed_match_count < preview.original_match_count);
+            assert!(preview.cache_key.is_none());
+
+            let body = compressible_anthropic_tool_body(&original);
+            for storage in [None, Some(&store)] {
+                let result =
+                    compress_request_body(&body, WireFormat::Anthropic, &cfg, storage).unwrap();
+                assert!(matches!(result, CompressOutcome::Unchanged { .. }));
+                let mut text = original.clone();
+                let mut summary = CompressionSummary::default();
+                assert!(!compress_text_in_place(&mut text, "final", &cfg, storage, &mut summary)
+                    .unwrap());
+                assert_eq!(text, original);
+                assert!(summary.ccr_hashes.is_empty());
+                assert!(summary.strategies.is_empty());
+            }
+        }
+        assert!(store.is_empty().unwrap());
+    }
+
+    #[test]
+    fn search_marker_requires_a_stored_original() {
+        let cfg = RequestCompressConfig {
+            protect_all_tool_results: false,
+            protect_tool_results: Vec::new(),
+            ..Default::default()
+        };
+        let original = search_output(10);
+        let body = compressible_anthropic_tool_body(&original);
+        let result = compress_request_body(&body, WireFormat::Anthropic, &cfg, None).unwrap();
+        assert!(matches!(result, CompressOutcome::Unchanged { .. }));
+
+        let store = CompressionStore::open_memory().unwrap();
+        let result =
+            compress_request_body(&body, WireFormat::Anthropic, &cfg, Some(&store)).unwrap();
+        let CompressOutcome::Compressed { body, summary } = result else {
+            panic!("expected recoverable search compression");
+        };
+        let text = body["messages"][2]["content"][0]["content"].as_str().unwrap();
+        assert!(text.len() < original.len());
+        let key = headroom_core::ccr::extract_ccr_hash(text).unwrap();
+        assert_eq!(key, headroom_core::ccr::ccr_hash(&original));
+        assert_eq!(summary.ccr_hashes, vec![key.clone()]);
+        assert_eq!(summary.strategies, vec!["search_compressor".to_string()]);
+        assert_eq!(store.retrieve(&key).unwrap().original_content, original);
+    }
+
+    #[test]
+    fn search_mixed_endings_round_trip_on_both_wire_formats() {
+        let cfg = RequestCompressConfig {
+            protect_all_tool_results: false,
+            protect_tool_results: Vec::new(),
+            ..Default::default()
+        };
+        let mut original = String::new();
+        for (i, row) in search_output(12).lines().enumerate() {
+            original.push_str(row);
+            original.push_str(if i % 2 == 0 { "章末 \t\r\n" } else { "章末 \t\n" });
+        }
+        let anthropic = compressible_anthropic_tool_body(&original);
+        let mut openai = anthropic.clone();
+        openai["messages"][1] = json!({"role":"assistant","tool_calls":[
+            {"id":"tu_1","type":"function","function":{"name":"custom_tool","arguments":"{}"}}
+        ]});
+        openai["messages"][2] =
+            json!({"role":"tool","tool_call_id":"tu_1","content":original});
+        for (format, input) in [
+            (WireFormat::Anthropic, anthropic),
+            (WireFormat::OpenAi, openai),
+        ] {
+            let store = CompressionStore::open_memory().unwrap();
+            let result = compress_request_body(&input, format, &cfg, Some(&store)).unwrap();
+            let CompressOutcome::Compressed { body, summary } = result else {
+                panic!("expected search compression");
+            };
+            let content = &body["messages"][2]["content"];
+            let preview = match format {
+                WireFormat::Anthropic => content[0]["content"].as_str().unwrap(),
+                WireFormat::OpenAi => content.as_str().unwrap(),
+            };
+            let rows: Vec<_> = original.split_inclusive('\n').collect();
+            let kept = [rows[0], rows[1], rows[2], rows[3], rows[11]].concat();
+            assert!(preview.starts_with(&kept));
+            let key = headroom_core::ccr::ccr_hash(&original);
+            assert_eq!(headroom_core::ccr::extract_ccr_hash(preview), Some(key.clone()));
+            assert_eq!(summary.ccr_hashes, [key.clone()]);
+            assert!(summary.tokens_saved() > 0);
+            let saved = store.retrieve(&key).unwrap();
+            assert_eq!(saved.original_content.as_bytes(), original.as_bytes());
+            assert_eq!(saved.compressed_content, preview);
         }
     }
 

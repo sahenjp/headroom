@@ -708,6 +708,14 @@ filters use UTC; tied rows sort by descending request ID. The default
 page contains at most 100 rows. Summaries retain signed token changes.
 For numerical report inputs without the SDK, call
 `headroom_metric_history.MetricHistory(records).report_data()`.
+Use `MetricHistory(records).report_preview(start_time, end_time)` for the
+same snapshot with a date range and ordered v0.46.0 recommendations. Both
+times are optional. The label uses the supplied dates; filtering uses UTC.
+Fixed-offset bounds are a local extension: the upstream SQLite report
+helpers compare against naive UTC rows and can reject aware bounds.
+Monetary savings are always `"unavailable"`, not a quote or a charge.
+This is only the unpriced data for `generate_report`, not an SDK store,
+HTML renderer or file writer. Treat labels and IDs as untrusted plain text.
 
 The focused `verify_metric_history.py --reference` checks the snapshot
 against v0.46.0 SQLite and a synthetic transport. The full reference

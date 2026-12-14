@@ -2,6 +2,7 @@
 
 Usage: pass the RequestMetrics records from headroom_analysis.describe_result
 to MetricHistory, then call get_metrics(), get_summary() or report_data().
+report_preview() adds the unpriced report period and recommendations.
 No SDK import, file access, prices, model calls or implicit collection.
 Adapted from headroom/{client,storage/sqlite,reporting/generator}.py,
 af9f752c, © 2025 Headroom Contributors, Apache-2.0.
@@ -197,3 +198,65 @@ class MetricHistory:
         bars.sort(key=lambda b: b["tokens"], reverse=True)
         requests.sort(key=lambda entry: entry["tokens_saved"], reverse=True)
         return dict(stats=stats, waste_histogram=bars, top_requests=requests[:10])
+
+    def report_preview(self, start_time: datetime | None = None, end_time: datetime | None = None) -> dict[str, Any]:
+        """Return v0.46 report inputs without a clock, price lookup, HTML or storage."""
+        view = self.report_data(start_time, end_time)
+        # Window filtering uses UTC; the report labels the supplied calendar dates.
+        if start_time is not None and end_time is not None:
+            period = f"{start_time.date()} to {end_time.date()}"
+        elif start_time is not None:
+            period = f"Since {start_time.date()}"
+        elif end_time is not None:
+            period = f"Until {end_time.date()}"
+        else:
+            period = "All time"
+        view["period"] = period
+        view["stats"]["estimated_savings"] = "unavailable"
+        view["recommendations"] = _recommendations(view["stats"], view["waste_histogram"])
+        return view
+
+
+def _recommendations(stats, histogram):
+    """Keep the order and strict thresholds of the unpriced v0.46 report."""
+    totals = {bar["label"]: bar["tokens"] for bar in histogram}
+    advice = []
+    if stats["avg_cache_alignment"] < 50:
+        advice.append(dict(
+            title="Improve Cache Alignment",
+            description="Your cache alignment score is low. Consider moving dynamic content "
+                        "(dates, timestamps, session IDs) out of system prompts into user messages.",
+        ))
+    if totals["Tool JSON Bloat"] > 10_000:
+        advice.append(dict(
+            title="Enable Tool Output Compression",
+            description=f"Detected {totals['Tool JSON Bloat']:,} tokens of tool JSON bloat. "
+                        "Switch to 'optimize' mode and configure tool profiles to compress large tool outputs.",
+        ))
+    if totals["History Bloat"] > 50_000:
+        advice.append(dict(
+            title="Review Rolling Window Settings",
+            description=f"Detected {totals['History Bloat']:,} tokens of history bloat. "
+                        "Consider reducing keep_last_turns or increasing output_buffer_tokens.",
+        ))
+    audit, optimize = stats["audit_count"], stats["optimize_count"]
+    if audit > 2 * optimize:
+        advice.append(dict(
+            title="Switch to Optimize Mode",
+            description=f"{audit} requests in audit mode vs {optimize} in optimize. "
+                        "Consider switching default_mode to 'optimize' to realize token savings.",
+        ))
+    saved = stats["total_tokens_saved"]
+    if saved > 0:
+        advice.append(dict(
+            title="Continue Monitoring",
+            description=f"You've saved {saved:,} tokens so far. "
+                        f"Estimated cost savings: {stats['estimated_savings']}. Keep up the good work!",
+        ))
+    else:
+        advice.append(dict(
+            title="Get Started",
+            description="No optimizations applied yet. Try setting headroom_mode='optimize' "
+                        "on your next request to start seeing token savings.",
+        ))
+    return advice
