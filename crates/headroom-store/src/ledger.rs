@@ -21,6 +21,8 @@ pub const MAX_RETENTION_DAYS: i64 = 30;
 /// Compact the ledger when it exceeds this size (Python compaction threshold).
 pub const COMPACTION_BYTES: u64 = 1024 * 1024;
 
+const DAY_US: i128 = 86_400_000_000;
+
 /// Clamp non-finite floats (NaN / ±Infinity) to 0.0 so a corrupted counter
 /// can never poison the JSONL ledger or the stats aggregates (#47, #269).
 pub fn sanitize_finite(v: f64) -> f64 {
@@ -273,6 +275,59 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+// Explicit lookbacks need UTC instants, not the legacy second-resolution
+// parser used for compaction. Accept the ledger writers' ISO dates with
+// optional subseconds and Z, ±HH:MM or implicit UTC. Never guess a bad zone.
+fn report_timestamp_us(ts: &str) -> Option<i128> {
+    let (base, mut tail) = ts.split_at_checked(19)?;
+    if !base.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b'T' || b == b' ',
+        13 | 16 => b == b':',
+        _ => b.is_ascii_digit(),
+    }) {
+        return None;
+    }
+    let year = base[..4].parse::<i64>().ok()?;
+    let month = base[5..7].parse::<u32>().ok()?;
+    let day = base[8..10].parse::<u32>().ok()?;
+    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day)
+        || &base[11..13] > "23"
+        || &base[14..16] > "59"
+        || &base[17..19] > "59"
+    {
+        return None;
+    }
+    let mut fraction = 0;
+    if let Some(rest) = tail.strip_prefix('.') {
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let digits = n.min(6);
+        // Match datetime's microsecond precision, truncating extra digits.
+        fraction = rest[..digits].parse::<i128>().ok()? * 10_i128.pow((6 - digits) as u32);
+        tail = &rest[n..];
+    }
+    let offset_minutes = match tail.as_bytes() {
+        [] | [b'Z'] => 0,
+        [b'+' | b'-', h1, h2, b':', m1, m2]
+            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
+        {
+            let h = tail[1..3].parse::<i128>().ok()?;
+            let m = tail[4..6].parse::<i128>().ok()?;
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let sign = if tail.starts_with('-') { -1 } else { 1 };
+            sign * (h * 60 + m)
+        }
+        _ => return None,
+    };
+    Some(i128::from(parse_ts_ms(base)?) * 1_000 + fraction - offset_minutes * 60_000_000)
+}
+
 /// Append-only JSONL ledger.
 pub struct SavingsLedger {
     path: PathBuf,
@@ -334,6 +389,27 @@ impl SavingsLedger {
             .into_iter()
             .filter(|e| !older_than_retention(e))
             .collect()
+    }
+
+    /// Read-only report over an inclusive rolling lookback. Apply one clock
+    /// to every bucket and ranking; never trim the underlying ledger. The
+    /// native Today bucket remains a rolling 24h, not local midnight.
+    pub fn report_days(
+        &self,
+        days: u8,
+        now: std::time::SystemTime,
+    ) -> std::io::Result<serde_json::Value> {
+        if !(1..=MAX_RETENTION_DAYS).contains(&i64::from(days)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid lookback"));
+        }
+        let now_us = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid time"))?
+            .as_micros() as i128;
+        Ok(aggregate_with_age(&self.read_all_raw(), |ts| {
+            let age = now_us - report_timestamp_us(ts)?;
+            (age <= i128::from(days) * DAY_US).then_some(age)
+        }))
     }
 
     fn read_all_raw(&self) -> Vec<SavingsEvent> {
@@ -451,7 +527,13 @@ pub fn aggregate(events: &[SavingsEvent]) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    aggregate_with_age(events, |ts| Some(i128::from(now_ms - parse_ts_ms(ts)?) * 1_000))
+}
 
+fn aggregate_with_age(
+    events: &[SavingsEvent],
+    age_us: impl Fn(&str) -> Option<i128>,
+) -> serde_json::Value {
     let mut today = SavingsBucket::default();
     let mut week = SavingsBucket::default();
     let mut month = SavingsBucket::default();
@@ -463,18 +545,17 @@ pub fn aggregate(events: &[SavingsEvent]) -> serde_json::Value {
     // "Today" uses a rolling 24h window (documented deviation: the Python
     // ledger aggregates from local midnight).
     for e in events {
-        let Some(ts_ms) = parse_ts_ms(&e.ts) else {
+        let Some(age) = age_us(&e.ts) else {
             continue;
         };
-        let age = now_ms - ts_ms;
         bucket_add(&mut lifetime, e);
-        if age <= 86_400_000 {
+        if age <= DAY_US {
             bucket_add(&mut today, e);
         }
-        if age <= 7 * 86_400_000 {
+        if age <= 7 * DAY_US {
             bucket_add(&mut week, e);
         }
-        if age <= 30 * 86_400_000 {
+        if age <= 30 * DAY_US {
             bucket_add(&mut month, e);
         }
         if let Some(project) = &e.project {
@@ -578,6 +659,41 @@ mod tests {
             parse_ts_ms("2026-11-05T12:00:20.342Z"),
             Some(1_793_880_020_000)
         );
+    }
+
+    #[test]
+    fn explicit_report_dates_respect_offsets_and_reject_malformed_values() {
+        for stamp in [
+            "2026-11-05T12:00:20.123456Z",
+            "2026-11-05 12:00:20.123456",
+            "2026-11-05T21:00:20.123456789+09:00",
+            "2026-11-05T06:30:20.123456-05:30",
+            "2026-11-06T01:00:20.123456+13:00",
+        ] {
+            assert_eq!(report_timestamp_us(stamp), Some(1_793_880_020_123_456));
+        }
+        assert!(report_timestamp_us("2024-02-29T13:00:20.1Z").is_some());
+        for invalid in [
+            "",
+            "not a date",
+            "2026-02-29T12:00:20Z",
+            "2026-04-31T12:00:20Z",
+            "0000-01-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-11-05T24:00:00Z",
+            "2026-11-05T12:60:00Z",
+            "2026-11-05T12:00:60Z",
+            "2026-11-05T12:00:20.Z",
+            "2026-11-05T12:00:20+24:00",
+            "2026-11-05T12:00:20-05:60",
+            "2026-11-05T12:00:20+01:0x",
+            "2026-11-05T12:00:20.1+01",
+            "2026-11-05T12:00:20Zx",
+            "2026-11-05T12:00:2日",
+            "2026-11-05T12:00:20+あ:0",
+        ] {
+            assert_eq!(report_timestamp_us(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

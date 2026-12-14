@@ -113,6 +113,13 @@ enum Commands {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Limit all report sections to the last 1-30 days. Today uses 24h, not local midnight.
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u8).range(1..=30),
+            conflicts_with = "reset"
+        )]
+        days: Option<u8>,
         /// Reset (delete) the ledger.
         #[arg(long)]
         reset: bool,
@@ -505,7 +512,7 @@ async fn main() -> Result<()> {
             }).await
         }
         Commands::Doctor { port } => doctor(port).await,
-        Commands::Savings { json, reset } => savings(json, reset),
+        Commands::Savings { json, days, reset } => savings(json, days, reset),
         Commands::Retrieve { hash } => retrieve(&hash),
         Commands::Mcp { command, proxy_url } => {
             if command != "serve" {
@@ -895,15 +902,26 @@ fn is_loopback_host(host: &str) -> bool {
         || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-fn savings(json_output: bool, reset: bool) -> Result<()> {
+fn savings_report(
+    ledger: &SavingsLedger,
+    days: Option<u8>,
+    now: std::time::SystemTime,
+) -> Result<serde_json::Value> {
+    match days {
+        Some(days) => Ok(ledger.report_days(days, now)?),
+        None => Ok(headroom_store::ledger::aggregate(&ledger.read_all())),
+    }
+}
+
+fn savings(json_output: bool, days: Option<u8>, reset: bool) -> Result<()> {
     let ledger = SavingsLedger::open_default();
     if reset {
+        anyhow::ensure!(days.is_none(), "--days is for reports only");
         ledger.reset()?;
         println!("ledger reset");
         return Ok(());
     }
-    let events = ledger.read_all();
-    let aggregated = headroom_store::ledger::aggregate(&events);
+    let aggregated = savings_report(&ledger, days, std::time::SystemTime::now())?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&aggregated)?);
         return Ok(());
@@ -1008,6 +1026,110 @@ mod tests {
     use super::*;
 
     const DEFAULT_ANTHROPIC: &str = "https://api.anthropic.com";
+
+    #[test]
+    fn savings_days_is_bounded_and_never_combines_with_reset() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["headroom", "savings"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["--json"]).unwrap().command,
+            Commands::Savings { json: true, days: None, reset: false }
+        ));
+        assert!(matches!(
+            parse(&["--reset"]).unwrap().command,
+            Commands::Savings { days: None, reset: true, .. }
+        ));
+        for value in ["0", "31", "256", "-1", "", "1.5", "x", "--reset"] {
+            assert!(parse(&["--days", value]).is_err());
+            assert!(parse(&["--reset", "--days", value]).is_err());
+        }
+        assert!(parse(&["--days"]).is_err());
+        assert!(parse(&["--days", "2", "--days", "1"]).is_err());
+        assert!(parse(&["--reset", "--days=1"]).is_err());
+        assert!(parse(&["--days", "30", "--json", "--reset"]).is_err());
+    }
+
+    #[test]
+    fn savings_days_bounds_all_sections_at_one_instant() {
+        use headroom_store::ledger::SavingsEvent;
+        use std::io::Write;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        // 2026-11-05 12:00:20.123456 UTC. Keep exact inclusive boundaries
+        // distinct from a row one microsecond earlier, including offsets.
+        let now = UNIX_EPOCH + Duration::from_micros(1_793_880_020_123_456);
+        let mut raw = Vec::new();
+        for (name, tokens, ts) in [
+            ("today", 1, "2026-11-05T10:00:20Z"),
+            ("yesterday", 2, "2026-11-04T23:00:20.000+00:00"),
+            ("edge", 4, "2026-11-03T21:00:20.123456+09:00"),
+            ("older", 8, "2026-11-03T06:30:20.123455-05:30"),
+            ("week", 16, "2026-10-29T12:00:20.123456Z"),
+            ("month", 32, "2026-10-06T12:00:20.123456Z"),
+            ("expired", 64, "2026-10-06T12:00:20.123455Z"),
+            ("invalid", 128, "2026-11-05T11:00:20+25:00"),
+        ] {
+            let mut event = SavingsEvent::new_proxy(name, name, tokens, 0).with_project(name);
+            event.ts = ts.to_owned();
+            event.cost_usd = tokens as f64;
+            writeln!(raw, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        }
+        raw.extend_from_slice(b"not JSON\n");
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("headroom-days-{}-{nonce}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&raw).unwrap();
+        drop(file);
+        let ledger = SavingsLedger::open(path.clone());
+        let report = |n: &str, at| {
+            let cli =
+                Cli::try_parse_from(["headroom", "savings", "--days", n, "--json"]).unwrap();
+            let Commands::Savings { days: Some(days), json: true, reset: false } = cli.command
+            else {
+                panic!("unexpected savings arguments");
+            };
+            savings_report(&ledger, Some(days), at).unwrap()
+        };
+        for (days, count, sum, week) in [
+            ("1", 2_usize, 3_i64, 3),
+            ("2", 3, 7, 7),
+            ("7", 5, 31, 31),
+            ("30", 6, 63, 31),
+        ] {
+            let result = report(days, now);
+            assert_eq!(result["lifetime"]["calls"], count);
+            for section in [&result["lifetime"], &result["windows"]["last_30_days"]] {
+                assert_eq!(section["tokens_before"], sum);
+                assert_eq!(section["tokens_saved"], sum);
+                assert_eq!(section["cost_usd"], sum as f64);
+            }
+            // Native Today is the last 24h (3), not UTC midnight (1).
+            assert_eq!(result["windows"]["today"]["tokens_saved"], 3);
+            assert_eq!(result["windows"]["last_7_days"]["tokens_saved"], week);
+            for group in ["by_model", "by_client", "by_project"] {
+                let rows = &result[group];
+                let values: Vec<_> = match rows {
+                    serde_json::Value::Array(a) => a.iter().collect(),
+                    serde_json::Value::Object(o) => o.values().collect(),
+                    _ => panic!("unexpected {group} shape"),
+                };
+                assert_eq!(values.len(), count);
+                let total: i64 = values.iter().map(|r| r["tokens_saved"].as_i64().unwrap()).sum();
+                assert_eq!(total, sum);
+            }
+        }
+        let empty = report("1", now + Duration::from_secs(172_800));
+        assert_eq!(empty["lifetime"]["calls"], 0);
+        assert_eq!(empty["by_model"], serde_json::json!([]));
+        assert_eq!(empty["by_client"], serde_json::json!([]));
+        assert_eq!(empty["by_project"], serde_json::json!({}));
+        assert!(ledger.report_days(0, now).is_err());
+        assert!(ledger.report_days(31, now).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn parses_route_with_default_anthropic_url() {
