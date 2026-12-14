@@ -1,4 +1,4 @@
-name: Headroom cloud rollout and batch regression
+name: Headroom bounded Python SDK preview
 
 on:
   push:
@@ -12,16 +12,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ss2:
-    name: SS2 / Rust ${{ matrix.rust }} / 835 tests and offline report and wrapper checks
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        rust: ["1.89.0", "1.100.1"]
+  ss3:
+    name: SS3 / CPython 3.12 / 14 tests and two isolated import orders
     if: >-
-      github.event.before == 'f8cf981769509af31ec2545078c0a7a36a430e3f' &&
-      github.event.head_commit.message == 'ci: verify cloud rollout and batch f7b420d7 a87e7273 f8cf9817 1d942c0b'
+      github.event.before == '69317e989dbe292ef354d53d543497840d810ae1' &&
+      github.event.head_commit.message == 'ci: verify bounded SDK preview a8f71785 f0ccef54 69317e98 d31195d3'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -29,9 +24,8 @@ jobs:
         github.event.forced == false && github.run_attempt == '1' &&
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
-      TEST_RUST: ${{ matrix.rust }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 8
     defaults:
       run:
         shell: bash
@@ -67,1601 +61,949 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=f8cf981769509af31ec2545078c0a7a36a430e3f
+          parent=69317e989dbe292ef354d53d543497840d810ae1
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 755845776166074de6a59a0164f48cf1be24682d
+          test "$(git rev-parse "$parent:$workflow")" = 96f61ea297a6876694edc40572f536978e3a06c6
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify cloud rollout and batch f7b420d7 a87e7273 f8cf9817 1d942c0b'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify bounded SDK preview a8f71785 f0ccef54 69317e98 d31195d3'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = f84da47e4b9f7ad246699f321fc7a26580809722
+          test "$(git rev-parse "$parent^{tree}")" = e314aa15c7ffbfa4ffdee7da068d4be9aa5a440b
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = d5ea6a467683512aca0023db82256c2e2223d410d1f3fc53181426e95811882c
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = dff4691b7e9990d5662bd0dcaf2b274a81f9dd8012fea33207d1894756f469a5
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
-      - name: Reviewed product diff 1 of 4 (ctx marks one blank context space)
+      - name: Reviewed preview diff 1 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH1'
-          diff --git a/crates/headroom-cli/src/native_proxy.rs b/crates/headroom-cli/src/native_proxy.rs
-          index 0dc5469a665e7053f028336d2788e6ffbd90f8e8..e797736c9296847317902837a6ef8590165196ae 100644
-          --- a/crates/headroom-cli/src/native_proxy.rs
-          +++ b/crates/headroom-cli/src/native_proxy.rs
-          @@ -34,6 +34,15 @@ pub struct Options {
-               /// False vetoes native Bedrock; an effective enablement fails before binding.
-               #[arg(long, env = "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE", action = clap::ArgAction::Set)]
-               enable_bedrock_native: Option<bool>,
-          +    /// Require binary EventStream framing and both CRCs on Bedrock streaming POSTs.
-          +    /// Omit for the original relay. Explicit false is rejected. No native signing.
-          +    #[arg(
-          +        long,
-          +        env = "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC",
-          +        hide_env_values = true,
-          +        action = clap::ArgAction::Set
-          +    )]
-          +    bedrock_validate_eventstream_crc: Option<bool>,
-               /// Bind a loopback IPv4 or IPv6 socket.
-               #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
-               listen: SocketAddr,
-          @@ -84,9 +93,10 @@ pub struct Options {
-               #[arg(long, env = "HEADROOM_PROXY_ENABLE_VERTEX_NATIVE", default_value_t = false, action = clap::ArgAction::Set)]
-               enable_vertex_native: bool,
-               /// Dedicated Vertex Claude listener: one project, exact regional origin, caller Bearer.
-          -    #[arg(long, requires = "vertex_region")]
-          +    #[arg(long)]
-               vertex_caller_project: Option<String>,
-               /// Location for the dedicated Vertex listener, e.g. us-central1.
-          +    /// Overrides HEADROOM_PROXY_VERTEX_REGION for an explicit caller project.
-               #[arg(long, requires = "vertex_caller_project")]
-               vertex_region: Option<String>,
-               /// Require a literal HTTP loopback endpoint and fixture-only.* synthetic tokens.
-          @@ -207,10 +217,31 @@ impl Options {
-                   )
-               }
-          =ctx=
-          +    // Reading the region must never opt an ordinary listener into Vertex.
-          +    // An explicit CLI value wins even if the ambient value is invalid.
-          +    fn resolve_vertex_region(
-          +        &mut self,
-          +        from_env: impl FnOnce() -> Option<std::ffi::OsString>,
-          +    ) -> anyhow::Result<()> {
-          +        if self.vertex_caller_project.is_some() && self.vertex_region.is_none() {
-          +            let region = from_env()
-          +                .and_then(|value| value.into_string().ok())
-          +                .filter(|value| !value.is_empty())
-          +                .ok_or_else(|| {
-          +                    anyhow::anyhow!(
-          +                        "Vertex requires --vertex-region or HEADROOM_PROXY_VERTEX_REGION"
-          +                    )
-          +                })?;
-          +            self.vertex_region = Some(region);
-          +        }
-          +        Ok(())
-          +    }
+          diff --git a/adapters/python-compat/headroom_decoder.py b/adapters/python-compat/headroom_decoder.py
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..48cb469affbd2eb667dc0309b214f2ea6674c249
+          --- /dev/null
+          +++ b/adapters/python-compat/headroom_decoder.py
+          @@ -0,0 +1,372 @@
+          +"""Independent, in-process v0.46.0 csv-schema reader (Python 3.11+).
           +
-               pub async fn run(mut self) -> anyhow::Result<()> {
-                   if self.enable_vertex_native {
-                       anyhow::bail!("Vertex ADC is unsupported; use --vertex-caller-project and --vertex-region for caller authorization");
-                   }
-          +        self.resolve_vertex_region(|| std::env::var_os("HEADROOM_PROXY_VERTEX_REGION"))?;
-                   let rollout = self.rollout()?;
-                   if self.unsafe_allow_unstable_features {
-                       eprintln!(
-          @@ -238,6 +269,11 @@ impl Options {
-                           Toggle::Enabled
-                       ))
-                       .with_auth_mode_policy(matches!(self.auth_mode_policy_enforcement, Toggle::Enabled));
-          +        match self.bedrock_validate_eventstream_crc {
-          +            Some(true) => profile = profile.with_bedrock_crc_validation(),
-          +            Some(false) => anyhow::bail!("Bedrock CRC validation must be true when specified"),
-          +            None => {}
-          +        }
-                   if let Some(raw) = self.proxy_token.take() {
-                       let token = raw
-                           .to_str()
-          @@ -355,6 +391,29 @@ mod tests {
-                   assert!(!policy.responses_enabled());
-               }
-          =ctx=
-          +    #[tokio::test]
-          +    async fn bedrock_crc_is_explicit_and_cannot_disable_verification() {
-          +        let parse = |value: &str| {
-          +            Options::try_parse_from([
-          +                "headroom-proxy",
-          +                "--upstream",
-          +                "http://127.0.0.1:8888",
-          +                "--bedrock-validate-eventstream-crc",
-          +                value,
-          +            ])
-          +        };
-          +        assert_eq!(
-          +            parse("true").unwrap().bedrock_validate_eventstream_crc,
-          +            Some(true)
-          +        );
-          +        assert!(parse("ignored").is_err());
-          +        let error = tokio::time::timeout(Duration::from_secs(2), parse("false").unwrap().run())
-          +            .await
-          +            .expect("explicit false must fail before serving")
-          +            .unwrap_err();
-          +        assert!(error.to_string().contains("CRC validation must be true"));
-          +    }
+          +Implements the wire grammar in headroom-core/.../compaction/formatter.rs
+          +and public API of headroom/transforms/compaction_codec.py at af9f752c.
+          +Adapted for the local SDK, © 2025 Headroom Contributors, Apache-2.0.
+          +This is not a token counter, subprocess wrapper or general CSV importer.
           +
-               #[test]
-               fn metadata_only_requires_the_master_switch_and_rejects_live_zone() {
-                   let parse = |extra: &[&str]| {
-          @@ -392,6 +451,44 @@ mod tests {
-                   assert!(parse(&["--compression", "--compression-max-body-bytes", "0B"]).is_err());
-               }
-          =ctx=
-          +    #[test]
-          +    fn vertex_region_is_scoped_to_an_explicit_project_and_cli_wins() {
-          +        let parse = |extra: &[&str]| {
-          +            Options::try_parse_from(
-          +                ["headroom-proxy", "--upstream", "http://127.0.0.1:8888"]
-          +                    .into_iter()
-          +                    .chain(extra.iter().copied()),
-          +            )
-          +        };
-          +        let mut ordinary = parse(&[]).unwrap();
-          +        ordinary
-          +            .resolve_vertex_region(|| panic!("ambient read"))
-          +            .unwrap();
-          +        assert!(ordinary.vertex_region.is_none());
-          +        assert!(parse(&["--vertex-region", "us-central1"]).is_err());
+          +Conservative local limits, stricter than upstream: 4 MiB input (including
+          +a JSON envelope), 16,384 total table rows, 131,072 layout/value units,
+          +4 MiB of charged UTF-8 and 32 MiB of projected materialization per render.
+          +Each unit reserves 256 bytes and each charged UTF-8 byte reserves six for
+          +escaping. Units include containers, columns, row slots even if missing,
+          +path components, bucket runs and a preflight bound for JSON objects.
+          +String charges include keys, expanded legend values and nested wire text.
+          +These are admission limits, not measurements of Python heap or process RSS.
+          +Any overrun returns None, not partial rows. The cheap detector accepts a
+          +larger input; detection never guarantees that expansion will be admitted.
+          +"""
           +
-          +        let mut caller = parse(&["--vertex-caller-project", "demo-project"]).unwrap();
-          +        assert!(caller.resolve_vertex_region(|| None).is_err());
-          +        assert!(caller.resolve_vertex_region(|| Some("".into())).is_err());
-          +        assert!(caller.vertex_region.is_none());
-          +        caller
-          +            .resolve_vertex_region(|| Some("us-central1".into()))
-          +            .unwrap();
-          +        assert_eq!(caller.vertex_region.as_deref(), Some("us-central1"));
+          +from __future__ import annotations
           +
-          +        let mut explicit = parse(&[
-          +            "--vertex-caller-project",
-          +            "demo-project",
-          +            "--vertex-region",
-          +            "europe-west2",
-          +        ])
-          +        .unwrap();
-          +        explicit
-          +            .resolve_vertex_region(|| panic!("ambient value must not override CLI"))
-          +            .unwrap();
-          +        assert_eq!(explicit.vertex_region.as_deref(), Some("europe-west2"));
-          +    }
+          +import json
+          +import re
+          +from typing import Any
           +
-               #[test]
-               fn sizes_and_deadlines_are_bounded_and_explicit() {
-                   assert_eq!(body_limit("100MB").unwrap(), 100_000_000);
-          diff --git a/crates/headroom-proxy/src/bedrock/eventstream.rs b/crates/headroom-proxy/src/bedrock/eventstream.rs
-          index 6d0da29473561758fe3928de32369dafae8f7ada..6b5495f29db398929f8bb1002af74a7a0dc547a9 100644
-          --- a/crates/headroom-proxy/src/bedrock/eventstream.rs
-          +++ b/crates/headroom-proxy/src/bedrock/eventstream.rs
-          @@ -126,6 +126,17 @@ impl EventStreamParser {
-               /// Validate the prelude before waiting for the whole message. A CRC
-               /// or length error is terminal; discard this parser on such an error.
-               pub fn next_message(&mut self) -> Result<Option<EventStreamMessage>, ParseError> {
-          +        let Some((message, middle)) = self.next_frame()? else {
-          +            return Ok(None);
-          +        };
-          +        let headers = parse_headers(message.slice(12..middle))?;
-          +        let payload = message.slice(middle..message.len() - 4);
-          +        Ok(Some(EventStreamMessage { headers, payload }))
-          +    }
+          +__all__ = ["expand_compacted", "is_compacted"]
           +
-          +    /// Return the original wire frame and payload offset after checking
-          +    /// lengths and configured CRCs. Typed decoding is left to next_message.
-          +    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, usize)>, ParseError> {
-                   if self.buf.len() < 12 {
-                       return Ok(None);
-                   }
-          @@ -170,11 +181,8 @@ impl EventStreamParser {
-                           return Err(ParseError::MessageCrcMismatch { expected, got });
-                       }
-                   }
-          -        let message = self.buf.split_to(len).freeze();
-          -        let middle = 12 + headers_length as usize;
-          -        let headers = parse_headers(message.slice(12..middle))?;
-          -        let payload = message.slice(middle..end);
-          -        Ok(Some(EventStreamMessage { headers, payload }))
-          +        let frame = self.buf.split_to(len).freeze();
-          +        Ok(Some((frame, 12 + headers_length as usize)))
-               }
-           }
-          =ctx=
-          diff --git a/crates/headroom-proxy/src/fixed_compression.rs b/crates/headroom-proxy/src/fixed_compression.rs
-          index f058b2ed59dfce298845c0ad70eea399907fa643..cd2773f3f7661787e76201286a785cfc5b8171b7 100644
-          --- a/crates/headroom-proxy/src/fixed_compression.rs
-          +++ b/crates/headroom-proxy/src/fixed_compression.rs
-          @@ -294,10 +294,8 @@ impl Policy {
-                           }
-                       }
-                   };
-          -        let transformed = live_tail
-          -            && self.local_tables
-          -            && original.len() <= 196_608
-          -            && fixed_tables::apply(lane, &mut body);
-          +        let local_table = live_tail && self.local_tables && original.len() <= 196_608;
-          +        let transformed = local_table && fixed_tables::apply(lane, &mut body);
-                   let model = body
-                       .get("model")
-                       .and_then(Value::as_str)
-          @@ -307,6 +305,11 @@ impl Policy {
-                           Ok(wire) if wire.len() <= self.ceiling => Bytes::from(wire),
-                           _ => return (original, None, false),
-                       }
-          +        } else if local_table && lane == Lane::Anthropic {
-          +            fixed_tables::paired_table(&original, &body)
-          +                .filter(|wire| wire.len() <= self.ceiling)
-          +                .map(Bytes::from)
-          +                .unwrap_or(original)
-                   } else {
-                       original
-                   };
-          @@ -516,6 +519,110 @@ mod tests {
-                   }
-               }
-          =ctx=
-          +    fn paired_table_fixture() -> Value {
-          +        let rows: Vec<Value> = (0..10)
-          +            .map(|i| json!({"id":i,"kind":"row","value":format!("repeat-{}", i % 5),"status":"ok"}))
-          +            .collect();
-          +        json!({"model":"claude-3-5-sonnet-20241022","max_tokens":128,"messages":[
-          +            {"role":"user","content":"first prompt"},
-          +            {"role":"assistant","content":"previous answer"},
-          +            {"role":"user","content":"show rows"},
-          +            {"role":"assistant","content":[
-          +                {"type":"tool_use","name":"get_rows","id":"t1","input":{"key":"value"}}
-          +            ]},
-          +            {"role":"user","content":[
-          +                {"type":"tool_result","tool_use_id":"t1","content":serde_json::to_string(&rows).unwrap()}
-          +            ]}
-          +        ]})
-          +    }
+          +_MAX_BYTES = 64 << 20
+          +_MAX_DECODE_BYTES = 4 << 20
+          +_MAX_ROWS = 16_384
+          +_MAX_UNITS = 131_072
+          +_MAX_OUTPUT_UTF8 = 4 << 20
+          +_MAX_MATERIAL = 32 << 20
+          +_MARKERS = ("<<ccr:", "__dropped:", "_ccr_dropped", "Retrieve more: hash=", "$serde_json::private::")
+          +_INTEGER = re.compile(r"(?:0|[1-9][0-9]{0,17})")
+          +_HEADER = re.compile(r"\[([0-9]+)(\+?)\]\{(.*)\}(?: __dict:([0-9]+))?")
+          +_COLUMN_TYPES = {"int", "float", "bool", "json", "null", "table", "string"}
+          +_SEPARATOR = re.compile('[,\n\r"]')
+          +_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+          +_MISSING = object()
           +
-          +    #[test]
-          +    fn local_tables_change_only_the_unmarked_paired_result_string() {
-          +        let body = paired_table_fixture();
-          +        let text = body["messages"][4]["content"][0]["content"].as_str().unwrap();
-          +        let encoded = serde_json::to_string(text).unwrap();
-          +        let compact = serde_json::to_string(&fixed_tables::table(text).unwrap()).unwrap();
-          +        let raw = serde_json::to_string_pretty(&body)
-          +            .unwrap()
-          +            .replace("first prompt", r"first\u0020prompt")
-          +            .replace(r#""value""#, r#""valu\u0065""#)
-          +            .replace('\n', "\r\n");
-          +        let expected = raw.replacen(&encoded, &compact, 1);
-          +        assert!(expected.len() < raw.len());
-          +        let h = sample();
-          +        let mut p = policy(false);
-          +        assert_eq!(
-          +            apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
-          +            raw.as_bytes()
-          +        );
-          +        for auto_frozen in [true, false] {
-          +            p.configure_local(true, auto_frozen, "off");
-          +            let wire = apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0;
-          +            assert_eq!(wire.as_ref(), expected.as_bytes());
-          +            assert_eq!(apply(&p, Lane::Anthropic, &h, &wire).0, wire);
-          +            p.configure_local(false, auto_frozen, "off");
-          +            assert_eq!(
-          +                apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
-          +                raw.as_bytes()
-          +            );
-          +        }
-          +    }
           +
-          +    #[test]
-          +    fn paired_tables_decline_protected_ambiguous_and_unmatched_turns() {
-          +        let base = paired_table_fixture();
-          +        let h = sample();
-          +        let mut p = policy(false);
-          +        for auto_frozen in [true, false] {
-          +            p.configure_local(true, auto_frozen, "off");
-          +            let unchanged = |wire: &str| {
-          +                assert_eq!(
-          +                    apply(&p, Lane::Anthropic, &h, wire.as_bytes()).0.as_ref(),
-          +                    wire.as_bytes()
-          +                );
-          +            };
-          +            for (path, value) in [
-          +                ("/messages/0/role", json!("assistant")),
-          +                ("/messages/0/content", json!([{"type":"text","text":"prefix","cache_control":{}}])),
-          +                ("/messages/3/content/0/name", json!("local_HEADROOM_RETRIEVE")),
-          +                ("/messages/3/content/0/id", json!("other")),
-          +                ("/messages/3/content/0/input", json!(null)),
-          +                ("/messages/4/content/0/tool_use_id", json!("")),
-          +                ("/messages/4/content/0/content", json!("short")),
-          +                ("/messages/0/content", base["messages"][4]["content"][0]["content"].clone()),
-          +            ] {
-          +                let mut body = base.clone();
-          +                *body.pointer_mut(path).unwrap() = value;
-          +                unchanged(&body.to_string());
-          +            }
-          +            for path in ["", "/messages/0", "/messages/3/content/0", "/messages/4/content/0"] {
-          +                let mut body = base.clone();
-          +                body.pointer_mut(path).unwrap()["cache_control"] = Value::Null;
-          +                unchanged(&body.to_string());
-          +            }
-          +            for i in [3, 4] {
-          +                let mut body = base.clone();
-          +                let blocks = body["messages"][i]["content"].as_array_mut().unwrap();
-          +                blocks.push(blocks[0].clone());
-          +                unchanged(&body.to_string());
-          +            }
-          +            let raw = base.to_string();
-          +            unchanged(&raw.replace("get_rows", "get_rows\",\"name\":\"get_rows"));
-          +            unchanged(&raw.replace("repeat-", r"r\u0065peat-"));
-          +            let other = &base["messages"][4]["content"][0]["content"];
-          +            let shadow = raw
-          +                .replace("repeat-", r"r\u0065peat-")
-          +                .replace(r#""first prompt""#, &other.to_string());
-          +            unchanged(&shadow);
-          +            for key in ["content-digest", "x-headroom-bypass"] {
-          +                let mut protected = h.clone();
-          +                protected.insert(key, HeaderValue::from_static("true"));
-          +                let wire = apply(&p, Lane::Anthropic, &protected, raw.as_bytes()).0;
-          +                assert_eq!(wire.as_ref(), raw.as_bytes());
-          +            }
-          +        }
-          +    }
+          +def _unwrap(text):
+          +    if text[:1] == '"':
+          +        try:
+          +            return json.loads(text)
+          +        except (ValueError, TypeError):
+          +            pass
+          +    return text
           +
-               #[test]
-               fn signed_bypassed_ambiguous_and_compressed_bodies_stay_exact() {
-                   let p = policy(true);
+          +
+          +def _fits(text, limit=None):
+          +    # Charge the wrapper before JSON decoding. Avoid an additional UTF-8
+          +    # allocation proportional to an entire non-ASCII render.
+          +    if limit is None:
+          +        limit = _MAX_BYTES
+          +    if not isinstance(text, str) or not text or len(text) > limit:
+          +        return False
+          +    if text.isascii():
+          +        return True
+          +    remaining = limit
+          +    try:
+          +        for offset in range(0, len(text), 32768):
+          +            remaining -= len(text[offset:offset + 32768].encode("utf-8"))
+          +            if remaining < 0:
+          +                return False
+          +    except UnicodeError:
+          +        return False
+          +    return True
+          +
+          +
+          +def is_compacted(text: str) -> bool:
+          +    """Structural check only. Reject invalid UTF-8 or input over 64 MiB.
+          +
+          +    This local bound is stricter than the v0.46.0 detector. As with
+          +    expand_compacted, it also applies to the JSON-string envelope.
+          +    """
+          +    if not _fits(text):
+          +        return False
+          +    inner = _unwrap(text)
+          +    if inner is not text and not _fits(inner):
+          +        return False
+          +    first = inner.lstrip().partition("\n")[0]
+          +    if first.startswith("__buckets:"):
+          +        return True
+          +    count, sep, rest = first.partition("]")
+          +    return bool(sep and count.startswith("[") and count[1:].removesuffix("+").isdigit()
+          +                and rest.startswith("{") and "}" in rest)
+          +
+          +
+          +def _index(value):
+          +    if not _INTEGER.fullmatch(value):
+          +        raise ValueError
+          +    return int(value)
+          +
+          +
+          +def _reject_constant(_):
+          +    raise ValueError
+          +
+          +
+          +class _Pairs(list):
+          +    """Preserve repeated object members until validation."""
+          +
+          +
+          +def _json_value(value):
+          +    # Deliberately separate "not JSON" (the original text) from a valid
+          +    # but ambiguous/oversize tree (reject the whole render). Even members
+          +    # later overwritten by a duplicate key must be examined.
+          +    oversized = False
+          +
+          +    def number(token):
+          +        nonlocal oversized
+          +        if len(token) + bool(re.search("[Ee][0-9]", token)) > 640:
+          +            oversized = True
+          +            return 0
+          +        return float(token) if any(c in token for c in ".eE") else int(token)
+          +
+          +    def collapse(node):
+          +        if isinstance(node, _Pairs):
+          +            return {key: collapse(entry) for key, entry in node}
+          +        if isinstance(node, list):
+          +            return [collapse(entry) for entry in node]
+          +        return node
+          +
+          +    try:
+          +        root = json.loads(value, parse_float=number, parse_int=number,
+          +                          parse_constant=_reject_constant, object_pairs_hook=_Pairs)
+          +    except (ValueError, RecursionError):
+          +        return value
+          +    # Check all keys before falling back to opaque text for invalid
+          +    # Unicode/depth. Do not recurse on invalid deeply nested input.
+          +    valid = True
+          +    pending = [(root, 0)]
+          +    while pending:
+          +        entry, depth = pending.pop()
+          +        if isinstance(entry, str):
+          +            try:
+          +                entry.encode("utf-8")
+          +            except UnicodeError:
+          +                valid = False
+          +        elif isinstance(entry, list):
+          +            if depth >= 127:
+          +                valid = False
+          +            if isinstance(entry, _Pairs):
+          +                for name, item in entry:
+          +                    if name.startswith(_MARKERS[-1]):
+          +                        raise ValueError
+          +                    pending.append((name, depth))
+          +                    pending.append((item, depth + 1))
+          +            else:
+          +                pending.extend((item, depth + 1) for item in entry)
+          +    if not valid:
+          +        return value
+          +    parsed = collapse(root)
+          +    if oversized or isinstance(parsed, dict) and "_compaction" in parsed:
+          +        raise ValueError
+          +    return parsed
+          +
+          +
+          +class _Reader:
+          +    """One render cursor. Nested renders share a cumulative expansion allowance."""
+          +
+          +    def __init__(self, text, size):
+          +        self.remaining = 64 * len(text)
+          +        self.size = size
+          +        self.text, self.pos = text, 0
+          +        self.rows_left = _MAX_ROWS
+          +        self.units_left = _MAX_UNITS
+          +        self.utf8_left = _MAX_OUTPUT_UTF8
+          +        self.material_left = _MAX_MATERIAL
+          +
+          +    def reserve(self, units=0, written=0):
+          +        self.units_left -= units
+          +        self.utf8_left -= written
+          +        self.material_left -= 256 * units + 6 * written
+          +        if min(self.units_left, self.utf8_left, self.material_left) < 0:
+          +            raise ValueError
+          +
+          +    def json_cell(self, value):
+          +        # Before json.loads: each array/object may have a first element,
+          +        # each comma adds a sibling and each colon a member value. Count
+          +        # punctuation in strings too, and reserve for the collapsed copy.
+          +        potential = 1 + sum(value.count(ch) for ch in "[{,:")
+          +        self.reserve(units=2 * potential)
+          +        return _json_value(value)
+          +
+          +    def take(self, literal):
+          +        if not self.text.startswith(literal, self.pos):
+          +            raise ValueError
+          +        self.pos += len(literal)
+          +
+          +    def line(self):
+          +        end = self.text.index("\n", self.pos)
+          +        line = self.text[self.pos:end]
+          +        self.pos = end + 1
+          +        if "\r" in line:
+          +            raise ValueError
+          +        return line
+          +
+          +    def cell(self, delimiter):
+          +        start = self.pos
+          +        quoted = self.text.startswith('"', start)
+          +        if quoted:
+          +            offset = start + 1
+          +            while True:
+          +                end = self.text.index('"', offset)
+          +                if not self.text.startswith('"', end + 1):
+          +                    break
+          +                offset = end + 2
+          +            field = self.text[start + 1:end].replace('""', '"')
+          +            self.pos = end + 1
+          +        else:
+          +            match = _SEPARATOR.search(self.text, start)
+          +            if match is None:
+          +                raise ValueError
+          +            self.pos = match.start()
+          +            field = self.text[start:self.pos]
+          +        self.take(delimiter)
+          +        return quoted, field
+          +
+          +    def render(self, depth=0):
+          +        if self.text.startswith("__buckets:", self.pos):
+          +            rows = self.buckets(depth)
+          +        else:
+          +            rows = self.table(depth)
+          +        if self.pos != len(self.text):
+          +            raise ValueError
+          +        return rows
+          +
+          +    def buckets(self, depth):
+          +        self.take("__buckets:")
+          +        self.cell("\n")
+          +        self.take("__order:")
+          +        runs = []
+          +        counts = {}
+          +        total = 0
+          +        order = self.line()
+          +        self.reserve(units=1 + order.count(","))
+          +        for run in order.split(","):
+          +            key, star, multiplicity = run.partition("*")
+          +            key = _index(key)
+          +            n = _index(multiplicity) if star else 1
+          +            total += n
+          +            if n == 0 or total > min(self.size, self.rows_left):
+          +                raise ValueError
+          +            counts[key] = counts.get(key, 0) + n
+          +            runs.append((key, n))
+          +        if max(counts) + 1 != len(counts):
+          +            raise ValueError
+          +        self.reserve(units=1 + total + len(counts))
+          +        tables = []
+          +        for key in range(len(counts)):
+          +            self.take("__key:")
+          +            self.cell("\n")
+          +            part = self.table(depth)
+          +            if len(part) != counts[key]:
+          +                raise ValueError
+          +            tables.append(iter(part))
+          +        return [next(tables[key]) for key, n in runs for _ in range(n)]
+          +
+          +    def table(self, depth):
+          +        header = self.line()
+          +        match = _HEADER.fullmatch(header)
+          +        if not match:
+          +            raise ValueError
+          +        number, nested, spec, dictionary = match.groups()
+          +        count = _index(number)
+          +        if count > min(self.size, self.rows_left):
+          +            raise ValueError
+          +        self.rows_left -= count
+          +        width = 1 + spec.count(",") if spec else 0
+          +        # Reserve before splitting declarations, constructing path lists
+          +        # or allocating any rows. All nested tables use this same reader.
+          +        self.reserve(units=1 + width + spec.count(".") + count * (1 + width))
+          +        columns = {}
+          +        for declaration in spec.split(",") if spec else ():
+          +            key, colon, tag = declaration.rpartition(":")
+          +            kind = tag.removesuffix("?")
+          +            if not colon or kind not in _COLUMN_TYPES or key in columns or key.count(".") >= 64:
+          +                raise ValueError
+          +            columns[key] = kind
+          +        if bool(nested) != ("table" in columns.values()):
+          +            raise ValueError
+          +
+          +        legends = {}
+          +        if dictionary is not None:
+          +            n = _index(dictionary)
+          +            if not 0 < n <= len(columns):
+          +                raise ValueError
+          +            for _ in range(n):
+          +                self.take("@")
+          +                name, sep, payload = self.line().partition("=")
+          +                if not sep or columns.get(name) != "string" or name in legends:
+          +                    raise ValueError
+          +                self.reserve(written=len(payload.encode("utf-8")))
+          +                legend = self.json_cell(payload)
+          +                if not isinstance(legend, list) or not all(isinstance(x, str) for x in legend):
+          +                    raise ValueError
+          +                legends[name] = legend
+          +
+          +        fields = [(name.split("."), kind, legends.get(name),
+          +                   "\n" if i == len(columns) - 1 else ",")
+          +                  for i, (name, kind) in enumerate(columns.items())]
+          +        rows = []
+          +        for _ in range(count):
+          +            row = {}
+          +            if not fields:
+          +                self.take("\n")
+          +            for path, kind, legend, end in fields:
+          +                quoted, value = self.cell(end)
+          +                entry = self.convert(path, kind, legend, quoted, value, depth)
+          +                if entry is _MISSING:
+          +                    continue
+          +                parent = row
+          +                for key in path[:-1]:
+          +                    parent = parent.setdefault(key, {})
+          +                    if not isinstance(parent, dict):
+          +                        raise ValueError
+          +                if path[-1] in parent:
+          +                    raise ValueError
+          +                parent[path[-1]] = entry
+          +            rows.append(row)
+          +        return rows
+          +
+          +    def convert(self, path, kind, legend, quoted, value, depth):
+          +        if not quoted and not value:
+          +            return _MISSING
+          +        null = not quoted and value == "null"
+          +        if legend is not None and not quoted and not null:
+          +            idx = _index(value)
+          +            if idx >= len(legend):
+          +                raise ValueError
+          +            value = legend[idx]
+          +        self.remaining -= sum(map(len, path)) + len(value)
+          +        if self.remaining < 0:
+          +            raise ValueError
+          +        # Charge every written occurrence, even if a legend happens to
+          +        # share a Python string or multiple fields share a path prefix.
+          +        written = len(value.encode("utf-8")) + sum(len(key.encode("utf-8")) for key in path)
+          +        self.reserve(units=len(path), written=written)
+          +        if null:
+          +            return None
+          +        if kind == "string":
+          +            return value
+          +        if kind == "json":
+          +            return self.json_cell(value)
+          +        if kind == "bool" and not quoted and value in ("true", "false"):
+          +            return value == "true"
+          +        if kind in ("int", "float") and not quoted and len(value) <= 640 and _NUMBER.fullmatch(value):
+          +            return json.loads(value)
+          +        if kind == "table" and quoted and depth < 3:
+          +            outer = self.text, self.pos
+          +            self.text, self.pos = value, 0
+          +            try:
+          +                return self.render(depth + 1)
+          +            finally:
+          +                self.text, self.pos = outer
+          +        raise ValueError
+          +
+          +
+          +def expand_compacted(text: str) -> list[dict[str, Any]] | None:
+          +    """Decode one complete table or bucket group. Refuse loss signals and partial input."""
+          +    try:
+          +        if not _fits(text, min(_MAX_BYTES, _MAX_DECODE_BYTES)):
+          +            return None
+          +        inner = _unwrap(text)
+          +        size = len(inner.encode("utf-8"))
+          +        if size > min(_MAX_BYTES, _MAX_DECODE_BYTES) or any(marker in inner for marker in _MARKERS):
+          +            return None
+          +        return _Reader(inner, size).render()
+          +    except (ValueError, RecursionError, OverflowError):
+          +        return None
           FN_PATCH1
-      - name: Reviewed product diff 2 of 4 (ctx marks one blank context space)
+      - name: Reviewed preview diff 2 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH2'
-          diff --git a/crates/headroom-proxy/src/fixed_eventstream.rs b/crates/headroom-proxy/src/fixed_eventstream.rs
+          diff --git a/adapters/python-compat/headroom_native.py b/adapters/python-compat/headroom_native.py
           new file mode 100644
-          index 0000000000000000000000000000000000000000..6eec5f274b7b0410fdd6c8ac21eef5f83f1e3887
+          index 0000000000000000000000000000000000000000..35524b100501136f391e44bb33aa2f09a9fe6305
           --- /dev/null
-          +++ b/crates/headroom-proxy/src/fixed_eventstream.rs
-          @@ -0,0 +1,176 @@
-          +//! Optional EventStream validation for the existing fixed HTTP relay.
-          +//! No provider selection, credential handling, signing, or frame rewriting.
-          +use super::{error_response, HeaderMap, Method, Response, StatusCode};
-          +use crate::bedrock::EventStreamParser;
-          +use axum::body::Body;
-          +use bytes::Bytes;
-          +use futures_util::{stream, Stream, StreamExt};
-          +use std::io;
+          +++ b/adapters/python-compat/headroom_native.py
+          @@ -0,0 +1,259 @@
+          +"""Local v0.46.0 SDK namespace. Python 3.11+, no headroom-ai dependency.
           +
-          +pub(super) fn selected(method: &Method, path: &str) -> bool {
-          +    let Some((model, action)) = path.strip_prefix("/model/").and_then(|p| p.rsplit_once('/'))
-          +    else {
-          +        return false;
-          +    };
-          +    *method == Method::POST
-          +        && !model.is_empty()
-          +        && matches!(action, "invoke-with-response-stream" | "converse-stream")
-          +}
+          +Keep this directory together. For example::
           +
-          +fn binary(headers: &HeaderMap) -> bool {
-          +    let values = headers.get_all("content-type");
-          +    let mut types = values.iter();
-          +    let media = types
-          +        .next()
-          +        .and_then(|v| v.to_str().ok())
-          +        .and_then(|v| v.split(';').next());
-          +    let values = headers.get_all("content-encoding");
-          +    let mut encodings = values.iter();
-          +    media.is_some_and(|v| {
-          +        v.trim()
-          +            .eq_ignore_ascii_case("application/vnd.amazon.eventstream")
-          +    }) && types.next().is_none()
-          +        && encodings
-          +            .next()
-          +            .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
-          +        && encodings.next().is_none()
-          +        && !headers.contains_key("content-range")
-          +}
+          +    from headroom_native import CompressConfig, expand_compacted
+          +    cfg = CompressConfig(mode="agent")
+          +    rows = expand_compacted("[1]{n:int}\\n7\\n")
+          +    assert rows == [{"n": 7}]
           +
-          +fn invalid() -> io::Error {
-          +    io::Error::new(io::ErrorKind::InvalidData, "invalid Bedrock EventStream")
-          +}
+          +These are separate local types, not aliases for classes from the installed
+          +SDK. Pass fields explicitly when crossing that boundary. The original
+          +headroom_rust_sdk identity bridge, Linux CLI codec and their requirements
+          +are unchanged. Existing local helpers retain their documented restrictions
+          +(e.g. cache previews, no embedding inference or provider client).
           +
-          +// Forward complete original frames, not reconstructed headers or payloads.
-          +// Drain before reading again. Copy at most a bounded frame into the parser
-          +// even if one transport chunk contains many concatenated events.
-          +fn checked<S, E>(source: S, body_limit: usize) -> impl Stream<Item = io::Result<Bytes>>
-          +where
-          +    S: Stream<Item = Result<Bytes, E>>,
-          +{
-          +    let cap = body_limit.min(32 * 1024 * 1024);
-          +    let parser = EventStreamParser::new().with_max_message_bytes(cap);
-          +    stream::try_unfold(
-          +        (Box::pin(source), parser, Bytes::new()),
-          +        move |(mut source, mut parser, mut pending)| async move {
-          +            loop {
-          +                if let Some((frame, _)) = parser.next_frame().map_err(|_| invalid())? {
-          +                    return Ok(Some((frame, (source, parser, pending))));
-          +                }
-          +                if pending.is_empty() {
-          +                    match source.next().await {
-          +                        Some(Ok(chunk)) => pending = chunk,
-          +                        Some(Err(_)) => return Err(invalid()),
-          +                        None if parser.buffered_len() == 0 => return Ok(None),
-          +                        None => return Err(invalid()),
-          +                    }
-          +                }
-          +                if pending.is_empty() {
-          +                    continue;
-          +                }
-          +                let count = pending.len().min(16 * 1024).min(cap - parser.buffered_len());
-          +                if count == 0 {
-          +                    return Err(invalid());
-          +                }
-          +                parser.push(&pending.split_to(count));
-          +            }
-          +        },
-          +    )
-          +}
+          +Interfaces adapted from headroom/{compress,config,exceptions,providers/base,
+          +memory/config,memory/models}.py at af9f752c. Local implementation with no
+          +model lookup, file-backed memory, provider calls or telemetry.
+          +© 2025 Headroom Contributors, Apache-2.0.
+          +"""
           +
-          +pub(super) async fn relay(upstream: reqwest::Response, limit: usize) -> Response {
-          +    let status = upstream.status();
-          +    let headers = upstream.headers().clone();
-          +    let reject = || error_response(StatusCode::BAD_GATEWAY, "invalid Bedrock EventStream");
-          +    if status != StatusCode::OK || !binary(&headers) {
-          +        return reject();
-          +    }
+          +from __future__ import annotations
           +
-          +    // Reject an empty or invalid first frame before committing HTTP headers.
-          +    // After that, a late CRC, transport, or truncation error aborts the body.
-          +    let mut frames = Box::pin(checked(upstream.bytes_stream(), limit));
-          +    let Some(Ok(first)) = frames.next().await else {
-          +        return reject();
-          +    };
-          +    let mut out = Response::new(Body::from_stream(stream::iter([Ok(first)]).chain(frames)));
-          +    *out.status_mut() = status;
-          +    super::super::copy_response_headers(&mut out, &headers);
-          +    out
-          +}
+          +from abc import ABC, abstractmethod
+          +from dataclasses import dataclass, field
+          +from enum import Enum
+          +from pathlib import Path
+          +from typing import Any
           +
-          +#[cfg(test)]
-          +mod tests {
-          +    use super::*;
-          +    use crate::bedrock::eventstream::build_chunk_message;
+          +from headroom_analysis import (
+          +    CacheAligner, CacheAlignerConfig, CachePrefixMetrics, DiffArtifact, HeadroomMode,
+          +    MessageDecision, RequestMetrics, TransformDiff, TransformResult,
+          +)
+          +from headroom_cache_dispatch import CacheOptimizerConfig, CacheOptimizerRegistry
+          +from headroom_cache_policy import (
+          +    AnthropicCacheOptimizer, BaseCacheOptimizer, CacheConfig, CacheMetrics,
+          +    CacheResult, CacheStrategy, OpenAICacheOptimizer, OptimizationContext,
+          +)
+          +from headroom_context import HeadroomConfig, SmartCrusherConfig
+          +from headroom_decoder import expand_compacted, is_compacted
+          +from headroom_google_cache import GoogleCacheOptimizer
+          +from headroom_hooks import (
+          +    CANONICAL_PIPELINE_STAGES, CompressContext, CompressEvent, CompressionHooks,
+          +    PipelineEvent, PipelineExtensionManager, PipelineStage,
+          +)
+          +from headroom_local import (
+          +    TokenCounter, Tokenizer, WasteSignals, count_tokens_messages, count_tokens_text,
+          +)
+          +from headroom_parser import Block
+          +from headroom_pipeline import TransformPipeline
+          +from headroom_relevance import (
+          +    BM25Scorer, HybridScorer, RelevanceScore, RelevanceScorer, RelevanceScorerConfig,
+          +    create_scorer, _MODEL_LABEL,
+          +)
+          +from headroom_semantic_cache import SemanticCache, SemanticCacheLayer
           +
-          +    #[test]
-          +    fn only_binary_bedrock_streaming_posts_are_selected() {
-          +        for suffix in ["invoke-with-response-stream", "converse-stream"] {
-          +            let path = format!("/model/demo%2Fregion/{suffix}");
-          +            assert!(selected(&Method::POST, &path));
-          +            assert!(!selected(&Method::GET, &path));
-          +        }
-          +        for path in ["/model/demo/invoke", "/model/demo/converse", "/v1/responses"] {
-          +            assert!(!selected(&Method::POST, path));
-          +        }
-          +        let mut h = HeaderMap::new();
-          +        assert!(!binary(&h));
-          +        h.insert("content-type", "text/event-stream".parse().unwrap());
-          +        assert!(!binary(&h));
-          +        h.insert(
-          +            "content-type",
-          +            "Application/Vnd.Amazon.Eventstream; v=1".parse().unwrap(),
-          +        );
-          +        assert!(binary(&h));
-          +        h.insert("content-encoding", "gzip".parse().unwrap());
-          +        assert!(!binary(&h));
-          +        h.insert("content-encoding", "identity".parse().unwrap());
-          +        assert!(binary(&h));
-          +        h.append(
-          +            "content-type",
-          +            "application/vnd.amazon.eventstream".parse().unwrap(),
-          +        );
-          +        assert!(!binary(&h));
-          +    }
+          +__all__ = [
+          +    "Provider", "TokenCounter", "HeadroomError", "ConfigurationError", "ProviderError",
+          +    "StorageError", "CompressionError", "TokenizationError", "CacheError",
+          +    "ValidationError", "TransformError", "HeadroomConfig", "HeadroomMode",
+          +    "SmartCrusherConfig", "CacheAlignerConfig", "CacheOptimizerConfig",
+          +    "RelevanceScorerConfig", "Block", "CachePrefixMetrics", "DiffArtifact",
+          +    "RequestMetrics", "SimulationResult", "MessageDecision", "TransformDiff",
+          +    "TransformResult", "WasteSignals", "CacheAligner", "TransformPipeline",
+          +    "BaseCacheOptimizer", "CacheConfig", "CacheMetrics", "CacheResult", "CacheStrategy",
+          +    "OptimizationContext", "CacheOptimizerRegistry", "AnthropicCacheOptimizer",
+          +    "OpenAICacheOptimizer", "GoogleCacheOptimizer", "SemanticCache", "SemanticCacheLayer",
+          +    "RelevanceScore", "RelevanceScorer", "BM25Scorer", "HybridScorer", "create_scorer",
+          +    "Tokenizer", "count_tokens_text", "count_tokens_messages", "ScopeLevel",
+          +    "MemoryConfig", "EmbedderBackend", "CompressConfig", "CompressResult",
+          +    "expand_compacted", "is_compacted", "CompressionHooks", "CompressContext",
+          +    "CompressEvent", "PipelineStage", "PipelineEvent", "PipelineExtensionManager",
+          +    "CANONICAL_PIPELINE_STAGES",
+          +]
           +
-          +    #[tokio::test]
-          +    async fn complete_binary_frames_survive_fragmentation_and_coalescing() {
-          +        let first = build_chunk_message("one");
-          +        let second = build_chunk_message("two");
-          +        let wire = [first.as_ref(), second.as_ref()].concat();
-          +        for cut in 0..=wire.len() {
-          +            let source = stream::iter([
-          +                Ok::<_, ()>(Bytes::copy_from_slice(&wire[..cut])),
-          +                Ok(Bytes::copy_from_slice(&wire[cut..])),
-          +            ]);
-          +            let mut stream = Box::pin(checked(source, first.len()));
-          +            assert_eq!(stream.next().await.unwrap().unwrap(), first);
-          +            assert_eq!(stream.next().await.unwrap().unwrap(), second);
-          +            assert!(stream.next().await.is_none());
-          +        }
-          +    }
           +
-          +    #[tokio::test]
-          +    async fn incomplete_or_corrupt_binary_frames_are_never_emitted() {
-          +        let good = build_chunk_message("intact");
-          +        for index in [0, 8, 12, good.len() - 1, good.len()] {
-          +            let mut broken = good.to_vec();
-          +            if index == broken.len() {
-          +                broken.pop();
-          +            } else {
-          +                broken[index] ^= 1;
-          +            }
-          +            let wire = [good.as_ref(), &broken].concat();
-          +            let source = stream::iter([Ok::<_, ()>(Bytes::from(wire))]);
-          +            let mut frames = Box::pin(checked(source, good.len() * 2));
-          +            assert_eq!(frames.next().await.unwrap().unwrap(), good);
-          +            assert!(frames.next().await.unwrap().is_err());
-          +        }
-          +        let source = stream::iter([Ok::<_, ()>(good.clone())]);
-          +        let mut frames = Box::pin(checked(source, good.len() - 1));
-          +        assert!(frames.next().await.unwrap().is_err());
-          +        let source = stream::iter([Ok(good.slice(..10)), Err(())]);
-          +        let mut frames = Box::pin(checked(source, good.len()));
-          +        assert!(frames.next().await.unwrap().is_err());
-          +    }
-          +}
-          diff --git a/crates/headroom-proxy/src/fixed_origin.rs b/crates/headroom-proxy/src/fixed_origin.rs
-          index f2ae8f9874a91b134478e2030937a662df81ea7b..09dcbedd26bc5ba65414419e09680e53ab199900 100644
-          --- a/crates/headroom-proxy/src/fixed_origin.rs
-          +++ b/crates/headroom-proxy/src/fixed_origin.rs
-          @@ -5,6 +5,8 @@
-           mod fixed_compression;
-           pub use fixed_compression::Interceptor;
-           use fixed_compression::{fixed_tool_text::Archive, Policy};
-          +#[path = "fixed_eventstream.rs"]
-          +mod fixed_eventstream;
-           #[path = "fixed_observability.rs"]
-           mod fixed_observability;
-           #[path = "fixed_rollout.rs"]
-          @@ -54,6 +56,7 @@ pub struct FixedProfile {
-               tables: bool,
-               tools: Option<std::path::PathBuf>,
-               vertex: Option<VertexCaller>,
-          +    validate_bedrock_crc: bool,
-               preserve_host: bool,
-               enforce_auth_mode_policy: bool,
-               cache_control_auto_frozen: bool,
-          @@ -69,6 +72,7 @@ impl FixedProfile {
-                       tables: false,
-                       tools: None,
-                       vertex: None,
-          +            validate_bedrock_crc: false,
-                       preserve_host: false,
-                       enforce_auth_mode_policy: true,
-                       cache_control_auto_frozen: true,
-          @@ -126,6 +130,13 @@ impl FixedProfile {
-                   self
-               }
-          =ctx=
-          +    /// Verify raw Bedrock streaming responses before forwarding each frame.
-          +    /// Does not activate native signing or alter the destination.
-          +    pub fn with_bedrock_crc_validation(mut self) -> Self {
-          +        self.validate_bedrock_crc = true;
-          +        self
-          +    }
+          +@dataclass
+          +class CompressConfig:
+          +    """Local compression options; constructing a config never launches a model."""
           +
-               /// Dedicated caller-bearer scope; no generic relay or ADC. Only
-               /// synthetic loopback fixtures can opt in to reversible tables.
-               pub fn with_vertex_caller(mut self, config: VertexCaller) -> Self {
-          @@ -143,6 +154,7 @@ struct Target {
-               interceptor: Option<Policy>,
-               tool_archive: Option<Archive>,
-               vertex: Option<fixed_vertex::Scope>,
-          +    validate_bedrock_crc: bool,
-               preserve_host: bool,
-               enforce_auth_mode_policy: bool,
-               listen: SocketAddr,
-          @@ -230,6 +242,7 @@ impl FixedOrigin {
-                       tables,
-                       tools,
-                       vertex,
-          +            validate_bedrock_crc,
-                       preserve_host,
-                       enforce_auth_mode_policy,
-                       cache_control_auto_frozen,
-          @@ -249,6 +262,9 @@ impl FixedOrigin {
-                       .map(|config| fixed_vertex::Scope::new(config, &self.upstream, self.max_body_bytes))
-                       .transpose()?;
-                   if let Some(scope) = &vertex {
-          +            if validate_bedrock_crc {
-          +                return Err(invalid("Bedrock CRC validation is incompatible with Vertex"));
-          +            }
-                       let local_tables = tables
-                           && interceptor.is_some()
-                           && scope.is_fixture()
-          @@ -381,6 +397,7 @@ impl FixedOrigin {
-                       interceptor,
-                       tool_archive: tools.map(Archive::create).transpose()?,
-                       vertex,
-          +            validate_bedrock_crc,
-                       preserve_host,
-                       enforce_auth_mode_policy,
-                       metrics_require_loopback: self.metrics_require_loopback,
-          @@ -675,6 +692,7 @@ async fn forward(
-                   return error_response(StatusCode::BAD_REQUEST, "upstream path cannot be preserved");
-               }
-               let responses = path == "/v1/responses";
-          +    let check_crc = t.validate_bedrock_crc && fixed_eventstream::selected(req.method(), path);
-               let selected = t.interceptor.as_ref().and_then(|policy| {
-                   Policy::select(req.method(), path, req.headers()).map(|lane| {
-                       let mode = req
-          @@ -791,6 +809,9 @@ async fn forward(
-                   .send()
-                   .await;
-               let mut response = match response {
-          +        Ok(r) if check_crc && r.status().is_success() => {
-          +            fixed_eventstream::relay(r, t.max_body).await
-          +        }
-                   Ok(r) if responses && !t.enable_responses_streaming => {
-                       let status = r.status();
-                       let headers = r.headers().clone();
-          diff --git a/crates/headroom-proxy/src/fixed_rollout.rs b/crates/headroom-proxy/src/fixed_rollout.rs
-          index 7b344d78e61ad74038b96455d0c6b6e441283641..4a69610487426f9eaa013c65c4f2aaf69a5d3efd 100644
-          --- a/crates/headroom-proxy/src/fixed_rollout.rs
-          +++ b/crates/headroom-proxy/src/fixed_rollout.rs
-          @@ -123,7 +123,9 @@ impl Rollout {
-                   Self {
-                       channel: RolloutChannel::Stable,
-                       requested: RolloutFeatures {
-          -                responses: requested || enabled,
-          +                // Library callers may inherit the stable default without
-          +                // explicitly requesting streaming. Preserve that distinction.
-          +                responses: requested,
-                           ..Default::default()
-                       },
-                       disabled: RolloutFeatures {
-          @@ -159,6 +161,8 @@ impl Rollout {
-                   {
-                       let (enabled, decision) = if disabled {
-                           (false, "disabled")
-          +            } else if !requested && feature["default_enabled_in"] == "stable" {
-          +                (true, "default")
-                       } else if !requested {
-                           (false, "not_requested")
-                       } else if available {
-          @@ -258,6 +262,32 @@ mod tests {
-                   }
-               }
-          =ctx=
-          +    #[test]
-          +    fn library_default_keeps_the_stream_on_without_inventing_a_request() {
-          +        for (requested, enabled, decision) in [
-          +            (false, true, "default"),
-          +            (true, true, "explicit"),
-          +            (false, false, "disabled"),
-          +            (true, false, "disabled"),
-          +        ] {
-          +            let rollout = Rollout::for_streaming(requested, enabled);
-          +            let snapshot = rollout.snapshot();
-          +            let feature = &snapshot["features"][2];
-          +            assert_eq!(feature["requested"], requested);
-          +            assert_eq!(feature["disabled"], !enabled);
-          +            assert_eq!(feature["enabled"], rollout.responses_enabled());
-          +            assert_eq!(rollout.responses_enabled(), enabled);
-          +            assert_eq!(feature["decision"], decision);
-          +            if !requested && enabled {
-          +                // Stable v0.46 registry with no requests or vetoes.
-          +                assert_eq!(
-          +                    snapshot["snapshot_digest"],
-          +                    "sha256:96a0f640534ee4b1e19cc537db711ed27cede4464a9764f91c0fcf5105ea9345"
-          +                );
-          +            }
-          +        }
-          +    }
+          +    compress_user_messages: bool = False
+          +    compress_system_messages: bool = True
+          +    protect_recent: int = 4
+          +    protect_analysis_context: bool = True
+          +    frozen_message_count: int = 0
+          +    target_ratio: float | None = None
+          +    min_tokens_to_compress: int = 250
+          +    kompress_model: str | None = None
+          +    savings_profile: str | None = None
+          +    diagnostics: bool = False
+          +    mode: str | None = None
+          +    verify_lossless: bool = False
           +
-               #[test]
-               fn legacy_veto_and_disabled_set_win_without_losing_requested_intent() {
-                   let features = "CANARY-Probe;native-bedrock, OpenAI-Responses-Streaming"
-          diff --git a/crates/headroom-proxy/src/fixed_tables.rs b/crates/headroom-proxy/src/fixed_tables.rs
-          index ead033e399866e0675d2118e16f7dc43a96800e7..8079b5d6087a089caf8385588549f63a27d9bfb2 100644
-          --- a/crates/headroom-proxy/src/fixed_tables.rs
-          +++ b/crates/headroom-proxy/src/fixed_tables.rs
-          @@ -153,6 +153,71 @@ pub(super) fn apply(lane: Lane, body: &mut Value) -> bool {
-               true
-           }
-          =ctx=
-          +/// Handle an unmarked Anthropic tool pair after ordinary text turns.
-          +/// Keep this separate from slot(): other profiles use that validator too.
-          +/// The caller has already admitted the original, duplicate-free JSON body.
-          +pub(super) fn paired_table(raw: &[u8], body: &Value) -> Option<Vec<u8>> {
-          +    let messages = body.get("messages")?.as_array()?;
-          +    let [prefix @ .., invocation, output] = messages.as_slice() else {
-          +        return None;
-          +    };
-          +    if prefix.len() > 31
-          +        || (!prefix.is_empty() && prefix.len().is_multiple_of(2))
-          +        || !prefix.iter().enumerate().all(|(index, message)| {
-          +            let role = if index % 2 == 0 { "user" } else { "assistant" };
-          +            keys(message, &["role", "content"])
-          +                && message["role"] == role
-          +                && message["content"].is_string()
-          +        })
-          +        || !keys(invocation, &["role", "content"])
-          +        || invocation["role"] != "assistant"
-          +    {
-          +        return None;
-          +    }
-          +    let [call] = invocation.get("content")?.as_array()?.as_slice() else {
-          +        return None;
-          +    };
-          +    if !keys(call, &["type", "id", "name", "input"])
-          +        || call["type"] != "tool_use"
-          +        || !id(&call["name"])
-          +        || call["name"]
-          +            .as_str()?
-          +            .to_ascii_lowercase()
-          +            .ends_with("headroom_retrieve")
-          +        || !call["input"].is_object()
-          +        || call["id"] != output["content"][0]["tool_use_id"]
-          +    {
-          +        return None;
-          +    }
           +
-          +    // Validate the single result with the same envelope, id and marker
-          +    // checks as the single-message path. Never normalize the original.
-          +    let mut probe = body.clone();
-          +    let last = messages.len() - 1;
-          +    probe["messages"].as_array_mut()?.drain(..last);
-          +    let text = slot(Lane::Anthropic, &mut probe)?.as_str()?;
-          +    let encoded = serde_json::to_string(text).ok()?;
-          +    let (start, end) = std::str::from_utf8(raw).ok()?.split_once(&encoded)?;
-          +    if end.contains(&encoded) {
-          +        return None;
-          +    }
-          +    let preview = table(text)?;
-          +    let replacement = serde_json::to_string(&preview).ok()?;
-          +    if replacement.len() >= encoded.len() {
-          +        return None;
-          +    }
-          +    let wire = [start, &replacement, end].concat();
-          +    // A literal elsewhere in the request must never be mistaken for the
-          +    // result, including when the result uses alternate JSON escapes.
-          +    let mut check: Value = serde_json::from_str(&wire).ok()?;
-          +    let field = check.pointer_mut(&format!("/messages/{last}/content/0/content"))?;
-          +    if field.as_str()? != preview.as_str() {
-          +        return None;
-          +    }
-          +    *field = Value::String(text.to_owned());
-          +    (check == *body).then(|| wire.into_bytes())
-          +}
+          +@dataclass
+          +class CompressResult:
+          +    messages: list[dict[str, Any]]
+          +    tokens_before: int = 0
+          +    tokens_after: int = 0
+          +    tokens_saved: int = 0
+          +    compression_ratio: float = 0.0
+          +    transforms_applied: list[str] = field(default_factory=list)
+          +    diagnostics: list[MessageDecision] | None = None
+          +    lossless: bool | None = None
+          +    reverted_messages: int = 0
           +
-           #[cfg(test)]
-           mod tests {
-               use super::*;
+          +
+          +@dataclass
+          +class SimulationResult:
+          +    tokens_before: int
+          +    tokens_after: int
+          +    tokens_saved: int
+          +    transforms: list[str]
+          +    estimated_savings: str
+          +    messages_optimized: list[dict[str, Any]]
+          +    block_breakdown: dict[str, int]
+          +    waste_signals: dict[str, int]
+          +    stable_prefix_hash: str
+          +    cache_alignment_score: float
+          +
+          +
+          +class HeadroomError(Exception):
+          +    """Use non-sensitive details: these values are part of the exception string."""
+          +
+          +    def __init__(self, message: str, details: dict[str, Any] | None = None):
+          +        super().__init__(message)
+          +        self.message = message
+          +        self.details = details or {}
+          +
+          +    def __str__(self) -> str:
+          +        if not self.details:
+          +            return self.message
+          +        pairs = ", ".join(f"{name}={value}" for name, value in self.details.items())
+          +        return f"{self.message} ({pairs})"
+          +
+          +
+          +class ConfigurationError(HeadroomError):
+          +    """Invalid configuration."""
+          +
+          +
+          +class ProviderError(HeadroomError):
+          +    """Provider-specific failure."""
+          +
+          +
+          +class StorageError(HeadroomError):
+          +    """Storage operation failed."""
+          +
+          +
+          +class CompressionError(HeadroomError):
+          +    """The content could not be compressed."""
+          +
+          +
+          +class TokenizationError(HeadroomError):
+          +    """The token counter could not process the input."""
+          +
+          +
+          +class CacheError(HeadroomError):
+          +    """Cache operation failed."""
+          +
+          +
+          +class ValidationError(HeadroomError):
+          +    """Setup validation failed."""
+          +
+          +
+          +class TransformError(HeadroomError):
+          +    """Transform application failed."""
+          +
+          +
+          +class Provider(ABC):
+          +    """Offline contract for explicit provider implementations, not a client."""
+          +
+          +    @property
+          +    @abstractmethod
+          +    def name(self) -> str: ...
+          +
+          +    @abstractmethod
+          +    def get_token_counter(self, model: str) -> TokenCounter: ...
+          +
+          +    @abstractmethod
+          +    def get_context_limit(self, model: str) -> int: ...
+          +
+          +    @abstractmethod
+          +    def supports_model(self, model: str) -> bool: ...
+          +
+          +    def estimate_cost(self, input_tokens: int, output_tokens: int, model: str,
+          +                      cached_tokens: int = 0) -> float | None:
+          +        return None
+          +
+          +    def get_output_buffer(self, model: str, default: int = 4000) -> int:
+          +        return default
+          +
+          +
+          +class ScopeLevel(Enum):
+          +    USER = "user"
+          +    SESSION = "session"
+          +    AGENT = "agent"
+          +    TURN = "turn"
+          +
+          +
+          +class StoreBackend(Enum):
+          +    SQLITE = "sqlite"
+          +    EXTERNAL = "external"
+          +
+          +
+          +class VectorBackend(Enum):
+          +    AUTO = "auto"
+          +    SQLITE_VEC = "sqlite_vec"
+          +    HNSW = "hnsw"
+          +    EXTERNAL = "external"
+          +
+          +
+          +class TextBackend(Enum):
+          +    FTS5 = "fts5"
+          +    EXTERNAL = "external"
+          +
+          +
+          +class EmbedderBackend(Enum):
+          +    LOCAL = "local"
+          +    ONNX = "onnx"
+          +    OPENAI = "openai"
+          +    OLLAMA = "ollama"
+          +
+          +
+          +@dataclass
+          +class MemoryConfig:
+          +    """Inert settings only: no embedding access, file creation or service discovery."""
+          +
+          +    store_backend: StoreBackend = StoreBackend.SQLITE
+          +    store_backend_name: str | None = None
+          +    db_path: Path = field(default_factory=lambda: Path("headroom_memory.db"))
+          +    vector_backend: VectorBackend = VectorBackend.AUTO
+          +    vector_backend_name: str | None = None
+          +    vector_dimension: int = 384
+          +    vector_db_path: Path | None = None
+          +    vector_cache_size_kb: int = 8192
+          +    hnsw_ef_construction: int = 200
+          +    hnsw_m: int = 16
+          +    hnsw_ef_search: int = 50
+          +    hnsw_max_entries: int | None = None
+          +    text_backend: TextBackend = TextBackend.FTS5
+          +    text_backend_name: str | None = None
+          +    embedder_backend: EmbedderBackend = EmbedderBackend.LOCAL
+          +    embedder_model: str = field(default_factory=lambda: _MODEL_LABEL)
+          +    openai_api_key: str | None = field(default=None, repr=False)
+          +    ollama_base_url: str = "http://localhost:11434"
+          +    cache_enabled: bool = True
+          +    cache_max_size: int = 1000
+          +    auto_bubble: bool = True
+          +    bubble_threshold: float = 0.7
+          +
+          +    def __post_init__(self) -> None:
+          +        for option in ("vector_dimension", "hnsw_ef_construction", "hnsw_m", "hnsw_ef_search", "cache_max_size"):
+          +            value = getattr(self, option)
+          +            if value < 1:
+          +                raise ValueError(f"{option} must be positive, got {value}")
+          +        if self.embedder_backend is EmbedderBackend.OPENAI and not self.openai_api_key:
+          +            raise ValueError("openai_api_key is required when using OpenAI embedder backend")
+          +        if isinstance(self.db_path, str):
+          +            self.db_path = Path(self.db_path)
           FN_PATCH2
-      - name: Reviewed product diff 3 of 4 (ctx marks one blank context space)
+      - name: Reviewed preview diff 3 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH3'
-          diff --git a/crates/headroom-proxy/src/gemini_batch/wire_046.rs b/crates/headroom-proxy/src/gemini_batch/wire_046.rs
-          index 8f497936ba31bcf9f008d9125d52320634a18808..a76d0bfd6611313a69234eea0b5cf5080b2810eb 100644
-          --- a/crates/headroom-proxy/src/gemini_batch/wire_046.rs
-          +++ b/crates/headroom-proxy/src/gemini_batch/wire_046.rs
-          @@ -115,11 +115,7 @@ impl Binding {
-                   })
-               }
-          =ctx=
-          -    // Mirrors the release's _gemini_contents_to_messages and inverse for
-          -    // plain text only. Non-text parts (including signatures) never get
-          -    // dropped. A short plain sibling may receive the default role only,
-          -    // and is never authorized for retrieval.
-          -    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
-          +    fn user_text(request: &Value) -> Option<String> {
-                   if !request
-                       .as_object()?
-                       .keys()
-          @@ -146,16 +142,10 @@ impl Binding {
-                   if source.trim().is_empty() || source.len() > 128 * 1024 || contains_ccr_marker(&source) {
-                       return None;
-                   }
-          -        if !source.trim_start().starts_with('[') {
-          -            if source.len() > 256
-          -                || turn["parts"].as_array()?.len() != 1
-          -                || request.get("systemInstruction").is_some()
-          -            {
-          -                return None;
-          -            }
-          -            request["contents"][0]["role"] = json!("user");
-          -            return Some(false);
-          -        }
-          +        Some(source)
-          +    }
+          diff --git a/adapters/python-compat/verify_native.py b/adapters/python-compat/verify_native.py
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..8d99a35760bc8f5b3cdd7b4825e9456d05956a5c
+          --- /dev/null
+          +++ b/adapters/python-compat/verify_native.py
+          @@ -0,0 +1,220 @@
+          +"""Isolated local SDK checks. No wheel, Rust, service, model or Python site.
           +
-          +    fn normalize_system(request: &mut Value) -> Option<()> {
-                   if let Some(system) = request.get_mut("systemInstruction") {
-                       let joined = text(system)?;
-                       if system.get("role").is_some_and(|v| v != "system")
-          @@ -171,6 +161,41 @@ impl Binding {
-                       }
-                       *system = json!({"parts":[{"text":joined}]});
-                   }
-          +        Some(())
-          +    }
+          +    python3 -IBS verify_native.py [path/to/compaction_codec/cases.json]
           +
-          +    // The format profile never compresses, stores or authorizes retrieval.
-          +    // Keep this separate from the eligibility checks on the array profiles.
-          +    pub(crate) fn format_text(request: &Value) -> Option<Value> {
-          +        let source = Self::user_text(request)?;
-          +        if let Some(system) = request.get("systemInstruction") {
-          +            if system["parts"].as_array()?.len() > 512 {
-          +                return None;
-          +            }
-          +        }
-          +        let mut normalized = request.clone();
-          +        Self::normalize_system(&mut normalized)?;
-          +        normalized["contents"] = json!([{"role":"user","parts":[{"text":source}]}]);
-          +        Some(normalized)
-          +    }
+          +With the optional pinned upstream fixture file, also run the same public
+          +codec checks used by verify_codec.py. This is a supplementary suite; it does
+          +not assert class identity with or replace any existing bridge test.
+          +"""
           +
-          +    // Mirrors the release's _gemini_contents_to_messages and inverse for
-          +    // plain text only. Non-text parts (including signatures) never get
-          +    // dropped. A short plain sibling may receive the default role only,
-          +    // and is never authorized for retrieval.
-          +    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
-          +        let source = Self::user_text(request)?;
-          +        if !source.trim_start().starts_with('[') {
-          +            if source.len() > 256
-          +                || request["contents"][0]["parts"].as_array()?.len() != 1
-          +                || request.get("systemInstruction").is_some()
-          +            {
-          +                return None;
-          +            }
-          +            request["contents"][0]["role"] = json!("user");
-          +            return Some(false);
-          +        }
-          +        Self::normalize_system(request)?;
-                   // The release's batch example omits role, which defaults to user.
-                   request["contents"][0]["role"] = json!("user");
-                   request["contents"][0]["parts"] = json!([{"text":source}]);
-          diff --git a/crates/headroom-proxy/src/gemini_batch_runtime.rs b/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          index 12ce2445e4e1592358822513c99d803b20f77082..e6a13251bfb2d5dab063c5ad9a5171e3601ed72a 100644
-          --- a/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          +++ b/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          @@ -36,7 +36,17 @@ type Headers = Vec<(String, String)>;
-           #[derive(Clone, Default)]
-           pub(in crate::server) struct BatchRuntime {
-               pool: Option<Arc<Pool>>,
-          -    wire_only: bool,
-          +    fallback: Fallback,
-          +}
+          +from __future__ import annotations
           +
-          +// Formatting never creates a continuation pool or a cache entry. A
-          +// rejected explicit profile must not fall through to regular optimization.
-          +#[derive(Clone, Copy, Default, PartialEq, Eq)]
-          +pub(super) enum Fallback {
-          +    #[default]
-          +    Optimize,
-          +    Preserve,
-          +    Format,
-           }
-          =ctx=
-           #[derive(Clone, Copy, PartialEq, Eq)]
-          @@ -186,23 +196,43 @@ impl BatchRuntime {
-                       Ok("" | "0") => WireProfile::Off,
-                       Ok("1") => WireProfile::Single,
-                       Ok("extended") => WireProfile::Extended,
-          +            Ok("format") if !state.config.lossless && state.config.frozen_message_count == 0 => {
-          +                return Self {
-          +                    pool: None,
-          +                    fallback: Fallback::Format,
-          +                }
-          +            }
-                       _ => {
-                           return Self {
-                               pool: None,
-          -                    wire_only: true,
-          +                    fallback: Fallback::Preserve,
-                           }
-                       }
-                   };
-                   Self {
-                       pool: Self::enable(state, wire),
-          -            wire_only: wire.explicit(),
-          +            fallback: if wire.explicit() {
-          +                Fallback::Preserve
-          +            } else {
-          +                Fallback::Optimize
-          +            },
-                   }
-               }
-          =ctx=
-          -    pub(super) fn requires_wire(req: &Request) -> bool {
-          -        req.extensions()
-          +    pub(super) fn fallback(req: &Request, path_query: &str, route: Route<'_>) -> Fallback {
-          +        if route.op != Operation::Batch {
-          +            return Fallback::Optimize;
-          +        }
-          +        let mode = req
-          +            .extensions()
-                       .get::<Self>()
-          -            .is_some_and(|runtime| runtime.wire_only)
-          +            .map(|s| s.fallback)
-          +            .unwrap_or_default();
-          +        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
-          +        if mode == Fallback::Format && !Self::plain(path, req.headers()) {
-          +            return Fallback::Preserve;
-          +        }
-          +        mode
-               }
-          =ctx=
-               fn enable(state: &ProxyState, wire: WireProfile) -> Option<Arc<Pool>> {
-          @@ -240,15 +270,7 @@ impl BatchRuntime {
-                   Some(Arc::new(pool))
-               }
-          =ctx=
-          -    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
-          -        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
-          -        if route.provider != Provider::Gemini
-          -            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
-          -        {
-          -            return None;
-          -        }
-          -        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
-          -        let headers = req.headers();
-          +    fn plain(path: &str, headers: &HeaderMap) -> bool {
-                   if path.contains('?')
-                       || !can_parse(headers)
-                       || headers.get_all("content-type").iter().count() > 1
-          @@ -274,6 +296,21 @@ impl BatchRuntime {
-                       .iter()
-                       .any(|k| headers.contains_key(*k))
-                   {
-          +            return false;
-          +        }
-          +        true
-          +    }
+          +import argparse
+          +import hashlib
+          +import json
+          +import sys
+          +import unittest
+          +from dataclasses import asdict, replace
+          +from pathlib import Path
           +
-          +    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
-          +        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
-          +        if route.provider != Provider::Gemini
-          +            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
-          +        {
-          +            return None;
-          +        }
-          +        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
-          +        let headers = req.headers();
-          +        if !Self::plain(path, headers) {
-                       return None;
-                   }
-                   let project_prefix = req.uri().path().strip_suffix(path)?;
-          @@ -311,6 +348,44 @@ impl BatchRuntime {
-               }
-           }
-          =ctx=
-          +// Mirrors the af9f752 text-only message round trip, independently of
-          +// SmartCrusher. Validate the whole envelope before emitting any change.
-          +// No synthetic tool, storage key, savings claim, or extra upstream call.
-          +pub(super) fn format_inline(mut body: Value, len: usize) -> Option<Bytes> {
-          +    if len > CREATE_LIMIT || body.as_object()?.len() != 1 || body["batch"].as_object()?.len() != 1 {
-          +        return None;
-          +    }
-          +    requests(&body)?;
-          +    let rows = body
-          +        .get_mut("batch")?
-          +        .get_mut("input_config")?
-          +        .get_mut("requests")?
-          +        .get_mut("requests")?
-          +        .as_array_mut()?;
-          +    let mut changed = false;
-          +    for row in rows {
-          +        let id = key(row)?;
-          +        if row.as_object()?.len() != 2
-          +            || !Wire046::valid_annotations(&row["metadata"])
-          +            || id.len() > 256
-          +            || id.trim() != id
-          +            || id.chars().any(char::is_control)
-          +        {
-          +            return None;
-          +        }
-          +        let request = row.get("request")?;
-          +        let normalized = Wire046::format_text(request)?;
-          +        changed |= *request != normalized;
-          +        // Match batch.py's row field order when rewriting a batch.
-          +        *row = json!({"request":normalized,"metadata":row["metadata"]});
-          +    }
-          +    if !changed {
-          +        return None;
-          +    }
-          +    let bytes = serde_json::to_vec(&body).ok()?;
-          +    (bytes.len() <= CREATE_LIMIT).then(|| Bytes::from(bytes))
-          +}
           +
-           // Authenticate against exactly the header channel used on both requests.
-           // No truncation/sanitization of project names before hashing. Length framing
-           // avoids identity collisions; a per-listener salt keeps digests unlinkable.
-          diff --git a/crates/headroom-proxy/src/gemini_compat.rs b/crates/headroom-proxy/src/gemini_compat.rs
-          index 5a3582e958ade489a04ec44bc78a008e62415ad0..75afb9745a9147eb28fedfe54b3d6262dac8bce4 100644
-          --- a/crates/headroom-proxy/src/gemini_compat.rs
-          +++ b/crates/headroom-proxy/src/gemini_compat.rs
-          @@ -478,6 +478,7 @@ struct Preparation {
-               model: Option<String>,
-               daily: bool,
-               replacement: Option<(Bytes, CompressionSummary)>,
-          +    formatted: Option<Bytes>,
-               batch: Option<batch_runtime::Transaction>,
-               inline_batch: bool,
-           }
-          @@ -534,7 +535,7 @@ async fn prepare(
-               headers: &HeaderMap,
-               body: &Bytes,
-               candidate: Option<batch_runtime::Candidate>,
-          -    strict_batch: bool,
-          +    fallback: batch_runtime::Fallback,
-           ) -> Result<Preparation, PrepareError> {
-               let cloud = route.provider == Provider::CloudCode;
-               if route.op == Operation::Passthrough {
-          @@ -610,15 +611,21 @@ async fn prepare(
-                   let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
-                   // Rejected opt-in wire fixtures must remain byte-identical, even
-                   // when they would otherwise qualify for ordinary lossless rewriting.
-          -        let replacement = if skip || strict_batch {
-          +        let replacement = if !skip && fallback == batch_runtime::Fallback::Optimize {
-          +            optimize(&state, &mut value, &model, op, cloud, body.len())
-          +        } else {
-                       None
-          +        };
-          +        let formatted = if !skip && inline_batch && fallback == batch_runtime::Fallback::Format {
-          +            batch_runtime::format_inline(value, body.len())
-                   } else {
-          -            optimize(&state, &mut value, &model, op, cloud, body.len())
-          +            None
-                   };
-                   Ok(Preparation {
-                       model: Some(model),
-                       daily,
-                       replacement,
-          +            formatted,
-                       batch: None,
-                       inline_batch,
-                   })
-          @@ -660,7 +667,7 @@ pub(super) async fn forward(
-                   Ok(value) => value,
-                   Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid upstream override"),
-               };
-          -    let strict_batch = route.op == Operation::Batch && BatchRuntime::requires_wire(&req);
-          +    let fallback = BatchRuntime::fallback(&req, path_query, route);
-               let candidate = BatchRuntime::capture(&req, path_query, route);
-               let body = match Bytes::from_request(req, &state).await {
-                   Ok(raw) => raw,
-          @@ -669,7 +676,7 @@ pub(super) async fn forward(
-               if let Some(response) = quota(&state, route.op, body.len()) {
-                   return response;
-               }
-          -    let prepared = match prepare(&state, route, &headers, &body, candidate, strict_batch).await {
-          +    let prepared = match prepare(&state, route, &headers, &body, candidate, fallback).await {
-                   Ok(p) => p,
-                   Err(PrepareError::CloudCode) => {
-                       return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request")
-          @@ -704,7 +711,7 @@ pub(super) async fn forward(
-               }
-               let (body, mut summary) = match prepared.replacement {
-                   Some((bytes, summary)) => (bytes, Some(summary)),
-          -        None => (body, None),
-          +        None => (prepared.formatted.unwrap_or(body), None),
-               };
-               let options = ForwardOptions {
-                   base_override: base_override.as_ref(),
+          +class NoBridge:
+          +    """Fail even on an optional attempt to import a reference implementation."""
+          +
+          +    def find_spec(self, fullname, path=None, target=None):
+          +        if fullname.split(".")[0] in {"headroom", "headroom_reference", "headroom_rust_sdk"}:
+          +            raise AssertionError(f"unexpected dependency: {fullname}")
+          +
+          +
+          +class NativeTests(unittest.TestCase):
+          +    def test_exports(self):
+          +        self.assertEqual(len(set(sdk.__all__)), len(sdk.__all__))
+          +        for name in sdk.__all__:
+          +            self.assertIsNotNone(getattr(sdk, name))
+          +        for name in ("headroom", "headroom_reference", "headroom_rust_sdk"):
+          +            self.assertNotIn(name, sys.modules)
+          +
+          +    def test_options(self):
+          +        base = sdk.CompressConfig()
+          +        self.assertTrue(base.compress_system_messages)
+          +        self.assertFalse(base.compress_user_messages)
+          +        self.assertEqual((base.protect_recent, base.min_tokens_to_compress), (4, 250))
+          +        agent = replace(base, mode="agent", diagnostics=True, verify_lossless=True)
+          +        self.assertIsNone(base.mode)
+          +        self.assertEqual(agent, sdk.CompressConfig(**asdict(agent)))
+          +        self.assertRaises(TypeError, sdk.CompressConfig, unknown=True)
+          +
+          +    def test_results(self):
+          +        messages = [{"role": "tool", "content": "[0]{}\n"}]
+          +        d = sdk.MessageDecision(1, "tool", 70, 30, "compressed")
+          +        r = sdk.CompressResult(messages, 70, 30, 40, diagnostics=[d], lossless=True)
+          +        r.transforms_applied.append("smart_crusher")
+          +        self.assertEqual(sdk.CompressResult(messages).transforms_applied, [])
+          +        self.assertIs(r.messages, messages)
+          +        self.assertEqual(asdict(r)["diagnostics"][0]["action"], "compressed")
+          +        s = sdk.SimulationResult(70, 30, 40, r.transforms_applied, "estimate",
+          +                                 messages, {"tool": 30}, {}, "hash", 0.5)
+          +        self.assertEqual(s, sdk.SimulationResult(**asdict(s)))
+          +        self.assertRaises(TypeError, sdk.SimulationResult)
+          +        self.assertRaises(TypeError, sdk.CompressResult)
+          +
+          +    def test_errors(self):
+          +        for cls in (sdk.ConfigurationError, sdk.ProviderError, sdk.StorageError,
+          +                    sdk.CompressionError, sdk.TokenizationError, sdk.CacheError,
+          +                    sdk.ValidationError, sdk.TransformError):
+          +            err = cls("invalid", {"column": "値", "index": 2})
+          +            self.assertIsInstance(err, sdk.HeadroomError)
+          +            self.assertEqual(err.args, ("invalid",))
+          +            self.assertEqual(str(err), "invalid (column=値, index=2)")
+          +            self.assertEqual(str(cls("invalid")), "invalid")
+          +
+          +    def test_provider(self):
+          +        class TinyProvider(sdk.Provider):
+          +            name = "test"
+          +
+          +            def get_token_counter(self, model):
+          +                raise NotImplementedError
+          +
+          +            def get_context_limit(self, model):
+          +                return 4096
+          +
+          +            def supports_model(self, model):
+          +                return model == "example"
+          +
+          +        self.assertRaises(TypeError, sdk.Provider)
+          +        provider = TinyProvider()
+          +        self.assertIsNone(provider.estimate_cost(10, 1, "example"))
+          +        self.assertEqual(provider.get_output_buffer("example"), 4000)
+          +        self.assertEqual(provider.get_output_buffer("example", 512), 512)
+          +
+          +    def test_memory_config(self):
+          +        self.assertEqual(sdk.ScopeLevel("session"), sdk.ScopeLevel.SESSION)
+          +        self.assertEqual(sdk.MemoryConfig(db_path="sample.db").db_path, Path("sample.db"))
+          +        for field in ("vector_dimension", "hnsw_m", "hnsw_ef_search",
+          +                      "hnsw_ef_construction", "cache_max_size"):
+          +            with self.assertRaisesRegex(ValueError, field):
+          +                sdk.MemoryConfig(**{field: 0})
+          +        self.assertRaises(ValueError, sdk.MemoryConfig, embedder_backend=sdk.EmbedderBackend.OPENAI)
+          +        self.assertNotIn("placeholder", repr(sdk.MemoryConfig(openai_api_key="placeholder")))
+          +
+          +    def test_structural_gate(self):
+          +        for render in ("[1]{n:int}\n", "__buckets:kind", " [３+]{a:table}\n"):
+          +            self.assertTrue(sdk.is_compacted(render))
+          +            self.assertTrue(sdk.is_compacted(json.dumps(render)))
+          +            self.assertIsNone(sdk.expand_compacted(render))
+          +        for text in ("", "[]", "[+]{a:table}", "[1]{\n}"):
+          +            self.assertFalse(sdk.is_compacted(text))
+          +
+          +    def test_detector_budget(self):
+          +        from unittest.mock import patch
+          +        import headroom_decoder as decoder
+          +
+          +        self.assertEqual(decoder._MAX_BYTES, 64 << 20)
+          +        for text in ("[0]{}\n", "__buckets:界", "[1]{v:string}\n" + "界" * 32769 + "\n"):
+          +            for value in (text, json.dumps(text, ensure_ascii=False), json.dumps(text)):
+          +                size = len(value.encode())
+          +                with patch.object(decoder, "_MAX_BYTES", size):
+          +                    self.assertTrue(sdk.is_compacted(value))
+          +                with patch.object(decoder, "_MAX_BYTES", size - 1), patch.object(
+          +                    decoder, "_unwrap", side_effect=AssertionError("decoded over-budget input")
+          +                ):
+          +                    self.assertFalse(sdk.is_compacted(value))
+          +        for bad in (None, b"[0]{}", "[0]{}\n\ud800", json.dumps("[0]{}\n\ud800")):
+          +            self.assertFalse(sdk.is_compacted(bad))
+          +
+          +    def test_total_limits(self):
+          +        from unittest.mock import patch
+          +        import headroom_decoder as decoder
+          +
+          +        empty = "[1]{}\n\n"
+          +        value = "[1]{k:string}\n界\n"
+          +        nested = '[1+]{data:table}\n"[2]{}\n\n\n"\n'
+          +        buckets = "__buckets:k\n__order:0,1\n__key:a\n" + empty + "__key:b\n" + empty
+          +        for limit, admitted, text in (
+          +            ("_MAX_DECODE_BYTES", len(value.encode()), value),
+          +            ("_MAX_DECODE_BYTES", len(json.dumps(value)), json.dumps(value)),
+          +            ("_MAX_ROWS", 3, nested),
+          +            ("_MAX_ROWS", 2, buckets),
+          +            ("_MAX_UNITS", 2, empty),
+          +            ("_MAX_OUTPUT_UTF8", 4, value),
+          +            ("_MAX_MATERIAL", 512, empty),
+          +        ):
+          +            with self.subTest(limit=limit), patch.object(decoder, limit, admitted):
+          +                self.assertIsNotNone(sdk.expand_compacted(text))
+          +            with self.subTest(limit=limit), patch.object(decoder, limit, admitted - 1):
+          +                self.assertIsNone(sdk.expand_compacted(text))
+          +
+          +    def test_expanded_values_and_json_budget(self):
+          +        from unittest.mock import patch
+          +        import headroom_decoder as decoder
+          +
+          +        text = '[2]{k:string} __dict:1\n@k=["界"]\n0\n0\n'
+          +        # Legend payload (7 bytes) plus two written key/value pairs (4 each).
+          +        with patch.object(decoder, "_MAX_OUTPUT_UTF8", 15):
+          +            self.assertEqual(sdk.expand_compacted(text), [{"k": "界"}, {"k": "界"}])
+          +        with patch.object(decoder, "_MAX_OUTPUT_UTF8", 14):
+          +            self.assertIsNone(sdk.expand_compacted(text))
+          +        cell = '[1]{v:json}\n"[1,2]"\n'
+          +        self.assertEqual(sdk.expand_compacted(cell), [{"v": [1, 2]}])
+          +        with patch.object(decoder, "_MAX_UNITS", 6), patch.object(
+          +            decoder.json, "loads", side_effect=AssertionError("JSON parsed before admission")
+          +        ):
+          +            self.assertIsNone(sdk.expand_compacted(cell))
+          +
+          +    def test_legend(self):
+          +        table = '[5]{v:string?} __dict:1\n@v=["界"]\n0\n\nnull\n""\n"null"\n'
+          +        values = [{"v": "界"}, {}, {"v": None}, {"v": ""}, {"v": "null"}]
+          +        self.assertEqual(sdk.expand_compacted(table), values)
+          +        self.assertEqual(sdk.expand_compacted(json.dumps(table)), values)
+          +        self.assertIsNone(sdk.expand_compacted(table.replace("\n0\n", "\n1\n")))
+          +
+          +    def test_nested(self):
+          +        table = '[1+]{a.x:table,a.y:bool}\n"[1]{s:string}\n""a,b""\n",true\n'
+          +        row = sdk.expand_compacted(table)[0]["a"]
+          +        self.assertIs(row["y"], True)
+          +        self.assertEqual(row["x"], [{"s": "a,b"}])
+          +        self.assertIsNone(sdk.expand_compacted(table.replace("1+", "1")))
+          +
+          +    def test_buckets(self):
+          +        table = ("__buckets:name\n__order:1,0*2\n"
+          +                 "__key:a\n[2]{k:int}\n2\n3\n__key:b\n[1]{v:json}\n[1]\n")
+          +        self.assertEqual(sdk.expand_compacted(table), [{"v": [1]}, {"k": 2}, {"k": 3}])
+          +        self.assertIsNone(sdk.expand_compacted(table.replace("0*2", "0*3")))
+          +
+          +    def test_strict(self):
+          +        for raw in ("[1]{n:int}\n1\ntrailing", "[1]{n:int}\ntrue\n",
+          +                    "[1]{t:string}\n__dropped:1\n", "[1]{v:json}\n" + "1" * 641 + "\n",
+          +                    '[1]{v:json}\n"{""_compaction"":1}"\n', "[1]{a:int,a.b:int}\n1,2\n"):
+          +            self.assertIsNone(sdk.expand_compacted(raw))
+          +        self.assertEqual(sdk.expand_compacted("[1]{n:json}\nNaN\n"), [{"n": "NaN"}])
+          +        self.assertEqual(repr(sdk.expand_compacted("[1]{n:float}\n-0.0\n")[0]["n"]), "-0.0")
+          +
+          +
+          +def main():
+          +    global sdk
+          +    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+          +        raise SystemExit("run with python3 -IBS")
+          +    parser = argparse.ArgumentParser()
+          +    parser.add_argument("cases", type=Path, nargs="?")
+          +    args = parser.parse_args()
+          +    sys.meta_path.insert(0, NoBridge())
+          +    sys.path.insert(0, str(Path(__file__).resolve().parent))
+          +    import headroom_native as sdk
+          +
+          +    suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeTests)
+          +    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+          +        raise SystemExit(1)
+          +    if args.cases:
+          +        from verify_codec import FIXTURE, check, public
+          +
+          +        with args.cases.open("rb") as fp:
+          +            data = fp.read(498469)
+          +        check(len(data) == 498468 and hashlib.sha256(data).hexdigest() == FIXTURE)
+          +        cases = json.loads(data)
+          +        check(len(cases) == len({case["name"] for case in cases}) == 193)
+          +        arrays, rejected, exact = public(sdk.expand_compacted, cases)
+          +        print(f"codec {FIXTURE} arrays={arrays} rejected={rejected} exact={exact}")
+          +
+          +
+          +if __name__ == "__main__":
+          +    main()
           FN_PATCH3
-      - name: Reviewed product diff 4 of 4 (ctx marks one blank context space)
+      - name: Reviewed preview diff 4 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH4'
-          diff --git a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          index d48f2b788a0678571a53757f8ef5e739b200787e..393b5acf924517d1de59cd65b3020d726eeb5b83 100644
-          --- a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          +++ b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          @@ -837,3 +837,124 @@ async fn release_threshold_updates_only_the_sample_and_reuses_one_replay() {
-               );
-               server.abort();
-           }
-          +
-          +// af9f752c handlers/gemini.py text round trip, then handlers/batch.py
-          +// request + metadata, compact UTF-8. Check bytes, not unordered JSON.
-          +const FORMAT_IN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"parts":[{"text":"棚卸"},{"text":"B."}]}],"tools":[],"systemInstruction":{"role":"system","parts":[{"text":"A."},{"text":"B."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
-          +const FORMAT_GOLDEN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"role":"user","parts":[{"text":"棚卸\nB."}]}],"tools":[],"systemInstruction":{"parts":[{"text":"A.\nB."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
-          +
-          +async fn format_pair(app: &Proxy, provider: &Provider, wire: &str, input: &str, expected: &str) {
-          +    assert_eq!(app.create(input).await, ACCEPTED);
-          +    assert_eq!(start_poll(app).await.unwrap(), wire);
-          +    let calls = take(provider);
-          +    assert_eq!(calls.len(), 2, "only the caller's create and poll");
-          +    assert_eq!(calls[0].method, Method::POST);
-          +    assert_eq!(
-          +        calls[0].uri,
-          +        "/operator/v1beta/models/gemini-2.5-flash:batchGenerateContent"
-          +    );
-          +    assert!(calls[0].data.as_ref() == expected.as_bytes());
-          +    assert_eq!(calls[1].method, Method::GET);
-          +    assert_eq!(calls[1].uri, "/operator/v1beta/batches/run-1");
-          +    assert!(calls[1].data.is_empty());
-          +}
-          +
-          +#[tokio::test]
-          +async fn format_only_matches_pinned_inline_bytes_without_retrieval_or_savings() {
-          +    let _settings = SETTINGS.lock().await;
-          +    let (row, text, compact) = fixture();
-          +    // Even a completed poll naming the right compact content must not start a turn.
-          +    let wire = status(&ccr_hash12(&compact)).to_string();
-          +    let (base, provider, server) = start_mock(&wire).await;
-          +    configure(&base, "3");
-          +    std::env::set_var(WIRE, "format");
-          +    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
-          +    let app = Proxy::start(false, false, None).await;
-          +    std::env::remove_var(WIRE);
-          +    std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
-          +    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
-          +
-          +    let mut omitted = row.clone();
-          +    omitted["request"]["contents"][0]
-          +        .as_object_mut()
-          +        .unwrap()
-          +        .remove("role");
-          +    let mut multipart = row.clone();
-          +    let parts: Vec<_> = text.lines().map(|line| json!({"text":line})).collect();
-          +    multipart["request"]["contents"][0]["parts"] = Value::Array(parts);
-          +    let mut system = row.clone();
-          +    system["request"]["systemInstruction"] =
-          +        json!({"role":"system","parts":[{"text":"A."},{"text":"B."}]});
-          +    let mut target = json!({"request":row["request"],"metadata":row["metadata"]});
-          +    let expected = create(json!([target]));
-          +    for input in [omitted, multipart] {
-          +        format_pair(&app, &provider, &wire, &create(json!([input])), &expected).await;
-          +    }
-          +    target["request"]["systemInstruction"] = json!({"parts":[{"text":"A.\nB."}]});
-          +    format_pair(
-          +        &app,
-          +        &provider,
-          +        &wire,
-          +        &create(json!([system])),
-          +        &create(json!([target])),
-          +    )
-          +    .await;
-          +    assert_eq!(
-          +        app.state
-          +            .requests_compressed
-          +            .load(std::sync::atomic::Ordering::Relaxed),
-          +        0
-          +    );
-          +    let store = app.state.store.as_ref().unwrap();
-          +    assert!(store.retrieve(&ccr_hash(&text)).is_none());
-          +    assert!(store.retrieve(&ccr_hash12(&compact)).is_none());
-          +    server.abort();
-          +}
-          +
-          +#[tokio::test]
-          +async fn format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless() {
-          +    let _settings = SETTINGS.lock().await;
-          +    let wire = status("0123456789ab").to_string();
-          +    let (base, provider, server) = start_mock(&wire).await;
-          +    configure(&base, "1");
-          +    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
-          +    let ordinary = Proxy::start(false, false, None).await;
-          +    std::env::set_var(WIRE, "format");
-          +    let lossless = Proxy::start(false, true, None).await;
-          +    let app = Proxy::start(true, false, None).await;
-          +    std::env::remove_var(WIRE);
-          +    for untouched in [ordinary, lossless] {
-          +        format_pair(&untouched, &provider, &wire, FORMAT_IN, FORMAT_IN).await;
-          +    }
-          +    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
-          +    let body: Value = serde_json::from_str(FORMAT_IN).unwrap();
-          +    let first = &body["batch"]["input_config"]["requests"]["requests"][0];
-          +    let opaque = json!({"metadata":{"key":"second"},"request":{
-          +        "contents":[{"parts":[{"text":"Keep.","thoughtSignature":"opaque"}]}]
-          +    }});
-          +    for original in [
-          +        create(json!([first, opaque])),
-          +        create(json!([first, first])),
-          +        FORMAT_IN.replace("input_config", "inputConfig"),
-          +        FORMAT_IN.replace("棚卸", "<<ccr:abcdef123456>>"),
-          +        FORMAT_IN.replace("棚卸", "  ").replace("B.", "  "),
-          +        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_owned(),
-          +    ] {
-          +        format_pair(&app, &provider, &wire, &original, &original).await;
-          +    }
-          +    for (header, value) in [("x-headroom-bypass", "1"), ("x-headroom-mode", "passthrough")] {
-          +        let response = app
-          +            .request(Method::POST, CREATE)
-          +            .header("x-goog-api-key", KEY)
-          +            .header(header, value)
-          +            .body(FORMAT_IN)
-          +            .send()
-          +            .await
-          +            .unwrap();
-          +        assert_eq!(response.text().await.unwrap(), ACCEPTED);
-          +        let calls = take(&provider);
-          +        assert_eq!(calls.len(), 1);
-          +        assert_eq!(calls[0].data, FORMAT_IN.as_bytes());
-          +    }
-          +    server.abort();
-          +}
-          diff --git a/docs/compatibility-046.md b/docs/compatibility-046.md
-          index 63b72198196339a4895b5fb609b4e3412814924b..d30c99023eb3247f09d9c00a73eb4a964f724250 100644
-          --- a/docs/compatibility-046.md
-          +++ b/docs/compatibility-046.md
-          @@ -173,10 +173,13 @@ cost/decision vectors byte for byte. It never prints header values.
+          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
+          index 77ba405fda229195f2bdbc056d668e3455aa1566..0c7d3cc05584d0aa873d89bb0b73391b66b507f4 100644
+          --- a/adapters/python-compat/README.md
+          +++ b/adapters/python-compat/README.md
+          @@ -46,6 +46,34 @@ callback = LocalCompression(client=client)
+           # Register callback using your application's normal LiteLLM configuration.
+           ```
           =ctx=
-           ### Dedicated Vertex caller profile
-          =ctx=
-          -For Anthropic on Vertex, `--vertex-caller-project PROJECT` and
-          -`--vertex-region REGION` together restrict **one** listener to the
-          -corresponding `https://REGION-aiplatform.googleapis.com` origin. Do not
-          -reuse this listener for generic forwarding. It accepts only JSON POSTs to
-          +For Anthropic on Vertex, `--vertex-caller-project PROJECT` requires an
-          +explicit location. Use `--vertex-region REGION` or set
-          +`HEADROOM_PROXY_VERTEX_REGION`. A flag takes precedence, and the environment
-          +variable alone does not activate Vertex. The selected project and region restrict
-          +**one** listener to the corresponding `https://REGION-aiplatform.googleapis.com`
-          +origin. Do not reuse this listener for generic forwarding. It accepts only
-          +JSON POSTs to
-           `/v1beta1/projects/PROJECT/locations/REGION/publishers/anthropic/models/MODEL:rawPredict`
-           and `:streamRawPredict`, optionally `alt=json` or `alt=sse` respectively.
-           Use a plain Claude identifier, optionally suffixed with `@YYYYMMDD`.
-          @@ -393,6 +396,17 @@ generation request. A separate, **non-default** array profile requires
-           billable. The limit is one per eligible row unless the operator sets
-           `HEADROOM_GEMINI_BATCH_MAX_ROUNDS=2` or `3`.
-          =ctx=
-          +For **formatting only**, set `HEADROOM_GEMINI_BATCH_WIRE_046=format`.
-          +This separate profile fills an omitted user role, joins plain text parts
-          +with LF and normalizes a textual `systemInstruction` to one part without a
-          +role. Joining parts can change the prompt. It accepts a bare
-          +`batch.input_config.requests.requests` envelope of up to 32 uniquely
-          +keyed rows, each with a single user turn. Unsupported rows leave the
-          +whole body unchanged, as do file inputs, lossless and frozen-prefix mode.
-          +This profile never starts a continuation, even with the two switches
-          +above. It adds no tools, compression or retrieval storage. It does not
-          +change the default or reproduce unsolicited upstream generation.
+          +## Optional Python decoder preview
           +
-           With those two switches and `HEADROOM_GEMINI_BATCH_WIRE_046` unset, a
-           supported single-part user-array batch now uses the release's 12-hex
-           label and native tool description. Each target must first qualify
-          diff --git a/docs/eventstream-046.md b/docs/eventstream-046.md
-          index 87f062b80bfff34530ab9653bcff1f9365e17ef4..d4d7177ab521a73bb131f00b5e7ba13923fff878 100644
-          --- a/docs/eventstream-046.md
-          +++ b/docs/eventstream-046.md
-          @@ -1,9 +1,26 @@
-          -# EventStream library checks for v0.46.0
-          +# EventStream checks for v0.46.0
-          =ctx=
-          -This change adds pure Rust helpers under `headroom_proxy::bedrock`. It
-          -does not install a service, enable a signing mode or convert the gateway's
-          -responses. Existing raw forwarding and protected defaults remain in place.
-          -There is no new listener flag. No cloud account is involved.
-          +The default relay still forwards bytes unchanged. No gateway credentials,
-          +provider routing or signing are enabled by these checks.
+          +Use Python 3.11+ and keep the local modules together in a trusted directory.
+          +This opt-in path runs in memory without a proxy, CLI or installed SDK. Use
+          +only trusted local data in Headroom's v0.46.0 CSV-schema format.
           +
-          +## Fixed-origin binary validation
+          +```python
+          +from headroom_native import expand_compacted, is_compacted
           +
-          +On `headroom native-proxy` or the standalone `headroom-proxy` example,
-          +`--bedrock-validate-eventstream-crc true` opts into checking the prelude,
-          +declared frame lengths and both CRCs before forwarding each original frame.
-          +The flag overrides `HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC`;
-          +omit both for the original relay. Explicit `false` is refused. This option
-          +cannot be combined with the dedicated Vertex caller profile.
+          +text = "[1]{id:int}\n7\n"
+          +rows = expand_compacted(text) if is_compacted(text) else None
+          +assert rows == [{"id": 7}]
+          +```
           +
-          +The check covers successful POSTs to `/model/ID/invoke-with-response-stream`
-          +and `/model/ID/converse-stream` on the existing fixed origin. Expect HTTP
-          +200 and a single `application/vnd.amazon.eventstream` content type with
-          +identity encoding. No SSE conversion or typed header decoding occurs here.
-          +The limit per frame is the smaller of 32 MiB and `--max-body-bytes`. A
-          +missing or invalid first frame returns HTTP 502; a later error interrupts
-          +the stream without emitting the invalid frame. Non-success HTTP responses
-          +keep the existing error path. These checks do not guarantee that an entire
-          +reply will arrive or that the provider's application payload is valid.
+          +A header match is not validation. Keep the input if decoding returns
+          +`None`: partial tables, removal markers, ambiguous legacy forms and
+          +over-budget renders are refused. This is not a general CSV or JSON reader.
+          +
+          +Detection accepts at most 64 MiB of UTF-8. Expansion accepts at most 4 MiB
+          +including a JSON-string wrapper, 16,384 total table rows, 131,072 layout
+          +and value units, 4 MiB of charged UTF-8 and 32 MiB of projected materialization.
+          +Nested tables share those limits. These conservative limits are stricter
+          +than upstream and do not guarantee process memory usage.
+          +
+          +Local result classes are distinct from `headroom` classes. This preview
+          +does not replace the identity-preserving SDK bridge or implement the full
+          +SDK. Run `python3 -IBS verify_native.py` from this directory to check it.
+          +
+           ## Explicit native expansion (Linux, Python 3.11+)
           =ctx=
-           ## Caller contract
-          =ctx=
+           Use the **normal workspace CLI** from a trusted installation. The standalone
           FN_PATCH4
-      - name: Isolated 249 node verifier and archive manifest
-        run: |
-          set -euo pipefail
-          : <<'FN_GRAPH'
-          """Audit the locked workspace before compiling; retain the old pilots separately."""
-          from hashlib import sha256
-          from pathlib import Path
-          from types import ModuleType
-          import hashlib, json, re, sys, tomllib
-
-          ROOT = Path.cwd()
-          CI = ROOT/".github/ci"
-          LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          GIT = "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce"
-          HELPER = "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b"
-          phase = "inputs"
-
-          def check(ok):
-              if not ok:
-                  raise ValueError("invalid evidence")
-
-          def load(name, pin):
-              file = CI/name
-              check(file.resolve(strict=True)==file)
-              raw = file.read_bytes()
-              check(sha256(raw).hexdigest()==pin)
-              module = ModuleType(name)
-              exec(compile(raw,str(file),"exec"),module.__dict__)
-              return module
-
-          def project_and_reverse(old, git, raw, rows):
-              # Cargo's lock for the prior 46-node co-link pilot is independently pinned.
-              # Project only for a byte comparison. Neither projection is used by cargo.
-              chunks = raw.decode().split("[[package]]")
-              selected = [chunks[0]]
-              inverse = [chunks[0]]
-              required = {
-                  "potential_utf": ("serde_core","writeable"),
-                  "tinystr": ("serde_core",),
-                  "zerotrie": ("zerovec",),
-                  "zerovec": ("serde",),
-              }
-              for block,pkg in zip(chunks[1:],rows,strict=True):
-                  n,v,s = pkg["name"],pkg["version"],pkg.get("source")
-                  if s==git.SOURCE or (s==old.REGISTRY and n in old.VENDOR and v==old.VENDOR[n][0]):
-                      # Only one syn version is selected by the pilot.
-                      selected.append(block.replace(' "syn 3.0.9",\n',' "syn",\n'))
-                  if n in required:
-                      check(s==old.REGISTRY and v==old.VENDOR[n][0])
-                      for name in required.pop(n):
-                          line = f' "{name}",\n'
-                          check(block.count(line)==1 and pkg["dependencies"].count(name)==1)
-                          block = block.replace(line,"",1)
-                  inverse.append(block)
-              check(not required and len(selected)==46)
-              before = "[[package]]".join(inverse)
-              check(old.digest(before.encode())=="31c32efac1caee76559c0ae449d41cfc5c6bc10d84ce837e30c4c6fb3a7e2a81")
-              selected.insert(2,'\nname = "cjk046-proof"\nversion = "0.0.0"\ndependencies = [\n'
-                                ' "icu_segmenter",\n "idna",\n "regex",\n]\n\n')
-              projection = "[[package]]".join(selected).removesuffix("\n").encode()
-              check(old.digest(projection)==git.GIT_LOCK)
-              line = f'source = "{git.SOURCE}"\n'.encode()
-              check(projection.count(line)==7 and old.digest(projection.replace(line,b""))==git.PILOT_LOCK)
-              print("Five registry edges; projected Git:",git.GIT_LOCK,"path:",git.PILOT_LOCK,flush=True)
-              return inverse
-
-          PREVIOUS = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
-          DELTA = {
-              "jobserver": [
-                  "0.1.35",
-                  "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-              ],
-              "zstd": [
-                  "0.13.6",
-                  "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
-              ],
-              "zstd-safe": [
-                  "7.4.2",
-                  "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
-              ],
-              "zstd-sys": [
-                  "2.2.0+zstd.1.6.0",
-                  "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
-              ]
-          }
-
-          def inverse_delta(raw, rows, registry):
-              # Evidence only: reconstruct the exact prior product lock for the historical
-              # ICU subgraph. Never stage this projection as a build or fetch input.
-              chunks = raw.split(b"[[package]]")
-              out, found = [chunks[0]], set()
-              for block, row in zip(chunks[1:], rows, strict=True):
-                  name = row["name"]
-                  if name in DELTA:
-                      check(name not in found and row["source"] == registry)
-                      check([row["version"], row["checksum"]] == DELTA[name])
-                      found.add(name)
-                      continue
-                  if name in ("cc", "headroom-proxy"):
-                      edge = b' "jobserver",\n "libc",\n' if name == "cc" else b' "zstd",\n'
-                      check(block.count(edge) == 1)
-                      block = block.replace(edge,b"",1)
-                  out.append(block)
-              check(found == DELTA.keys() and len(out) == 246)
-              prior = b"[[package]]".join(out).removesuffix(b"\n")
-              check(sha256(prior).hexdigest() == PREVIOUS)
-              return prior, tomllib.loads(prior.decode())["package"]
-
-          def registry_receipt(old, rows, work):
-              cache = work/"cargo-home/registry/cache/index.crates.io-1949cf8c6b5b557f"
-              check(cache.is_dir() and cache.resolve(strict=True) == cache)
-              files = {}
-              for package in rows + old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK):
-                  if package.get("source") != old.REGISTRY:
-                      continue
-                  name = package["name"]+"-"+package["version"]+".crate"
-                  check(name == Path(name).name)
-                  check(files.setdefault(name, package["checksum"]) == package["checksum"])
-              check(len(files) == 267 and {p.name for p in cache.iterdir()} == files.keys())
-              for name,digest in files.items():
-                  p = cache/name
-                  check(p.is_file() and p.resolve(strict=True) == p and p.stat().st_nlink == 1)
-                  check(0 < p.stat().st_size <= (64 << 20))
-                  with p.open("rb") as f:
-                      check(hashlib.file_digest(f,"sha256").hexdigest() == digest)
-              print("Verified 267 pinned public registry archives from both locks.",flush=True)
-
-          def lock_audit(old, git, work):
-              raw = old.read(ROOT/"Cargo.lock")
-              check(old.digest(raw)==LOCK)
-              data = tomllib.loads(raw.decode())
-              check(data.keys()=={"version","package"} and data["version"]==4)
-              rows = data["package"]
-              ids = {(r["name"],r["version"],r.get("source")) for r in rows}
-              check(len(ids)==len(rows)==249)
-              check({i for i in ids if i[2] not in (None,old.REGISTRY)}==
-                    {(n,"2.2.0",git.SOURCE) for n in git.TREES})
-              check({n for n,v,s in ids if s is None}==
-                    {"headroom-"+k for k in ("cli","core","store","mcp","proxy")})
-              manifest = tomllib.loads(old.read(ROOT/"Cargo.toml").decode())
-              check(manifest["patch"]=={git.URL:{n:"="+old.VENDOR[n][0] for n in git.PATCHES}})
-              # Reconstruct a separate, byte-identical prior lock, never a fallback for the product.
-              prior_raw,prior_rows = inverse_delta(raw, rows, old.REGISTRY)
-              blocks = project_and_reverse(old,git,prior_raw,prior_rows)
-              previous = "[[package]]".join(b for b in blocks if git.SOURCE not in b)
-              check(previous.count(' "icu_segmenter",\n')==1)
-              previous = previous.replace(' "icu_segmenter",\n',"")
-              previous = re.sub(r'"(icu_collections|icu_locale_core|icu_provider) 2\.4\.0"',r'"\1"',previous)
-              check(old.digest(previous.encode())==old.ROOT_LOCK)
-              prior = work/"prior"
-              old.put(prior/"Cargo.lock",previous.encode())
-              for key in [*old.SOURCES,"Cargo.lock","Cargo.toml","tests/fixtures/unicode_d46b3fb761b1.json"]:
-                  path = old.ADAPTER/key
-                  old.put(prior/path.relative_to(ROOT),old.read(path))
-              for key in ("icu046.rs","icu046.toml","icu046-git/Cargo.toml","verify_icu046.py","verify_icu046_git.py"):
-                  old.put(prior/".github/ci"/key,old.read(CI/key))
-              print("Candidate lock:",LOCK,"separate prior lock:",old.ROOT_LOCK,flush=True)
-              return ids,rows
-
-          def source_check(old, git, work, env, rows):
-              home = work/"cargo-home"
-              cache = home/"registry/cache/index.crates.io-1949cf8c6b5b557f"
-              for n,pin in old.PATHS.items():
-                  files,m = old.archive(cache,n,"2.2.0",pin)
-                  old.path_source(n,files,m)
-                  for k,content in files.items():
-                      old.put(work/"icu"/n/k,content)
-              bases = git.git_checkout(home,work,env)
-              for n,(v,license_id) in old.VENDOR.items():
-                  row, = [p for p in rows if p["name"]==n and p["version"]==v]
-                  check(row["source"]==old.REGISTRY)
-                  files,m = old.archive(cache,n,v,row["checksum"])
-                  check(m["package"]["license"]==license_id)
-                  base = bases[n,v] = home/"registry/src"/cache.name/(n+"-"+v)
-                  check(git.inventory(base)==files.keys()|{".cargo-ok"})
-                  for key,content in files.items():
-                      check(old.read(base/key)==content)
-              return bases
-
-          def metadata(old, git, data, ids, bases):
-              packages = {p["id"]:p for p in data["packages"]}
-              nodes = {r["id"]:r for r in data["resolve"]["nodes"]}
-              check(packages.keys()==nodes.keys() and len(packages)==len(data["packages"])==len(data["resolve"]["nodes"]))
-              check(data["workspace_root"]==str(ROOT))
-              check(set(data["workspace_members"])=={k for k,p in packages.items() if p["source"] is None})
-              check({(p["name"],p["version"],p["source"]) for p in packages.values()}==ids)
-              pair = {(p["name"],p["version"]):k for k,p in packages.items()}
-              check(len(pair)==len(packages)==249)
-              for (n,v),base in bases.items():
-                  p = packages[pair[n,v]]
-                  check(Path(p["manifest_path"])==base/"Cargo.toml" and base.resolve(strict=True)==base)
-                  check(p["license"]==("Unicode-3.0" if p["source"]==git.SOURCE else old.VENDOR[n][1]))
-                  git.targets(p,base,None)
-              def deps(k):
-                  return set(nodes[k]["dependencies"])
-              def closure(seed):
-                  left,seen = [seed],set()
-                  while left:
-                      k = left.pop()
-                      if k not in seen:
-                          seen.add(k)
-                          left.extend(deps(k))
-                  return seen
-              for dep, expected in {
-                  "zstd": {"zstd-safe"},
-                  "zstd-safe": {"zstd-sys"},
-                  "zstd-sys": {"cc", "pkg-config"},
-                  "jobserver": {"getrandom", "libc"},
-              }.items():
-                  direct = deps(pair[dep, DELTA[dep][0]])
-                  check(len(direct) == len(expected) and {packages[k]["name"] for k in direct} == expected)
-              check(pair["zstd","0.13.6"] in deps(pair["headroom-proxy","0.1.0"]))
-              check(pair["jobserver","0.1.35"] in deps(pair["cc","1.11.0"]))
-              check(pair["getrandom","0.4.3"] in deps(pair["jobserver","0.1.35"]))
-              segmenter = pair["icu_segmenter","2.2.0"]
-              check(segmenter in deps(pair["headroom-core","0.1.0"]) and nodes[segmenter]["features"]==["compiled_data"])
-              check(pair["idna_adapter","1.2.2"] in deps(pair["idna","1.1.0"]))
-              check(deps(pair["idna_adapter","1.2.2"])=={pair[n,"2.4.0"] for n in ("icu_normalizer","icu_properties")})
-              for seed,names,v in ((segmenter,git.TREES,"2.2.0"),(pair["idna","1.1.0"],old.MODERN,"2.4.0")):
-                  check({k for k in closure(seed) if packages[k]["name"].startswith("icu_")}=={pair[n,v] for n in names})
-              touched = set()
-              for n in git.TREES:
-                  d = deps(pair[n,"2.2.0"])
-                  check({k for k in d if packages[k]["name"].startswith("icu_")}==
-                        {pair[t,"2.2.0"] for t in old.EDGES.get(n,set())})
-                  touched |= d
-              check({pair[n,old.VENDOR[n][0]] for n in git.PATCHES}<=touched)
-              print("Frozen product graph: 249 nodes; 7 ICU Git + 7 ICU registry; 9 internal edges; 8 registry patches",flush=True)
-
-          def tests(path):
-              text = path.read_text()
-              results = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",text,re.M)
-              names = re.findall(r"^test (.+) \.\.\. ok$",text,re.M)
-              check(len(results)==text.count("test result:")==29 and sum(map(int,results))==len(names)==len(set(names))==801)
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = set(names)-{prefix+n for n in added}
-              check(len(kept)==792 and sha256("".join(n+"\n" for n in sorted(kept)).encode()).hexdigest()==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              check(sha256("".join(n+"\n" for n in sorted(prior)).encode()).hexdigest()==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              print("Verified 792 retained test names, one replaced fallback assertion and 8 additional tests.")
-
-          def main():
-              global phase
-              check(sys.flags.isolated and sys.flags.no_site and len(sys.argv)==5)
-              action,release = sys.argv[1:3]
-              work,compiler = map(Path,sys.argv[3:])
-              check(work.is_dir() and work.resolve(strict=True)==work and not work.is_relative_to(ROOT))
-              global git
-              old,git = load("verify_icu046.py",HELPER),load("verify_icu046_git.py",GIT)
-              git.old = old
-              if action=="prepare":
-                  check(not list(work.iterdir()))
-                  (work/"home").mkdir()
-                  (work/"cargo-home").mkdir()
-              env = old.tools(work,release,compiler)|{
-                  "CARGO_PROFILE_TEST_DEBUG":"0","GIT_TERMINAL_PROMPT":"0",
-                  "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1",
-              }
-              for parent in [work/"cargo-home",*(p/".cargo" for p in (ROOT,*ROOT.parents))]:
-                  for f in ("config","config.toml"):
-                      check(not (parent/f).exists() and not (parent/f).is_symlink())
-              check(old.digest(old.read(ROOT/"Cargo.lock"))==LOCK)
-              old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK)
-              if action=="prepare":
-                  phase = "lock"
-                  ids,rows = lock_audit(old,git,work)
-                  fetch = env.copy()
-                  del fetch["CARGO_NET_OFFLINE"]
-                  for path,label,pin in ((ROOT,"root",LOCK),(old.ADAPTER,"adapter",old.ADAPTER_LOCK)):
-                      phase = "pinned_fetch_"+label
-                      print("Locked fetch:",label,pin,flush=True)
-                      old.locked(path/"Cargo.lock",pin)
-                      git.run(["cargo","fetch","--locked","--manifest-path",str(path/"Cargo.toml")],fetch,ROOT,timeout=360)
-                      old.locked(path/"Cargo.lock",pin)
-                  phase = "locked_archives"
-                  registry_receipt(old,rows,work)
-                  phase = "checkout"
-                  bases = source_check(old,git,work,env,rows)
-                  phase = "frozen_metadata"
-                  data = json.loads(git.run(["cargo","metadata","--frozen","--format-version=1"],env,ROOT))
-                  metadata(old,git,data,ids,bases)
-              elif action=="tests":
-                  phase = "test_names"
-                  tests(work.parent/"headroom-tests.log")
-              else:
-                  check(False)
-              check(old.digest(old.read(ROOT/"Cargo.lock"))==LOCK)
-              old.locked(old.ADAPTER/"Cargo.lock",old.ADAPTER_LOCK)
-
-          if __name__=="__main__":
-              try:
-                  main()
-              except Exception:
-                  label = git.stage if phase=="checkout" else phase
-                  print("Candidate verification stopped at",label,"category:",git.reason if "git" in globals() else "input")
-                  sys.exit(2)
-          FN_GRAPH
       - name: Private directory ownership and verified cleanup
         run: |
           set -euo pipefail
@@ -1846,497 +1188,12 @@ jobs:
               need(not interrupted)
               return result
           FN_OWNER
-      - name: Bound source, verified compiler, locked graph and fresh CLI
+      - name: Offline Python tests and import guards
         run: |
           set -euo pipefail
-          : <<'FN_BUILD'
-          """Build only the sealed scratch product. Workspace regression is separate from the offline CLI proof."""
-          import hashlib, os, re, shutil, stat, sys
-          from pathlib import Path as P
-
-          W = P("/home/runner/work/headroom/headroom")
-          T = P("/home/runner/work/_temp")
-          S,D = T/"phase-a",T/"dense-work"
-          R = S/"product"
-          PY = P("/usr/bin/python3.12")
-          WORKING = "a87e7273e1931b2955e9f4a4db38aed15b380253"
-          BASE = "ad5fb8986455cc2b560863e6739ee304fca1c10a"
-          TREE = "f7b420d76f7b71aa11fcb123e846e708506c7110"
-          PATCH = "1d942c0b5cc7124e7195e68d1b5f8726ce38b008bd04242455769b266ba08d50"
-          BASE_LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          CHANGES = {
-              "crates/headroom-cli/src/native_proxy.rs": "e797736c9296847317902837a6ef8590165196ae",
-              "crates/headroom-proxy/src/bedrock/eventstream.rs": "6b5495f29db398929f8bb1002af74a7a0dc547a9",
-              "crates/headroom-proxy/src/fixed_compression.rs": "cd2773f3f7661787e76201286a785cfc5b8171b7",
-              "crates/headroom-proxy/src/fixed_eventstream.rs": "6eec5f274b7b0410fdd6c8ac21eef5f83f1e3887",
-              "crates/headroom-proxy/src/fixed_origin.rs": "09dcbedd26bc5ba65414419e09680e53ab199900",
-              "crates/headroom-proxy/src/fixed_rollout.rs": "4a69610487426f9eaa013c65c4f2aaf69a5d3efd",
-              "crates/headroom-proxy/src/fixed_tables.rs": "8079b5d6087a089caf8385588549f63a27d9bfb2",
-              "crates/headroom-proxy/src/gemini_batch/wire_046.rs": "a76d0bfd6611313a69234eea0b5cf5080b2810eb",
-              "crates/headroom-proxy/src/gemini_batch_runtime.rs": "e6a13251bfb2d5dab063c5ad9a5171e3601ed72a",
-              "crates/headroom-proxy/src/gemini_compat.rs": "75afb9745a9147eb28fedfe54b3d6262dac8bce4",
-              "crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs": "393b5acf924517d1de59cd65b3020d726eeb5b83",
-              "docs/compatibility-046.md": "d30c99023eb3247f09d9c00a73eb4a964f724250",
-              "docs/eventstream-046.md": "d4d7177ab521a73bb131f00b5e7ba13923fff878"
-          }
-          CI = {
-              "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
-              "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
-              "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
-              "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
-              "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
-              "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
-          }
-          GRAPH_CI = CI | {"verify_dense_cargo_046.py":"bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"}
-          REVS = {
-              "1.89.0": ("29483883eed69d5fb4db01964cdf2af4d86e9cb2","c24e1064277fe51ab72011e2612e556ac56addf7"),
-              "1.100.1": ("20ddd01716a87c0fcf06ae4752d85a4abc15bcdf","3acc79c0c841844675bc53a605922dbfc441e750"),
-          }
-          PLAIN = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C.UTF-8",
-                       GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
-          stage = "setup"
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def digest(p):
-              need(p.resolve(strict=True)==p and p.is_file())
-              with p.open("rb") as f:
-                  return hashlib.file_digest(f,"sha256").hexdigest()
-
-          def gitobj(label,data):
-              return hashlib.sha1(label+b" "+str(len(data)).encode()+b"\0"+data).digest()
-
-          def invoke(*args,cwd=R,env=PLAIN,timeout=30,collect=False):
-              return roots.execute(args,cwd,env,timeout,collect)
-
-          def checked(rev):
-              need(invoke("git","rev-parse","HEAD",cwd=W,collect=True)==(rev+"\n").encode())
-              data = invoke("git","ls-tree","-rz","HEAD",cwd=W,collect=True)
-              for row in data.removesuffix(b"\0").split(b"\0"):
-                  desc,path = row.split(b"\t",1)
-                  mode,kind,oid = desc.split()
-                  key = path.decode("ascii")
-                  p = W/key
-                  need(not P(key).is_absolute() and ".." not in P(key).parts and p.resolve(strict=True)==p)
-                  need(p.is_file() and kind==b"blob" and mode in (b"100644",b"100755"))
-                  need(gitobj(b"blob",p.read_bytes()).hex().encode()==oid)
-                  need(bool(p.stat().st_mode&0o100)==(mode==b"100755"))
-
-          def published():
-              # Distinct public object database; never patch or source the trial product.
-              db = S/"working.git"
-              need(not os.path.lexists(db) and not list(R.iterdir()))
-              invoke("/usr/bin/git","init","--quiet","--bare","--template=",db,cwd=S)
-              need(db.resolve(strict=True)==db and db.is_dir())
-              def git(*args,timeout=30):
-                  return invoke("/usr/bin/git","--git-dir="+str(db),"--work-tree="+str(R),
-                      "-c","http.followRedirects=false","-c","credential.helper=",
-                      "-c","protocol.allow=never","-c","protocol.https.allow=always",
-                      *args,cwd=R,timeout=timeout,collect=True)
-              git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
-                  "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
-              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "3e12c670b2811ae779a3e4f413f2f8750423af41"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"45b813caf608326f6a931ab34eee104acd9e7914\n")
-              git("read-tree",WORKING)
-              need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
-              git("checkout-index","--all")
-              need(not any(os.path.lexists(R/k) for k in (".git",".github","target")))
-
-          def source(patched=True,built=False,base=R):
-              need(base.resolve(strict=True)==base)
-              seen,proof,ci = {},[],{}
-              def scan(d):
-                  rows = []
-                  for p in d.iterdir():
-                      st = p.lstat()
-                      name = p.name.encode("ascii")
-                      rel = p.relative_to(base).as_posix()
-                      if rel=="target":
-                          need(built and stat.S_ISDIR(st.st_mode))
-                          continue
-                      if stat.S_ISDIR(st.st_mode):
-                          mode,key,oid = b"40000",name+b"/",scan(p)
-                          if rel==".github":
-                              continue
-                      else:
-                          need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o6022 and st.st_size<=8<<20)
-                          if rel.startswith(".github/"):
-                              need(rel.startswith(".github/ci/"))
-                              ci[rel[11:]] = digest(p)
-                              continue
-                          raw = p.read_bytes()
-                          mode = b"100755" if st.st_mode&0o100 else b"100644"
-                          key,oid = name,gitobj(b"blob",raw)
-                          seen[rel] = (mode,oid.hex())
-                          if rel.startswith(("scripts/","adapters/python-compat/")):
-                              proof.append((rel,f"{mode.decode()}\t{oid.hex()}\t{len(raw)}\t{rel}\n"))
-                      rows.append((key,mode+b" "+name+b"\0"+oid))
-                  need(rows or d.is_relative_to(base/".github"))
-                  return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
-              need(base in (R,S/"graph") and (base!=R or not os.path.lexists(base/".github")))
-              need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==(LOCK if patched else BASE_LOCK))
-              need(ci==(GRAPH_CI if base==S/"graph" else {}))
-              need(len(seen)==(304 if patched else 303) and len(proof)==59)
-              expected = "0f75a0482f3103ae49aaaff1644b91f8ca960e685cda66e361af7b73cc58f981"
-              need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
-              return seen
-
-          def clean(repo=R):
-              for d in (D/"cargo-home",*(q/".cargo" for q in (repo,*repo.parents))):
-                  for name in ("config","config.toml","credentials","credentials.toml"):
-                      need(not os.path.lexists(d/name))
-              return PLAIN|dict(PATH=str(BIN)+":/usr/bin:/bin",HOME=str(D/"home"),CARGO_HOME=str(D/"cargo-home"),
-                  CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
-                  CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
-
-          def build(owner,encoded,graph,rev,run,rust,setup):
-              global stage,roots,TOOL,BIN
-              roots = owner
-              roots.both()
-              TOOL = S/"rustup/toolchains"/(rust+"-x86_64-unknown-linux-gnu")
-              BIN = TOOL/"bin"
-              need(rust in REVS and re.fullmatch("[a-f0-9]{40}",rev) and re.fullmatch("[0-9]{1,20}",run))
-              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
-              need(os.getuid()!=0 and P(sys.executable)==PY and P.cwd()==W and S.resolve(strict=True)==S)
-              need(S.stat().st_mode&0o777==0o700 and shutil.disk_usage(T).free>=10*1024**3)
-              need(not os.path.lexists(W/"target") and not list(D.iterdir()))
-              R.mkdir(mode=0o700)
-              checked(rev)
-              stage = "published"
-              published()
-              stage = "patch"
-              old = source(False)
-              lines = encoded.split(b"\n")
-              need(len(encoded)==54851 and lines.count(b"=ctx=")==20 and not lines[-1])
-              data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==54771 and hashlib.sha256(data).hexdigest()==PATCH)
-              patch = S/"integrated.patch"
-              with patch.open("xb") as f:
-                  f.write(data)
-              for flags in (["--check"],[]):
-                  need(digest(patch)==PATCH)
-                  invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
-              updated = source()
-              need(updated.keys()==old.keys()|{"crates/headroom-proxy/src/fixed_eventstream.rs"})
-              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
-              stage = "rustup"
-              need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
-              invoke(setup,"toolchain","install",rust,"--profile","minimal","--no-self-update",timeout=150,
-                     cwd=S,env=dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C.UTF-8",
-                                    RUSTUP_HOME=str(S/"rustup"),CARGO_HOME=str(S/"bootstrap")))
-              stage = "compiler"
-              need(TOOL.resolve(strict=True)==TOOL)
-              for name,commit in zip(("rustc","cargo"),REVS[rust],strict=True):
-                  exe = BIN/name
-                  need(exe.resolve(strict=True)==exe and os.access(exe,os.X_OK))
-                  lines = invoke(exe,"-Vv",collect=True).decode().splitlines()
-                  need(lines[0].startswith(name+" "+rust+" (") and "commit-hash: "+commit in lines and
-                       "host: x86_64-unknown-linux-gnu" in lines)
-              stage = "locked-graph"
-              # Metadata uses an identical clean source copy and cannot populate the actual build target.
-              probe = S/"graph"
-              shutil.copytree(R,probe,symlinks=True,copy_function=shutil.copy)
-              for key,pin_ci in CI.items():
-                  src,dst = W/".github/ci"/key,probe/".github/ci"/key
-                  need(digest(src)==pin_ci and not os.path.lexists(dst))
-                  dst.parent.mkdir(parents=True,exist_ok=True)
-                  if key=="verify_dense_cargo_046.py":
-                      need(hashlib.sha256(graph).hexdigest()==GRAPH_CI[key])
-                      with dst.open("xb") as f:
-                          f.write(graph)
-                  else:
-                      shutil.copy(src,dst)
-              source(base=probe)
-              clean(probe)
-              invoke(PY,"-IBS",probe/".github/ci/verify_dense_cargo_046.py","prepare",rust,D,BIN,
-                     timeout=840,cwd=probe)
-              source(base=probe,built=True)
-              source()
-              need(not os.path.lexists(R/"target"))
-              stage = "normal-build"
-              invoke(BIN/"cargo","build","--locked","--offline","-p","headroom-cli","--bin","headroom",
-                     "--example","headroom-proxy",env=clean(),timeout=480)
-              source(built=True)
-              checked(rev)
-              stage = "receipt"
-              binary = R/"target/debug/headroom"
-              st = binary.lstat()
-              need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=256<<20 and st.st_mode&0o111 and not st.st_mode&0o6022)
-              with binary.open("rb") as f:
-                  magic = f.read(20)
-                  need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
-              sha = digest(binary)
-              receipt = ":".join(("ss2",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
-              roots.both()
-              return receipt
-          FN_BUILD
-      - name: Local wrapper smoke with inert children and no external provider
-        run: |
-          set -euo pipefail
-          : <<'FN_SMOKE'
-          """Smoke the newly built binary with local-only discovery and inert stand-ins."""
-          import os, socket, stat, subprocess, sys, threading
-          from hashlib import sha256
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          _, binary, pin, work = sys.argv
-          binary,work = Path(binary),Path(work)
-          need(binary.resolve(strict=True)==binary and work.resolve(strict=True)==work and Path.cwd()==work)
-          need(binary.is_file() and not list(work.iterdir()) and stat.S_IMODE(work.stat().st_mode)==0o700)
-          need(sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode)
-          def identity():
-              with binary.open("rb") as f:
-                  import hashlib
-                  need(hashlib.file_digest(f,"sha256").hexdigest()==pin)
-          identity()
-          binpath = work/"stubs"
-          binpath.mkdir(mode=0o700)
-          marker=work/"called"
-          # Builtins only. No vendor binaries, configuration, login, or live API requests.
-          stub=b"""#!/bin/sh
-          set -eu
-          printf 'invoked' > called
-          test -z "${HEADROOM_PROXY_TOKEN+x}"
-          case "$0" in
-            */agy)
-              test "$AGY_LLM_GATEWAY_URL" = "$EXPECTED/agy/v1"
-              test "$AGY_LLM_GATEWAY_WIRE_PROTOCOL" = openai
-              test "$AGY_LLM_GATEWAY_API_KEY" = demo-key
-              test "$AGY_LLM_GATEWAY_MODELS" = demo-model
-              ;;
-            */grok)
-              test "$GROK_XAI_API_BASE_URL" = "$EXPECTED/xai/v1"
-              test "$GROK_CLI_CHAT_PROXY_BASE_URL" = "$EXPECTED/grok/v1"
-              ;;
-            */codex)
-              test "$1" = -c && test "$2" = 'model_provider="headroom"' && test "$3" = -c || exit 3
-              if test "$MODE" = chatgpt; then
-                test -z "${OPENAI_BASE_URL+x}"
-              else
-                test "$OPENAI_BASE_URL" = "$EXPECTED/v1"
-              fi
-              case "$4" in
-                *"base_url=\\\"$EXPECTED/$MODE\\\""*'supports_websockets=false'*) ;;
-                *) exit 4 ;;
-              esac
-              shift 4
-              ;;
-            *) exit 5 ;;
-          esac
-          test "$#" = 2 && test "$1" = exec && test "$2" = 'local only' || exit 6
-          printf 'stub-ok'
-          """
-          for tool in ("grok","codex","agy"):
-              p=binpath/tool
-              with p.open("xb") as file:
-                  file.write(stub)
-              p.chmod(0o700)
-
-          def run(tool,mode,status,routes,success):
-              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
-                  listener.bind(("127.0.0.1",0))
-                  listener.listen(1)
-                  listener.settimeout(6)
-                  port=str(listener.getsockname()[1])
-                  base="http://127.0.0.1:"+port
-                  env=dict(PATH=str(binpath), HOME=str(work), LANG="C.UTF-8", HEADROOM_PROJECT="fixture",
-                           MODE=mode, EXPECTED=base, HEADROOM_OFFLINE="1", AWS_EC2_METADATA_DISABLED="true")
-                  if tool=="agy":
-                      env.update(AGY_LLM_GATEWAY_URL="https://api.openai.com/v1",
-                                 AGY_LLM_GATEWAY_API_KEY="demo-key",AGY_LLM_GATEWAY_MODELS="demo-model")
-                  args=[binary,"wrap",tool,"--port",port]
-                  if mode=="chatgpt":
-                      env["OPENAI_BASE_URL"]="unused"
-                      args.append("--chatgpt")
-                  args.extend(("--","exec","local only"))
-                  seen=[]
-                  def serve():
-                      conn,addr=listener.accept()
-                      with conn:
-                          need(addr[0]=="127.0.0.1")
-                          conn.settimeout(4)
-                          data=b""
-                          while b"\r\n\r\n" not in data:
-                              chunk=conn.recv(1024)
-                              need(chunk and len(data)+len(chunk)<8192)
-                              data+=chunk
-                          need(data.startswith(b"HEAD /health HTTP/1.1\r\n") and data.endswith(b"\r\n\r\n"))
-                          need(all(k not in data.lower() for k in (b"authorization:",b"x-headroom-token:",
-                              b"x-headroom-proxy-token:",b"demo-key")))
-                          info="x-headroom-wrap: "+routes+"\r\n" if routes else ""
-                          conn.sendall(("HTTP/1.1 "+status+"\r\n"+info+"Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
-                          seen.append(True)
-                  server=threading.Thread(target=serve,daemon=True)
-                  server.start()
-                  need(not os.path.lexists(marker))
-                  result=subprocess.run(args,cwd=work,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=9)
-                  server.join(7)
-                  need(not server.is_alive() and seen==[True])
-                  need(b"demo-key" not in result.stdout+result.stderr)
-                  if success:
-                      need(result.returncode==0 and result.stdout==b"stub-ok" and marker.read_bytes()==b"invoked")
-                      marker.unlink()
-                  else:
-                      need(result.returncode!=0 and not result.stdout and not os.path.lexists(marker))
-                      need(b"requires an updated Headroom listener" in result.stderr)
-
-          for tool,mode in (("grok","grok"),("codex","v1"),("codex","chatgpt"),("agy","agy")):
-              run(tool,mode,"200 OK","agents-openai-v1",True)
-              run(tool,mode,"401 Unauthorized","",False)
-          run("agy","agy","200 OK","agents-v1",False)
-          identity()
-          print("WRAP13:4:5")
-          FN_SMOKE
-      - name: Named workspace suite, metric history and unchanged SDK import guards
-        run: |
-          set -euo pipefail
-          : <<'FN_REGRESS'
-          """Pin all 825 previous tests plus ten native, proxy and Gemini additions. Retain both import orders."""
-          import hashlib, os, re, shutil, stat, time
-
-          OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
-          CLI = "cf34ed90a353bc94b65d391ed69eb6130574b6ad789bfcad7ac564f7220ee2cd"
-          EXTRA = {"expand_046::tests::exact_wire_and_numeric_tokens","expand_046::tests::byte_limits_and_framing"}
-          ORIGINAL = "35937f595aebc51ac7b4279744a8853c73e01712182084a99e5f0da5657a3deb"
-          FACTOR = {"expand_046::tests::factor_preserves_rejected_tied_and_larger_inputs",
-                    "expand_046::tests::factor_keeps_order_and_number_tokens"}
-          stage = "preflight"
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def sha(raw):
-              return hashlib.sha256(raw).hexdigest()
-
-          def names_pin(names):
-              return sha("".join(n+"\n" for n in sorted(names)).encode())
-
-          def validate(log):
-              # Each original name exactly once; no invented summary or replacement.
-              text = log.decode("utf-8")
-              summary = r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
-              tests = r"^test (.+) \.\.\. ok$"
-              groups,all_names,pos = [],[],0
-              for m in re.finditer(summary,text,re.M):
-                  names = re.findall(tests,text[pos:m.start()],re.M)
-                  need(len(names)==int(m[1]))
-                  groups.append(set(names))
-                  all_names.extend(names)
-                  pos = m.end()
-              need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              need(len(all_names)==len(set(all_names))==835)
-              wave = set("""native_proxy::tests::bedrock_crc_is_explicit_and_cannot_disable_verification
-          native_proxy::tests::vertex_region_is_scoped_to_an_explicit_project_and_cli_wins
-          rounds::wire_046::format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless
-          rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings
-          server::fixed_origin::fixed_compression::tests::local_tables_change_only_the_unmarked_paired_result_string
-          server::fixed_origin::fixed_compression::tests::paired_tables_decline_protected_ambiguous_and_unmatched_turns
-          server::fixed_origin::fixed_eventstream::tests::complete_binary_frames_survive_fragmentation_and_coalescing
-          server::fixed_origin::fixed_eventstream::tests::incomplete_or_corrupt_binary_frames_are_never_emitted
-          server::fixed_origin::fixed_eventstream::tests::only_binary_bedrock_streaming_posts_are_selected
-          server::fixed_origin::fixed_rollout::tests::library_default_keeps_the_stream_on_without_inventing_a_request
-          """.splitlines())
-              need(len(wave)==10 and names_pin(wave)=="9b4583cc55adb523a6548e672636208fafe03b5aedd22df9f364c46a174adfb2")
-              need(wave <= set(all_names))
-              for representative,prefix in (
-                  ("native_proxy::tests::sizes_and_deadlines_are_bounded_and_explicit","native_proxy::tests::"),
-                  ("server::tests::model_ids_are_sanitized","server::fixed_origin::"),
-                  ("rounds::wire_046::release_threshold_updates_only_the_sample_and_reuses_one_replay","rounds::wire_046::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & wave == {n for n in wave if n.startswith(prefix)})
-              retained825 = set(all_names)-wave
-              need(len(retained825)==825 and names_pin(retained825)=="314dff5bd66cfc28321fb2b6be59b7c7a5bd433da68410942c711631a050938e")
-              search = set("""transforms::search_compressor::tests::retained_rows_preserve_individual_line_endings
-          transforms::search_compressor::tests::crlf_does_not_change_keyword_selection_or_grouped_output
-          compress_request::tests::search_preview_without_a_marker_preserves_every_match
-          compress_request::tests::search_marker_requires_a_stored_original
-          compress_request::tests::search_mixed_endings_round_trip_on_both_wire_formats
-          """.splitlines())
-              need(len(search)==5 and names_pin(search)=="4d81a41bf95a0a92a507a1a0e32a2f682c77ce562803c2ac9648be07e189a2c6")
-              need(search <= retained825)
-              for representative,prefix in (
-                  ("transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors","transforms::search_compressor::tests::"),
-                  ("compress_request::tests::small_tool_result_untouched","compress_request::tests::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & search == {n for n in search if n.startswith(prefix)})
-              retained820 = retained825-search
-              need(len(retained820)==820 and names_pin(retained820)=="84377dd387156e63b1e58174b5e3cd8389c0fb701447597aa6675ab786b56d31")
-              additions = set("""responses_reject_oversized_or_corrupt_zstd_before_forwarding
-          responses_zstd_preserves_project_queries_and_integrity_bound_bytes
-          server::tests::agy_rejects_route_overrides
-          server::tests::agy_requires_an_intentional_openai_upstream
-          upstream::tests::agent_routes_keep_responses_and_auxiliary_requests_on_their_provider
-          wrap::tests::agy_selects_openai_without_exporting_credentials
-          wrap::tests::chatgpt_uses_http_provider_and_preserves_user_arguments
-          wrap::tests::grok_routes_api_keys_and_login_separately
-          wrap::tests::wrap_listener_probe_checks_the_selected_route_without_credentials
-          wrap_agy_refuses_a_different_listener_upstream
-          wrap_local_auth_is_separate_from_provider_authorization
-          zstd_responses_are_decoded_before_transformation_and_forwarding
-          """.splitlines())
-              need(len(additions)==12 and names_pin(additions)=="9a287b2c7905aa1e4747df429bbd1e89cdc3b0b3a1b5cacd746b9004e954bbaa")
-              need(additions<=set(all_names))
-              for representative,subset in (
-                  ("wrap::tests::unwrap_prints_unset",{n for n in additions if n.startswith("wrap::")}),
-                  ("server::tests::model_ids_are_sanitized",{n for n in additions if n.startswith(("server::","upstream::"))}),
-                  ("upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1",{n for n in additions if "::" not in n}),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & additions == subset)
-              retained=retained820-additions
-              need(len(retained)==808)
-              cli_added = {"tests::savings_days_is_bounded_and_never_combines_with_reset",
-                           "tests::savings_days_bounds_all_sections_at_one_instant"}
-              store_added = {"ledger::tests::explicit_report_dates_respect_offsets_and_reject_malformed_values"}
-              extras = cli_added|store_added
-              need(extras<=set(all_names))
-              previous = retained-extras
-              need(len(previous)==805 and names_pin(previous)=="cdf99a9e719c73b4794019eabf15b4dda2a2d13456e612aaeb16763534fcdc29")
-              store, = [g for g in groups if "ledger::tests::iso8601_roundtrip" in g]
-              need(store_added<=store)
-              four = EXTRA|FACTOR
-              cli, = [g for g in groups if g & four]
-              need(len(cli)==23 and (four|cli_added)<=cli and names_pin(cli-four-cli_added)==CLI and not cli&store)
-              need(len(FACTOR)==2 and names_pin(FACTOR)=="77b7b24436e9c3035139dfd7328a0f60e569d32567000895ce0cba7f3f18e00c")
-              need(len(four)==4 and names_pin(four)=="76dbc1123c4e734164d2a65b39fadf29e85565ef768ae11ce9a5d88059887f46")
-              original = previous-FACTOR
-              need(len(original)==803 and names_pin(original)==ORIGINAL)
-              kept = original-EXTRA
-              need(len(kept)==801 and names_pin(kept)==OLD)
-              # Re-run the original locked graph helper's two historical subset seals too.
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = kept-{prefix+n for n in added}
-              need(len(kept)==792 and names_pin(kept)==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              need(names_pin(prior)==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              return len(groups),len(all_names),names_pin(all_names),names_pin(retained825),names_pin(wave)
-
-          IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
-          import importlib, os, sys
+          : <<'FN_PROBE'
+          """Run one fixed no-site Python test or SDK import in a fresh process."""
+          import contextlib, hashlib, importlib, io, os, re, runpy, sys, unittest
           from pathlib import Path
 
           def need(ok):
@@ -2344,10 +1201,16 @@ jobs:
                   raise ValueError()
 
           def guard(event, args):
-              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec")) or event in {
+              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec", "ctypes.dlopen")) or event in {
                       "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
                   denied.append(event)
                   raise PermissionError()
+
+          class NoExternal:
+              def find_spec(self, fullname, path=None, target=None):
+                  if fullname.split(".")[0] in forbidden:
+                      denied.append("import")
+                      raise ImportError()
 
           def module(name):
               m = importlib.import_module(name)
@@ -2355,15 +1218,18 @@ jobs:
               return m
 
           def optional():
-              c = module("headroom_codec")
-              need(callable(c.bind_cli) and not hasattr(c, "expand_compacted"))
-              need(not hasattr(c, "factor_if_smaller"))
-              need(c.__all__ == ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"])
-              return c
+              m = module("headroom_native")
+              need(len(m.__all__) == len(set(m.__all__)) == 62)
+              need(all(getattr(m, name) is not None for name in m.__all__))
+              decoder = module("headroom_decoder")
+              need(m.expand_compacted is decoder.expand_compacted and m.is_compacted is decoder.is_compacted)
+              text = "[1]{id:int}\n7\n"
+              rows = m.expand_compacted(text) if m.is_compacted(text) else None
+              need(rows == [{"id": 7}])
+              return m
 
           def defaults():
-              old = module("headroom_rust_compat")
-              local = module("headroom_local")
+              old, local = module("headroom_rust_compat"), module("headroom_local")
               names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
               exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
               need(all(map(callable, exports)))
@@ -2371,139 +1237,104 @@ jobs:
                   need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
                   need(not hasattr(target, "factor_if_smaller"))
               need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
-              try:
-                  importlib.import_module("headroom_rust_sdk")
-              except RuntimeError as error:
-                  need(str(error) == "use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
-              else:
-                  raise ValueError()
               return (old, local, *exports)
 
           _, path, order = sys.argv
           root = Path(path)
-          need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__)
-          need(sys.version_info[:3] == (3,12,3) and not os.environ.get("HEADROOM_OFFLINE"))
-          need(root.resolve(strict=True) == root and root.is_dir() and order in ("default","optional"))
+          need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+          need(sys.version_info[:2] == (3,12) and set(os.environ) == {"HOME","TMPDIR","PATH","LANG"})
+          need(str(Path.cwd()) == os.environ["HOME"] == os.environ["TMPDIR"])
+          need(root.resolve(strict=True) == root and root.is_dir() and order in ("suite","default","preview"))
           need(not any(k.startswith("headroom") for k in sys.modules))
+          forbidden = {"headroom","headroom_rust_sdk","headroom_reference","headroom_codec",
+                       "openai","anthropic","google","boto3","litellm","verify_codec"}
           denied = []
           sys.addaudithook(guard)
-          sys.path.insert(0, str(root))
-          start = (sys.path[:], dict(os.environ), os.getcwd())
-          if order == "default":
-              first = defaults()
-              need("headroom_codec" not in sys.modules)
-              codec = optional()
+          sys.meta_path.insert(0, NoExternal())
+          start = (dict(os.environ), os.getcwd())
+          if order == "suite":
+              target = root / "verify_native.py"
+              sys.argv = [str(target)]
+              out, err = io.StringIO(), io.StringIO()
+              with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                  result = runpy.run_path(str(target), run_name="__main__")
+              need(not out.getvalue())
+              need(re.fullmatch(r"\.{14}\n-{70}\nRan 14 tests in [0-9.]+s\n\nOK\n", err.getvalue()))
+              names = sorted(unittest.defaultTestLoader.getTestCaseNames(result["NativeTests"]))
+              need(len(names) == len(set(names)) == 14)
+              need(hashlib.sha256("".join(n + "\n" for n in names).encode()).hexdigest() ==
+                   "4103d55cc75632c69d49a747c6fc005b73786ea19467b119dc5c8379b6573104")
+              need(result["sdk"] is optional())
           else:
-              codec = optional()
-              need(not any(k.startswith("headroom") and k != "headroom_codec" for k in sys.modules))
-              first = defaults()
-          need(optional() is codec)
-          need(all(x is y for x,y in zip(first,defaults(),strict=True)))
-          need(not any(k == "headroom" or k.startswith("headroom.") for k in sys.modules))
-          need("headroom_rust_sdk" not in sys.modules and not denied)
-          need(start == (sys.path, dict(os.environ), os.getcwd()))
-          print("import046:" + order)
-          '''
-
-          def regress(b,roots,commit,run,receipt,end,rust,smoke):
-              global stage
-              roots.both()
-              stage = "snapshot"
-              need(receipt and rust in b.REVS)
-              binary,saved = b.R/"target/debug/headroom",b.S/"pretest.bin"
-              size,pin = receipt.split(":")[-2:]
-              need(b.digest(binary)==pin and str(binary.stat().st_size)==size)
-              with binary.open("rb") as src, saved.open("xb") as dst:
-                  shutil.copyfileobj(src,dst)
-              saved.chmod(0o400)
-              saved_id = saved.lstat()
-              def unchanged():
-                  st = saved.lstat()
-                  need(os.path.samestat(st,saved_id) and stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid())
-                  need(stat.S_IMODE(st.st_mode)==0o400 and st.st_nlink==1 and str(st.st_size)==size and b.digest(saved)==pin)
-              unchanged()
-              (b.S/"tmp").mkdir(mode=0o700)
-              stage = "imports"
-              need(sha(IMPORTS.encode())=="515328d1b814ba5ad81d2b9d7f9ffa2e0fa73ba90830ccad83c6be65df7cc7c9")
-              orders = ("default","optional")
-              for order in orders:
-                  out = b.invoke(b.PY,"-IBS","-c",IMPORTS,b.R/"adapters/python-compat",order,
-                                 cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8"},timeout=15,collect=True)
-                  need(out==("import046:"+order+"\n").encode())
-              b.source(built=True)
-              stage = "wrap"
-              work=b.S/"wrap"
-              work.mkdir(mode=0o700)
-              need(sha(smoke)=="6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832")
-              need(b.digest(binary)==pin)
-              out=b.invoke(b.PY,"-IBS","-c",smoke.decode(),binary,pin,work,
-                           cwd=work,env={"HOME":str(work),"LANG":"C.UTF-8"},timeout=100,collect=True)
-              need(out==b"WRAP13:4:5\n" and b.digest(binary)==pin)
-              unchanged()
-              b.source(built=True)
-
-              stage = "history"
-              history = b.R/"adapters/python-compat/verify_metric_history.py"
-              need(b.digest(history)=="0fffa3320e28ba5c6fbfe56ff95a4a851e8b73417ae36f56a5dfc6e3f7cf6f60")
-              out = b.invoke("/bin/sh","-c",'exec "$@" 2>&1',"history",b.PY,"-IBS",history,
-                             cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8","TMPDIR":str(b.S/"tmp")},
-                             timeout=30,collect=True)
-              checks = ("test_isolation_and_fail_closed","test_report_preview","test_summary_is_not_page_limited_or_clamped")
-              header = "".join(f"{name} (__main__.HistoryTests.{name}) ... ok\n" for name in checks)
-              need(re.fullmatch(re.escape(header)+r"\n-+\nRan 3 tests in [0-9.]+s\n\nOK\n",out.decode()))
-              b.source(built=True)
-              stage = "workspace"
-              need(end-time.monotonic()>490)
-              log = b.invoke(b.BIN/"cargo","test","--locked","--offline","--workspace","--no-fail-fast",
-                             env=b.clean()|{"TMPDIR":str(b.S/"tmp")},timeout=480,collect=True)
-              stage = "names"
-              suites,count,digest,retained,added = validate(log)
-              stage = "post"
-              b.source(built=True)
-              b.checked(commit)
-              roots.both()
-              unchanged()
-              return ":".join(("ssreg2",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
-                               "4","5",sha(smoke),
-                               str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode()),
-                               retained,added,str(len(checks)),b.digest(history)))
-          FN_REGRESS
-      - name: Require fresh wrapper, report and workspace receipts after teardown
-        timeout-minutes: 34
+              sys.path.insert(0, str(root))
+              paths = sys.path[:]
+              if order == "default":
+                  first = defaults()
+                  need(not {"headroom_native","headroom_decoder"}.intersection(sys.modules))
+                  sdk = optional()
+              else:
+                  sdk = optional()
+                  first = defaults()
+              need(optional() is sdk)
+              need(all(x is y for x,y in zip(first,defaults(),strict=True)))
+              need(sys.path == paths)
+          need(start == (dict(os.environ), os.getcwd()))
+          need(not denied and not forbidden.intersection(sys.modules))
+          for k, m in sys.modules.items():
+              if k.startswith("headroom"):
+                  need(Path(m.__file__).resolve(strict=True) == root / (k + ".py"))
+          print("sdk046:" + order)
+          FN_PROBE
+      - name: Require the 14 named tests and both import orders after verified teardown
+        timeout-minutes: 6
         run: |
           set -euo pipefail
-          umask 022
-          setup=$(command -v rustup)
-          test -f "$setup" && test -x "$setup" || exit 2
+          umask 077
           test -z "$(git status --porcelain --untracked-files=all)" || exit 2
           test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
             "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
           rc=0
           report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
-            /usr/bin/timeout -k 70s 1850s /usr/bin/python3.12 -IBS - \
-            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "$TEST_RUST" 2>/dev/null <<'FN_CONTROLLER'
-          import hashlib, re, sys, subprocess as sp
+            /usr/bin/timeout -k 55s 245s /usr/bin/python3.12 -IBS - \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" 2>/dev/null <<'FN_CONTROLLER'
+          import hashlib, os, re, stat, sys, subprocess as sp
           from types import ModuleType
           from pathlib import Path
 
-          WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
+          W = Path("/home/runner/work/headroom/headroom")
+          WF = W/".github/workflows/headroom-compat-ci.yml"
+          PY = Path("/usr/bin/python3.12")
+          WORKING = "f0ccef54892f21edef1a14d214beeee989215e2f"
+          BASE = "f7b420d76f7b71aa11fcb123e846e708506c7110"
+          TREE = "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
+          PATCH = "d31195d33609abe27174a7aee123e733ab16f9efa6969edde288a78b0e0b4d86"
+          BEFORE = "0f75a0482f3103ae49aaaff1644b91f8ca960e685cda66e361af7b73cc58f981"
+          AFTER = "bcf7304be44206d1ed14ff06fc9b2964078155c8ff7d753d66b204757331f57f"
+          SAME = "621e27b007b7e3a73884708a0ac19762b80e44d350b032d2eb4e71a8444d9dfa"
+          NAMES = "4103d55cc75632c69d49a747c6fc005b73786ea19467b119dc5c8379b6573104"
+          CHANGES = {
+              "adapters/python-compat/README.md": "0c7d3cc05584d0aa873d89bb0b73391b66b507f4",
+              "adapters/python-compat/headroom_decoder.py": "48cb469affbd2eb667dc0309b214f2ea6674c249",
+              "adapters/python-compat/headroom_native.py": "35524b100501136f391e44bb33aa2f09a9fe6305",
+              "adapters/python-compat/verify_native.py": "8d99a35760bc8f5b3cdd7b4825e9456d05956a5c"
+          }
           PINS = {
-              "FN_PATCH1": "6d79496d310ecbd4e6de0eb07637e31916c30471a9f446d8997e7200721ad2dd",
-              "FN_PATCH2": "8359a3d63f2335bd7183cce4e4f81d801af098d2e3e8572656c9f4f26e248118",
-              "FN_PATCH3": "01cb2e9003af740bede21ce6460536f96f142344d3163838fafffdc0bde9662a",
-              "FN_PATCH4": "4ca8531c88a22661c6bbf829f0cd553d9956c6f78c2f75612e3c851688b17527",
-              "FN_GRAPH": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3",
+              "FN_PATCH1": "2f456d859bb621506e2ed9c62ad68915ad23fa5cec413889f6e84bc6b05a9934",
+              "FN_PATCH2": "00e9d56e15198fff15cc8f2a25cd1634aca3a23f13003c92fa591083bff0e8d6",
+              "FN_PATCH3": "93592c2daecd451b0d0c7bf8099b2770aa30b88eb623c67dae6b8ca5e9ffca51",
+              "FN_PATCH4": "44abd1212a95a1e829b850745069c3fc48e2545a014b335949bb121ef9a9333c",
               "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_BUILD": "5f7b91c1b01b2162d896a4194894a35eda78b532b74daa3583d86ca9ed608071",
-              "FN_SMOKE": "6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832",
-              "FN_REGRESS": "f2f75c82afff7a53e6a954fb7cf3083bb5fe88dddb572a097ae163362fdd2027"
+              "FN_PROBE": "12cfd26d20222e73a83d9fd0782ea65d92779e86782d022838c28ea9865b466e"
           }
           stage = "preflight"
-          driver = owner = None
+          owner = None
 
           def need(ok):
               if not ok:
                   raise ValueError()
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
 
           def payloads():
               need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<480000)
@@ -2527,53 +1358,153 @@ jobs:
               exec(compile(raw,name,"exec"),m.__dict__)
               return m
 
-          def work(roots,transport,end):
-              global stage,driver
+          def gitobj(label,data):
+              return hashlib.sha1(label+b" "+str(len(data)).encode()+b"\0"+data).digest()
+
+          def invoke(*args,cwd=None,env=None,timeout=30,collect=False):
+              return roots.execute(args,R if cwd is None else cwd,PLAIN if env is None else env,timeout,collect)
+
+          def checked(rev):
+              need(invoke("git","rev-parse","HEAD",cwd=W,collect=True)==(rev+"\n").encode())
+              data = invoke("git","ls-tree","-rz","HEAD",cwd=W,collect=True)
+              for row in data.removesuffix(b"\0").split(b"\0"):
+                  desc,path = row.split(b"\t",1)
+                  mode,kind,oid = desc.split()
+                  key = path.decode("ascii")
+                  p = W/key
+                  need(not Path(key).is_absolute() and ".." not in Path(key).parts and p.resolve(strict=True)==p)
+                  need(p.is_file() and kind==b"blob" and mode in (b"100644",b"100755"))
+                  need(gitobj(b"blob",p.read_bytes()).hex().encode()==oid)
+                  need(bool(p.stat().st_mode&0o100)==(mode==b"100755"))
+
+          def published():
+              # Distinct public object database; never patch or source the trial product.
+              db = S/"working.git"
+              need(not os.path.lexists(db) and not list(R.iterdir()))
+              invoke("/usr/bin/git","init","--quiet","--bare","--template=",db,cwd=S)
+              need(db.resolve(strict=True)==db and db.is_dir())
+              def git(*args,timeout=30):
+                  return invoke("/usr/bin/git","--git-dir="+str(db),"--work-tree="+str(R),
+                      "-c","http.followRedirects=false","-c","credential.helper=",
+                      "-c","protocol.allow=never","-c","protocol.https.allow=always",
+                      *args,cwd=R,timeout=timeout,collect=True)
+              git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
+                  "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
+              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
+                   "a87e7273e1931b2955e9f4a4db38aed15b380253"])
+              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"ad5fb8986455cc2b560863e6739ee304fca1c10a\n")
+              git("read-tree",WORKING)
+              need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
+              git("checkout-index","--all")
+              need(not any(os.path.lexists(R/k) for k in (".git",".github","target")))
+
+          def source(patched):
+              roots.both()
+              need(R.resolve(strict=True)==R)
+              seen,proof,rest = {},[],[]
+              def scan(d):
+                  rows = []
+                  for p in d.iterdir():
+                      st = p.lstat()
+                      name = p.name.encode("ascii")
+                      rel = p.relative_to(R).as_posix()
+                      need(st.st_uid==os.getuid() and not st.st_mode&0o6022)
+                      if stat.S_ISDIR(st.st_mode):
+                          mode,key,oid = b"40000",name+b"/",scan(p)
+                          if rel=="crates":
+                              need(oid.hex()=="c814b2a09a6d4b9bb577c31887c484258714829d")
+                      else:
+                          need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size<=8<<20)
+                          raw = p.read_bytes()
+                          mode = b"100755" if st.st_mode&0o100 else b"100644"
+                          key,oid = name,gitobj(b"blob",raw)
+                          seen[rel] = (mode,oid.hex())
+                          record = (rel,f"{mode.decode()}\t{oid.hex()}\t{len(raw)}\t{rel}\n")
+                          if rel.startswith(("scripts/","adapters/python-compat/")):
+                              proof.append(record)
+                          if rel not in CHANGES:
+                              rest.append(record)
+                      rows.append((key,mode+b" "+name+b"\0"+oid))
+                  need(rows)
+                  return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
+              need(scan(R).hex()==(TREE if patched else BASE))
+              need((len(seen),len(proof),len(rest))==((307,62,303) if patched else (304,59,303)))
+              need(sha("".join(s for _,s in sorted(proof)).encode())==(AFTER if patched else BEFORE))
+              need(sha("".join(s for _,s in sorted(rest)).encode())==SAME)
+              return seen
+
+          def work(lease,transport,end):
+              global stage,roots,S,R,PLAIN
               stage = "sources"
+              roots = lease
               roots.both()
-              build = driver = module("FN_BUILD",data["FN_BUILD"])
-              need(build.W==Path.cwd() and build.S==owner.S and build.D==owner.D)
+              S = owner.S
+              R = S/"product"
+              need(transport is None and W.resolve(strict=True)==W==Path.cwd() and not list(owner.D.iterdir()))
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
-              need(transport is None and rust in build.REVS)
-              (build.S/"home").mkdir(mode=0o700)
-              (build.S/"bootstrap").mkdir(mode=0o700)
+              (S/"home").mkdir(mode=0o700)
+              R.mkdir(mode=0o700)
+              PLAIN = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C.UTF-8",
+                           GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
+              checked(commit)
+              stage = "published"
+              published()
+              stage = "patch"
+              old = source(False)
+              encoded = b"".join(data["FN_PATCH"+str(i)] for i in range(1,5))
+              lines = encoded.split(b"\n")
+              need(len(encoded)==36399 and lines.count(b"=ctx=")==2 and not lines[-1])
+              raw = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
+              need(len(raw)==36391 and sha(raw)==PATCH)
+              patch = S/"preview.patch"
+              with patch.open("xb") as f:
+                  f.write(raw)
+              for flags in (["--check"],[],["--reverse","--check"]):
+                  need(sha(patch.read_bytes())==PATCH)
+                  invoke("/usr/bin/git","apply","--no-index","--whitespace=error-all",*flags,patch)
+              updated = source(True)
+              need(updated.keys()==old.keys()|CHANGES.keys())
+              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
+              need(old["adapters/python-compat/README.md"]==(b"100644","77ba405fda229195f2bdbc056d668e3455aa1566"))
+              for order in ("suite","default","preview"):
+                  stage = order
+                  workdir = owner.D/order
+                  workdir.mkdir(mode=0o700)
+                  env = dict(HOME=str(workdir),TMPDIR=str(workdir),PATH="/usr/bin:/bin",LANG="C.UTF-8")
+                  answer = invoke(PY,"-IBS","-c",data["FN_PROBE"].decode(),R/"adapters/python-compat",
+                                  order,cwd=workdir,env=env,timeout=20,collect=True)
+                  need(answer==("sdk046:"+order+"\n").encode() and not list(workdir.iterdir()))
+                  need(source(True)==updated)
+              stage = "post"
+              checked(commit)
+              need(payloads()==data and sha(patch.read_bytes())==PATCH)
               roots.both()
-              joined = data["FN_PATCH1"] + data["FN_PATCH2"] + data["FN_PATCH3"] + data["FN_PATCH4"]
-              need(hashlib.sha256(joined).hexdigest()=="a16baa18c4be0d96e09287e913c1349850e4272c8dfe8218473303dd08abe983")
-              receipt = build.build(roots,joined,data["FN_GRAPH"],commit,runid,rust,Path(setup))
-              roots.both()
-              need(350<len(receipt)<1024 and re.fullmatch(r"ss2:[a-f0-9:.]+",receipt))
-              driver = module("FN_REGRESS",data["FN_REGRESS"])
-              suite = driver.regress(build,roots,commit,runid,receipt,end,rust,data["FN_SMOKE"])
-              need(350<len(suite)<1024 and re.fullmatch(r"ssreg2:[0-9a-f:.]+",suite))
-              return receipt+" "+suite
+              return ":".join(("ss3",commit,runid,WORKING,BASE,TREE,PATCH,AFTER,SAME,NAMES,"14","2","62"))
 
           try:
-              _,commit,runid,setup,rust = sys.argv
+              _,commit,runid = sys.argv
               need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-              need(sys.version_info[:3]==(3,12,3) and Path(sys.executable)==Path("/usr/bin/python3.12"))
+              need(sys.version_info[:3]==(3,12,3) and Path(sys.executable)==PY)
               data = payloads()
               owner = module("FN_OWNER",data["FN_OWNER"])
               owner.cleanup_error = None
               report = owner.guarded("calibrate",None,work)
           except BaseException as error:
-              label = getattr(owner,"cleanup_error",None) or getattr(driver,"stage",stage)
-              if label not in ("preflight","sources","setup","published","patch","rustup","compiler","locked-graph",
-                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
-                               "create","transport","post","transport-cleanup","local-cleanup",
-                               "snapshot","wrap","imports","history","workspace","names"):
+              label = getattr(owner,"cleanup_error",None) or stage
+              if label not in ("preflight","sources","published","patch","suite","default","preview","post",
+                               "transport-cleanup","local-cleanup"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("SS2 stop:"+label+":"+kind)
+              print("SS3 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^SS2\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^SS3\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'SS2 guard failed'
+              echo 'SS3 guard failed'
             fi
             exit 2
           fi
@@ -2581,5 +1512,5 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^ss2:[a-f0-9:.]+\ ssreg2:[a-f0-9:.]+$ ]] || exit 2
+          [[ "$report" =~ ^ss3:[a-f0-9:]+:14:2:62$ ]] || exit 2
           printf '%s\n' "$report"
