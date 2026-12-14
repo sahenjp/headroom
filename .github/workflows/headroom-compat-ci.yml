@@ -14,8 +14,8 @@ concurrency:
 jobs:
   workspace:
     if: >-
-      ${{ !(github.event.before == '38fb3874c3e0baad422fd10401561a0c06bcc87d' &&
-            github.event.head_commit.message == 'ci: rerun frozen 30 ab80f4d3 38fb3874 d43ced8a') &&
+      ${{ !(github.event.before == 'cfd66186a5a507bdcf4eece12630b4f535e37515' &&
+            github.event.head_commit.message == 'ci: measure FS046 SDK post-transport guard ab80f4d3 cfd66186') &&
          !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
            github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') &&
          !(github.event.before == '9729bd9d9eca579471e70e5a34f2dccc449c7682' &&
@@ -1363,11 +1363,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  br046:
-    name: Frozen 30-row remeasurement only (strict exit)
+  fs046:
+    name: FS046 / SDK post-transport guard only
     if: >-
-      github.event.before == '38fb3874c3e0baad422fd10401561a0c06bcc87d' &&
-      github.event.head_commit.message == 'ci: rerun frozen 30 ab80f4d3 38fb3874 d43ced8a'
+      github.event.before == 'cfd66186a5a507bdcf4eece12630b4f535e37515' &&
+      github.event.head_commit.message == 'ci: measure FS046 SDK post-transport guard ab80f4d3 cfd66186'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -1405,7 +1405,7 @@ jobs:
           set-safe-directory: false
           fetch-depth: 2
           ref: 3a870a2097b92e33d2f07365337c15161bfcb3f2
-      - name: Rebuild calibrated working tree and replay the immutable gate offline
+      - name: Rebuild sealed working inputs and verify 22 synthetic SDK decisions offline
         timeout-minutes: 47
         env:
           BR_BUILD: |
@@ -1593,6 +1593,7 @@ jobs:
 
             PLAIN = {"HOME":str(S/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
                      "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+            BR = "cfd66186a5a507bdcf4eece12630b4f535e37515"
             PARENT = "38fb3874c3e0baad422fd10401561a0c06bcc87d"
             WORKING = "3a870a2097b92e33d2f07365337c15161bfcb3f2"
             TREE = "ab80f4d3c40e6b49c1eed3dc2b5598505bba971d"
@@ -1627,14 +1628,20 @@ jobs:
                 owner.execute(["git","init","--bare","-q",folder],cwd=S)
                 def g(*args):
                     return owner.execute(["git",*args],cwd=folder,collect=True)
-                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=2",
+                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=3",
                                "https://github.com/sahenjp/headroom.git",trial],cwd=folder,timeout=90)
                 need(g("rev-parse","FETCH_HEAD").strip()==trial.encode())
-                need(g("show","-s","--format=%P",trial).strip()==PARENT.encode())
+                need(g("show","-s","--format=%P",trial).strip()==BR.encode())
+                need(g("show","-s","--format=%P",BR).strip()==PARENT.encode())
+                need(g("rev-parse",BR+"^{tree}").strip()==b"99e6b36aa33dfdeaaf0183ce4796f6ffe57c66ca")
+                bridge = g("cat-file","blob",BR+":"+WF)
+                need(len(bridge)==394674 and digest(bridge)=="59926fc8cd9e7877291569fbe2c5674e8450886bbb8dc5bc398be73ca8be0b2a")
+                need(g("diff","--name-status","--no-renames",BR,trial)==("M\t"+WF+"\n").encode())
+                need(g("ls-tree",trial,"--",WF).startswith(b"100644 blob "))
                 need(g("cat-file","commit",trial).split(b"\n\n",1)[1].rstrip(b"\n")==
-                     b"ci: rerun frozen 30 ab80f4d3 38fb3874 d43ced8a")
+                     b"ci: measure FS046 SDK post-transport guard ab80f4d3 cfd66186")
                 need(g("rev-parse",PARENT+"^{tree}").strip()==b"346cb9052480e49cb82123e7458475dfce6543a3")
-                need(g("diff","--name-status","--no-renames",PARENT,trial)==("M\t"+WF+"\n").encode())
+                need(g("diff","--name-status","--no-renames",PARENT,BR)==("M\t"+WF+"\n").encode())
                 prior = g("cat-file","blob",PARENT+":"+WF)
                 need(len(prior)==479971 and digest(prior)=="6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f")
                 need(g("rev-parse",trial+":.github/ci").strip()==b"136892bb43676729db2792d4c386b307fcfaeab4")
@@ -1820,6 +1827,7 @@ jobs:
                 need(sha(H/"headroom")==cli)
                 need(compact(files)=="836510d6ec70e1c07c76989e222cef6d46390f000f5dec7badb283d92dd7fb79")
                 need(seal(meta|{"trial":PARENT})=="27ac885c41257f4ada49421cf57c5b13e72ac092cb980dfbfa3a63734425640c")
+                need(seal(meta|{"trial":BR})=="07db06c79301081eabcf90a4a859f5e629f8b801e7d3beb4a2d8cd93242f3202")
                 return files,manifest
           BR_HOST: |
             """Trusted, bounded construction on one pinned GitHub-hosted runner."""
@@ -2049,7 +2057,17 @@ jobs:
                 product()
                 reference()
                 stage = "catalog"
-                return verified,image["catalog"](seed,source,scripts.removesuffix(b"\0").split(b"\0"))
+                plan = image["catalog"](seed,source,scripts.removesuffix(b"\0").split(b"\0"))
+                # Authenticate all other bytes and modes by projection on an independent copy.
+                need(records["/launch.py"]==["/launch.py","phase-b",0o444,LAUNCH_SIZE,modules["launch.py"]])
+                rows = [[k,"phase-b",0o444,39448,
+                         "914342f916d03ca4d6de4541b8f42a588bb0957e6dece8568dd5fdeb2e0dd4ae"]
+                        if k=="/launch.py" else records[k] for k in sorted(records)]
+                need(len(rows)==4142)
+                prior = B.digest(image["encode"](rows))
+                need(prior=="7c03504360d5fc38a6ec64f5d411bb4882c4fe3a3ebc926bfd6f7ee99bfd525c")
+                evidence.update(br_catalog=prior,launch=modules["launch.py"])
+                return verified,plan
 
             def package(files):
                 global stage
@@ -2098,28 +2116,289 @@ jobs:
                 reference()
                 product()
                 stage = "receipt"
-                validation = helper("sanitizer.py")
-                try:
-                    receipt = validation["validate"](*frame,verified)
-                except validation["Drift"] as drift:
-                    return drift.receipt,2
-                need(receipt["ok"] is True and receipt["full_compatibility"] is False and receipt["gate_exit"]==1)
-                # Independent historical comparison on a fresh parse, after full validation.
-                # The measured bytes, statuses, eight inputs and gate exit remain unchanged.
-                before = json.loads(frame[0])
-                old = "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663"
-                leaf = before["checks"]["port_binary"]
-                need(leaf["sha256"]==verified["candidate"]==cli)
-                leaf["sha256"] = old
-                prior = hashlib.sha256((json.dumps(before,sort_keys=True,indent=2)+"\n").encode("ascii")).hexdigest()
-                prev_inputs = validation["_digest"](verified|{"candidate":old})
-                receipt["comparison"] = dict(source="49168786099",gate=prior,inputs=prev_inputs)
-                if not (prior=="22933f6487746342428e09e0ef8021f05db20b67273d3f899f5072680a753c03" and
-                        prev_inputs=="310b4686f96580fda00ed262f72671af333af77b6d624cf7e6de66a98682abf1" and
-                        receipt["status_sha256"]=="8c358ec4ce7bf9542732afbc8d241cee5bf3de7ab1873311e70dae6e5b047d80"):
-                    receipt.update(ok=False,category="prior_comparison_drift")
-                    return receipt,2
-                return receipt,receipt["gate_exit"]
+                raw,code,errors = frame
+                need(type(raw) is bytes and len(raw)<=1024 and type(code) is int and errors==0 and verified==evidence["eight"])
+                if code==2:
+                    fail = re.fullmatch(rb"stop:(isolation|sources|imports|vectors|inputs|binding|public|shape|diagnostics|recovery|audit):([0-9a-f]{2})\n",raw)
+                    need(fail and (int(fail[2],16)<22 or fail[2]==b"ff"))
+                    stage = "sdk-"+fail[1].decode()
+                    raise ValueError()
+                seal = "d935f2df0de746a09f7569fa2a5906b717fbd1d701b264ca53637d4fd8524464"
+                prefix = ("FS1:"+seal+":").encode()
+                need(code==0 and raw.startswith(prefix) and raw.endswith(b"\n") and len(raw)==len(prefix)+22*27+1)
+                body = raw[len(prefix):-1].decode("ascii")
+                ids = ("a10 a11 a19 a20 quoted20 quoted32 cjk10 cjk11 quoted_cell nullable order factored equals "
+                       "marker missing_lf inflation order_mismatch type_mismatch ordinary frozen recent minimum").split()
+                expected = "rrrfrfrffffrrooo"+"oorooo"
+                events = "CCCCCCCCCCCCCUUI"+"UUCFRM"
+                sizes = [36,38,54,55,61,75,76,68,128,92,167,55,85,84,84,11,358,298,85,84,84,84]
+                observed,actions,valid,flags,tokens,bytes_out,drift,token_drift,denied = [],[],[],[],[],[],[],[],[]
+                for i,name in enumerate(ids):
+                    row = body[27*i:27*(i+1)]
+                    need(re.fullmatch(r"[0-9a-f]{2}[cd][orfx][CUIFRMX][01]{2}[0-3][0-9a-f]{19}",row))
+                    need(int(row[:2],16)==i and row[2]==("c" if i==18 else "d"))
+                    choice,act,smaller,rec = row[3:7]
+                    bits = int(row[7:9],16)
+                    a,g,h,u,w,n = (int(row[k:k+3],16) for k in range(9,27,3))
+                    need(0<min(a,g,h,u,w,n) and n<=512 and (smaller=="0")== (i==15))
+                    if smaller=="0":
+                        denied.append(name)
+                    observed.append(choice)
+                    actions.append(act)
+                    valid.append(rec)
+                    flags.append(bits)
+                    tokens.append([a,g,h,u,w])
+                    bytes_out.append(n)
+                    badcount = (h!=a or w!=u) if choice=="o" else (h>=a or w>=u)
+                    if i<19 and i not in (13,14,16,17):
+                        if (g>=a)!=(i==15):
+                            token_drift.append(name)
+                        badcount |= h!=min(a,g)
+                    if (bits or badcount or n!=sizes[i] or choice!=expected[i] or act!=events[i] or
+                        (rec=="0")!=(i in (13,14,16,17))):
+                        drift.append(name)
+                def masks(ix):
+                    def bits(data,c):
+                        return sum((data[i]==c)<<k for k,i in enumerate(ix))
+                    return dict(raw=bits(observed,"r"),factored=bits(observed,"f"),old=bits(observed,"o"),
+                                accepted=bits(actions,"C"),reverted=bits(actions,"U"),inflation=bits(actions,"I"),
+                                frozen=bits(actions,"F"),recent=bits(actions,"R"),minimum=bits(actions,"M"),
+                                recovery=bits(valid,"1"))
+                need(len(observed)==22 and denied==["inflation"])
+                ok = not drift and not token_drift
+                return dict(profile_match=ok,credit=0,scope="RustSDK post-transport guard",transport="synthetic",
+                    proxy_exercised=False,formal_gate=False,upstream_pipeline=False,reference=release,
+                    package="f8f20bfc92cb62a66bde257b2b741fb1a3aabc0354f9322ea54dae0ba109a2a3",
+                    vectors=seal,worker=WORKER,wire_sha256=hashlib.sha256(raw).hexdigest(),
+                    cases=ids,outputs="".join(observed),actions="".join(actions),would_fail_http_size=denied,
+                    calls=len(observed),densify=21,compress=1,diagnostics=5*len(observed),tail_checks=4*len(observed),
+                    base=masks(range(16)),controls=masks(range(16,22)),bytes_out=bytes_out,flags=flags,
+                    count_order="first_old candidate first_final total_before total_after",tokens=tokens,
+                    drift=drift,token_drift=token_drift),int(not ok)
+          FS_WORKER: |
+            """FS046: actual SDK post-transport guard. No HTTP, hooks or store."""
+            import hashlib, json, os, sys, tempfile
+            from copy import deepcopy
+            from pathlib import Path
+
+            root = Path("/port/adapters/python-compat")
+            site = Path("/tmp/sdk/lib/python3.12/site-packages/headroom")
+            seal = "d935f2df0de746a09f7569fa2a5906b717fbd1d701b264ca53637d4fd8524464"
+            stage,ordinal = "isolation",255
+
+            def need(ok):
+                if not ok:
+                    raise ValueError()
+
+            def sha(raw):
+                return hashlib.sha256(raw).hexdigest()
+
+            def source(path,pin):
+                need(path==path.resolve(strict=True) and path.is_file() and sha(path.read_bytes())==pin)
+
+            def exact(value):
+                return json.dumps(value,ensure_ascii=False,allow_nan=False,separators=(",",":")).encode()
+
+            def vectors():
+                def pretty(data):
+                    return json.dumps(data,ensure_ascii=False,indent=2)
+                cases = []
+                r,s = "render","proposal"
+                def add(name,old,text,proposal=None,p=r,q=r,agent=None):
+                    c = dict(id=name,old=old,render=text)
+                    if proposal:
+                        c[s] = proposal
+                    c.update(P=p,R=q,agent=agent or q)
+                    cases.append(c)
+                for name,n,p,q in (("a10",10,r,r),("a11",11,s,r),("a19",19,s,r),("a20",20,s,s),
+                                   ("quoted20",20,s,r),("quoted32",32,s,s),("cjk10",10,r,r),("cjk11",11,s,s)):
+                    v = ("\u754c" if name.startswith("cjk") else "x")*n
+                    a = "[2]{k:string}\n"+(v+"\n")*2
+                    b = '[2]{k:string} __dict:1\n@k=["'+v+'"]\n0\n0\n'
+                    if name.startswith("quoted"):
+                        a,b = json.dumps(a),json.dumps(b)
+                    add(name,pretty([dict(k=v)]*2),a,b,p,q)
+                f = 'src/a,"repeat"\r\nmodule/main.py'
+                h = "[3]{k:string,n:int,ok:bool,v:float}"
+                fields = ["1,true,-0.0","2,false,1.5","3,true,2.5"]
+                cell = pretty([dict(k=f,n=i,ok=i!=2,v=v) for i,v in enumerate((-0.0,1.5,2.5),1)])
+                add("quoted_cell",cell,h+"\n"+"".join('"'+f.replace('"','""')+'",'+u+"\n" for u in fields),
+                    h+" __dict:1\n@k="+json.dumps([f])+"\n"+"".join("0,"+u+"\n" for u in fields),s,s)
+                v = "x"*32
+                add("nullable",pretty([dict(k=v),{},dict(k=None),dict(k=""),dict(k="null")]+[dict(k=v)]*3),
+                    "[8]{k:string?}\n"+v+'\n\nnull\n""\n"null"\n'+(v+"\n")*3,
+                    '[8]{k:string?} __dict:1\n@k=["'+v+'","","null"]\n0\n\nnull\n1\n2\n0\n0\n0\n',s,s)
+                z,a,y,b = (c*20 for c in "zayb")
+                h = "[4]{z:string,a:string,step:int}"
+                pairs = [(z,y),(a,y),(z,b),(a,b)]
+                rows = [dict(z=l,a=u,step=i) for i,(l,u) in enumerate(pairs)]
+                add("order",pretty(rows),h+"\n"+"".join(f"{l},{u},{i}\n" for i,(l,u) in enumerate(pairs)),
+                    h+f' __dict:2\n@z=["{z}","{a}"]\n@a=["{y}","{b}"]\n0,0,0\n1,0,1\n0,1,2\n1,1,3\n',s,s)
+                t = cases[3]
+                add("factored",t["old"],t[s])
+                add("equals",pretty([{"k=part":v}]*2),"[2]{k=part:string}\n"+(v+"\n")*2)
+                reject = "reverted:unverified"
+                add("marker",t["old"],t[r][:-1]+" __dropped:1\n",agent=reject)
+                add("missing_lf",t["old"],t[r][:-1],agent=reject)
+                add("inflation",'[{"k":"x"}]','[1]{k:string} __dict:1\n@k=["x"]\n0\n',agent="protected:inflation")
+                rows[0] = dict(a=y,z=z,step=0)
+                controls = [
+                    dict(id="order_mismatch",base="order",old=pretty(rows),agent=reject),
+                    dict(id="type_mismatch",base="quoted_cell",old=cell.replace('"n": 1','"n": true'),agent=reject),
+                    dict(id="ordinary",base="quoted32",call="compress",mode=None,agent=r),
+                    dict(id="frozen",base="a20",frozen_message_count=1,agent="protected:frozen_prefix"),
+                    dict(id="recent",base="a20",protect_recent=5,agent="protected:recent"),
+                    dict(id="minimum",base="a20",min_tokens_to_compress=100000,agent="protected:min_tokens")]
+                scope = "Static expected bytes, not measured outputs. UTF-8 file, LF final. Each old, render and proposal is exact text."
+                return (pretty(dict(format="headroom.factor046.vectors/1",scope=scope,cases=cases,controls=controls))+"\n").encode()
+
+
+            def measure(tmp):
+                global stage,ordinal
+                need(__debug__ and sys.flags.isolated and sys.flags.dont_write_bytecode and not sys.flags.no_site)
+                need(sys.version_info[:3]==(3,12,3) and sys.executable=="/tmp/sdk/bin/python")
+                need(sys.prefix=="/tmp/sdk" and sys.prefix!=sys.base_prefix and "/tmp/extras" not in sys.path)
+                need(os.getuid()==os.getgid()==65534 and "headroom" not in sys.modules)
+                source(root/"headroom_reference.py","e30699d1227b119050ee66bc85d4fa81a0a46bc97a380fb35bd201119318aa4b")
+                sys.path.insert(0,str(root))
+                import headroom_reference as ref
+                need(Path(ref.__file__)==root/"headroom_reference.py")
+                blocked = ref.isolate_worker(tmp)
+                need(os.environ["HEADROOM_OFFLINE"]=="1" and os.getcwd()==tmp)
+                stage = "sources"
+                need(ref.verify_runtime()==611)
+                source(root/"headroom_rust_sdk.py","e1597ef15a95cc6396824b85d430216163b969d87cb05b2548b3519e896770c1")
+                source(root/"headroom_rust_compat.py","42db889bc1e85ce63b7c331d49ef2e300fcac6b1bfc267f774a2f30974880224")
+                source(site/"transforms/compaction_codec.py","fcf5ca1ae818a1d2497f5bc6a3f4e65e69b50a4de145db382840b42adeacd343")
+                stage = "imports"
+                import headroom_rust_sdk as api
+                import headroom_rust_compat as port
+                import headroom, headroom.transforms.compaction_codec as codec
+                from headroom.tokenizers.estimator import EstimatingTokenCounter
+                need(Path(api.__file__)==root/"headroom_rust_sdk.py" and Path(port.__file__)==root/"headroom_rust_compat.py")
+                need(Path(headroom.__file__)==site/"__init__.py" and Path(codec.__file__)==site/"transforms/compaction_codec.py")
+                need(api.RustCompressor is port.RustCompressor and api.EstimatingTokenCounter is EstimatingTokenCounter)
+                need(api._edits is port._edits and api._decode is port._decode and api.factor_values is codec.factor_values)
+                need(api.expand_compacted is headroom.expand_compacted is codec.expand_compacted and api.same_json is codec.same_json)
+                need(api.CompressResult is headroom.CompressResult and api.MessageDecision is headroom.MessageDecision)
+                need(not blocked)
+                stage = "vectors"
+                raw = vectors()
+                need(len(raw)==9059 and sha(raw)==seal)
+                packet = port._decode(raw)
+                by = {v["id"]:v for v in packet["cases"]}
+                need(len(by)==len(packet["cases"])==16 and len(packet["controls"])==6)
+                cases = [*by.values(),*(by[c["base"]]|c for c in packet["controls"])]
+                need(len({v["id"] for v in cases})==22)
+                out = []
+                for ordinal,v in enumerate(cases):
+                    stage = "inputs"
+                    old,t = v["old"],v["render"]
+                    need(all(type(s) is str and 0<len(s.encode())<=512 for s in (old,t)))
+                    inp = [dict(role="tool",tool_call_id="rows",content=old),
+                           dict(role="user",content="u1"),dict(role="assistant",content="a1"),
+                           dict(role="user",content="u2"),dict(role="assistant",content="a2")]
+                    before = exact(inp)
+                    detached = deepcopy(inp)
+                    detached[0]["content"] = t
+                    need(list(port._edits(inp,detached))==[((0,"content"),old,t)])
+                    need(port._allowed(("content",),inp[0]))
+                    # This is a size predicate, not an observed HTTP response.
+                    smaller = len(t.encode())<len(old.encode()) and len(port._encode(detached))<len(port._encode(inp))
+                    sent = exact(detached)
+                    seen = []
+                    class Recorded(port.RustCompressor):
+                        def _request(self,messages,model):
+                            need(not seen and messages is inp and exact(messages)==before)
+                            need(model=="claude-sonnet-4-5-20250929" and self.port==8787)
+                            reply = deepcopy(detached)
+                            need(reply is not inp and reply[0] is not inp[0] and exact(reply)==sent)
+                            seen.append(True)
+                            return {"messages":reply}
+                    stage = "binding"
+                    sdk = api.RustSDK(port=8787)
+                    need(type(sdk._client) is port.RustCompressor and sdk._routes is None)
+                    client = Recorded(port=sdk._client.port)
+                    sdk._client = client
+                    keys = ("frozen_message_count","protect_recent","min_tokens_to_compress")
+                    kw = {k:v.get(k,0) for k in keys}
+                    kw.update(diagnostics=True,verify_lossless=True,kompress_model="disabled")
+                    ordinary = v.get("call")=="compress"
+                    need(ordinary==(ordinal==18) and (not ordinary or v["mode"] is None))
+                    stage = "public"
+                    ans = sdk.compress(inp,mode=None,**kw) if ordinary else sdk.densify(inp,**kw)
+                    need(seen==[True] and sdk._client is client and not blocked and exact(detached)==sent)
+                    stage = "shape"
+                    need(type(ans) is api.CompressResult and type(ans.messages) is list and len(ans.messages)==5)
+                    ds = ans.diagnostics
+                    need(type(ds) is list and len(ds)==5 and all(type(d) is api.MessageDecision for d in ds))
+                    final = ans.messages[0]["content"]
+                    need(type(final) is str and len(final.encode())<=512)
+                    choice = "o" if final==old else "r" if final==t else "f" if final==v.get("proposal") else "x"
+                    action = {"compressed:smart_crusher":"C","reverted:unverified":"U","protected:inflation":"I",
+                              "protected:frozen_prefix":"F","protected:recent":"R","protected:min_tokens":"M"}.get(ds[0].action,"X")
+                    changed = old!=final
+                    clone = deepcopy(detached)
+                    clone[0]["content"] = final
+                    drift = int(exact(inp)!=before or exact(ans.messages)!=exact(clone))
+                    stage = "diagnostics"
+                    counter = EstimatingTokenCounter()
+                    u,w = counter.count_messages(inp),counter.count_messages(ans.messages)
+                    a,h = counter.count_message(inp[0]),counter.count_message(ans.messages[0])
+                    def number(x,y):
+                        return type(x) is int and x==y
+                    for i,d in enumerate(ds):
+                        if (not number(d.message_index,i) or d.role!=inp[i]["role"] or
+                            not number(d.tokens_before,counter.count_message(inp[i])) or
+                            not number(d.tokens_after,counter.count_message(ans.messages[i])) or
+                            (i and d.action!="protected:recent")):
+                            drift |= 2
+                    if (not number(ans.tokens_before,u) or not number(ans.tokens_after,w) or
+                        not number(ans.tokens_saved,u-w) or type(ans.compression_ratio) is not float or
+                        ans.compression_ratio!=(u-w)/u):
+                        drift |= 4
+                    if (ans.lossless is not True or not number(ans.reverted_messages,int(action=="U")) or
+                        ans.transforms_applied!=(["smart_crusher:compaction"] if changed else []) or
+                        changed!=(action=="C") or changed and (h>=a or w>=u)):
+                        drift |= 8
+                    stage = "recovery"
+                    original = port._decode(old.encode())
+                    recovered = codec.expand_compacted(t)
+                    valid = recovered is not None and exact(original)==exact(recovered)
+                    need(codec.same_json(recovered,original)==valid)
+                    if changed:
+                        decoded = codec.expand_compacted(final)
+                        if decoded is None or exact(decoded)!=exact(original) or not codec.same_json(decoded,original):
+                            drift |= 16
+                    # Independent effective byte guard and message-count check, never supplied to the call.
+                    wanted = t
+                    if valid and not ordinary and ordinal<16:
+                        proposed = codec.factor_values(t)
+                        if len(proposed.encode())<len(t.encode()) and exact(codec.expand_compacted(proposed))==exact(original):
+                            wanted = proposed
+                    trial = inp[0]|dict(content=wanted)
+                    g = counter.count_message(trial)
+                    if ordinal<19:
+                        expected = "U" if not valid else "I" if g>=a else "C"
+                        if action!=expected or final!=(wanted if expected=="C" else old):
+                            drift |= 32
+                    counts = (a,g,h,u,w,len(final.encode()))
+                    need(all(type(n) is int and 0<n<4096 for n in counts))
+                    mode = "c" if ordinary else "d"
+                    out.append(f"{ordinal:02x}{mode}{choice}{action}{int(smaller)}{int(valid)}{drift:02x}"+
+                               "".join(f"{n:03x}" for n in counts))
+                stage,ordinal = "audit",255
+                need(not blocked and len(out)==22 and ref.verify_runtime()==611)
+                return "FS1:"+seal+":"+"".join(out)
+
+            try:
+                with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+                    receipt = measure(temp)
+                    os.chdir("/tmp")
+            except BaseException:
+                print(f"stop:{stage}:{ordinal:02x}")
+                sys.exit(2)
+            print(receipt)
         run: |
           set -euo pipefail
           umask 022
@@ -2127,13 +2406,16 @@ jobs:
           test -x "$setup"
           rc=0
           report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" GITHUB_SHA="$GITHUB_SHA" \
-            BR_BUILD="$BR_BUILD" BR_HOST="$BR_HOST" \
-            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'BR_CONTROLLER'
+            BR_BUILD="$BR_BUILD" BR_HOST="$BR_HOST" FS_WORKER="$FS_WORKER" \
+            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'FS_CONTROLLER'
           import contextlib, hashlib, io, json, os, re, resource, shutil, sys
           from types import ModuleType
 
-          BUILD = "91f2e5987be4ff71370f6b986c9ff133029261fc5aa5a62a381d47d037d7abbf"
-          HOST = "1e9a4007f511fc7c43c7a64bdcbffb46a05b2e62b09f43322aa73377ab147811"
+          BUILD = "621b5b0153a556d6bd7196bc60621413331feb5a168b8ec041f410f589e5d61b"
+          HOST = "2a8b3c230dd9c4726d367bddcd901acd19bbeee8778d061c29195f5890e7ef96"
+          WORKER = "72ab3a364e9d21bed5166b60035c85efb54d98ffe8f65ca4b6d69faebde71f8b"
+          LAUNCH = "0a0bef9180b54fb6732ebebf8484ee4e4fd0226964f2053e18621414f47c133c"
+          LAUNCH_SIZE = 51255
           SOURCE = "7d6095007f83d782743ec91d0df45c690c571fc07e2ea64afbf7d7cc606843dc"
 
           def need(ok):
@@ -2172,16 +2454,6 @@ jobs:
 
           # Only these singleton source changes. Verify both input and resulting hashes.
           CHANGES = {
-            "sanitizer.py": [
-              [
-                "7c4cc47968be0899e09c9b29914c6e859592b80b",
-                "ab80f4d3c40e6b49c1eed3dc2b5598505bba971d"
-              ],
-              [
-                "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663",
-                "d43ced8a95bed67884baea8ac9a2860bde1238eddd2861ac1461d2b05f2f9e43"
-              ]
-            ],
             "proxy.py": [
               [
                 "def proxy(tmp,scratch,tools,official):",
@@ -2240,10 +2512,6 @@ jobs:
             ]
           }
           BIND = {
-            "sanitizer.py": [
-              10842,
-              "15ebe51dd700c83fb4f1e623a9b3228e75cdc21a077b1360adfeaae268aef44c"
-            ],
             "proxy.py": [
               7286,
               "06a7a85bc7076e038d6c524277993d3f55ddf6893e59ce7358412bd16a5fd618"
@@ -2429,6 +2697,16 @@ jobs:
                   need(len(body.encode())==size and sha(body)==pin)
                   host.loaded[name] = module(name,body,pin)
               host.loaded["wheels.py"] = module("wheels.py",blobs["wheels.py"],seals["wheels.py"])
+              # Change the sandbox entry point only, between the verified snapshot and post-check.
+              launch = blobs["launch.py"]
+              need(launch.count('    stage = "gate"\n')==launch.count('    stage = "post"\n')==1)
+              start = launch.index('    stage = "gate"\n')
+              end = launch.index('    stage = "post"\n',start)
+              need(sha(worker)==WORKER and "'''" not in worker)
+              launch = launch[:start]+"    stage = \"sdk\"\n    need(links==35)\n    code,out,errors = capture(py,\"-IB\",\"-c\",r'''"+worker+"''',timeout=90,out_cap=1024)\n"+launch[end:]
+              need(len(launch.encode())==LAUNCH_SIZE and sha(launch)==LAUNCH)
+              blobs["launch.py"] = launch
+              host.modules["launch.py"] = LAUNCH
               for name in ("launch.py","probe.py"):
                   path = B.S/name
                   with path.open("xb") as f:
@@ -2445,7 +2723,7 @@ jobs:
               evidence = dict(trial=B.trial,workflow=workflow,working=B.WORKING,tree=B.TREE)
               B.stage = "bindings"
               config = module("pinned_host",body,HOST,B=B,owner=owner,deadline=end,protect=protect,
-                              ci_files=ci_files,loaded={},evidence=evidence)
+                              ci_files=ci_files,loaded={},evidence=evidence,WORKER=WORKER,LAUNCH_SIZE=LAUNCH_SIZE)
               prepare_modules(config,prior)
               B.stage = "product"
               B.GRAPH.mkdir(mode=0o700)
@@ -2461,8 +2739,8 @@ jobs:
               host = config
               receipt,status = host.measure(files)
               owner.check()
-              need(type(status) is int and status in (1,2))
-              need((status==1)==(receipt["ok"] is True))
+              need(type(status) is int and status in (0,1))
+              need((status==0)==(receipt["profile_match"] is True))
               return dict(evidence=evidence,measurement=receipt),status
 
           try:
@@ -2471,6 +2749,7 @@ jobs:
               resource.setrlimit(resource.RLIMIT_CORE,(0,0))
               B = module("calibrated",os.environ.pop("BR_BUILD"),BUILD)
               body = os.environ.pop("BR_HOST")
+              worker = os.environ.pop("FS_WORKER")
               need(sha(body)==HOST and B.P.cwd()==B.W)
               _,B.rustup = sys.argv
               B.trial = os.environ["GITHUB_SHA"]
@@ -2486,26 +2765,26 @@ jobs:
                   stage = B.stage if host is None or B.stage=="cleanup" else host.stage
               if not re.fullmatch(r"[a-z-]{1,32}",stage):
                   stage = "invalid"
-              print("BR046:stop:"+stage)
+              print("FS046:stop:"+stage)
               sys.exit(2)
-          print("BR046:"+str(status)+":"+line)
+          print("FS046:"+str(status)+":"+line)
           sys.exit(status)
-          BR_CONTROLLER
+          FS_CONTROLLER
           ) || rc=$?
           test "$(git rev-parse HEAD)" = 3a870a2097b92e33d2f07365337c15161bfcb3f2 || exit 2
           test -z "$(git status --porcelain --untracked-files=all)" || exit 2
           for path in target "$RUNNER_TEMP"/{phase-a,dense-work,headroom-ci,strict-core,strict-inputs,strict-core.jsonl,strict-sse.jsonl}; do
-            test ! -e "$path" && test ! -L "$path" || { echo 'BR cleanup unverified'; exit 2; }
+            test ! -e "$path" && test ! -L "$path" || { echo 'FS cleanup unverified'; exit 2; }
           done
-          if [[ "$rc" == 2 && "$report" =~ ^BR046:stop:[a-z-]+$ ]]; then
+          if [[ "$rc" == 2 && "$report" =~ ^FS046:stop:[a-z-]+$ ]]; then
             printf '%s\n' "$report"
             exit 2
           fi
-          if [[ "$rc" =~ ^[12]$ && "$report" == "BR046:$rc:{"*"}" && "$report" != *$'\n'* && "$report" != *$'\r'* ]]; then
+          if [[ "$rc" =~ ^[01]$ && "$report" == "FS046:$rc:{"*"}" && "$report" != *$'\n'* && "$report" != *$'\r'* ]]; then
             printf '%s\n' "$report"
             exit "$rc"
           fi
-          echo 'BR unverified'
+          echo 'FS unverified'
           exit 2
 
   normal-ab:
