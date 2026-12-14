@@ -1,4 +1,4 @@
-name: Headroom default Gemini regression
+name: Headroom projected-reference Gemini pairs
 
 on:
   push:
@@ -12,11 +12,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  gd1:
-    name: GD1 / Rust 1.100.1 / 837 tests and offline report and wrapper checks
+  gp1:
+    name: GP1 / Rust 1.100.1 / 13 projected-reference pairs with loopback only
     if: >-
-      github.event.before == 'e13be7d87c570334d5d6eef1a6aa56d7627b8ee8' &&
-      github.event.head_commit.message == 'ci: verify default Gemini c66d01db b42fad5e e13be7d8 e55c9a2e'
+      github.event.before == 'c138b387ee94c12c3ffb57c285dd9d5732392815' &&
+      github.event.head_commit.message == 'ci: measure projected Gemini pairs 53779495 c138b387 fe2b614a'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -62,330 +62,22 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=e13be7d87c570334d5d6eef1a6aa56d7627b8ee8
+          parent=c138b387ee94c12c3ffb57c285dd9d5732392815
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = c860a07b1624d9717d45a0abc6e0c416f74dafc7
+          test "$(git rev-parse "$parent:$workflow")" = c89f5c37401e42653d22a99a2f62a7aafb39c21a
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify default Gemini c66d01db b42fad5e e13be7d8 e55c9a2e'
+          test "$(git show -s --format=%B HEAD)" = 'ci: measure projected Gemini pairs 53779495 c138b387 fe2b614a'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = b498f18c849d4ee676fc06f6b3c06ab7bd54da41
+          test "$(git rev-parse "$parent^{tree}")" = cd592aba9135539f29586e78cdb900c51bcb84e4
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 5c3747b3d04d18c29b0ecb94507860ea04d0554ea3e69f477ccd399c64133d80
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 46b721d1c825e036870976ace80a8d12787ebf9bbcdef2006a47d9bcdf5b1816
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
-      - name: Default Gemini diff (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH1'
-          diff --git a/crates/headroom-proxy/src/gemini_batch_runtime.rs b/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          index e6a13251bfb2d5dab063c5ad9a5171e3601ed72a..c8e3c284877a9331f855e3f400d9b1be162726db 100644
-          --- a/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          +++ b/crates/headroom-proxy/src/gemini_batch_runtime.rs
-          @@ -45,6 +45,7 @@ pub(in crate::server) struct BatchRuntime {
-           pub(super) enum Fallback {
-               #[default]
-               Optimize,
-          +    DefaultInline,
-               Preserve,
-               Format,
-           }
-          @@ -209,6 +210,20 @@ impl BatchRuntime {
-                           }
-                       }
-                   };
-          +        // The release supplies the implicit user role even without a
-          +        // compressor. Never broaden eligibility on configured listeners.
-          +        if wire == WireProfile::EnrolledArrays
-          +            && !state.config.lossless
-          +            && state.config.frozen_message_count == 0
-          +            && std::env::var_os("HEADROOM_GEMINI_BATCH_CONTINUATION").is_none()
-          +            && std::env::var_os("HEADROOM_GEMINI_BATCH_USER_ARRAYS").is_none()
-          +            && std::env::var_os("HEADROOM_GEMINI_BATCH_MAX_ROUNDS").is_none()
-          +        {
-          +            return Self {
-          +                pool: None,
-          +                fallback: Fallback::DefaultInline,
-          +            };
-          +        }
-                   Self {
-                       pool: Self::enable(state, wire),
-                       fallback: if wire.explicit() {
-          @@ -232,6 +247,14 @@ impl BatchRuntime {
-                   if mode == Fallback::Format && !Self::plain(path, req.headers()) {
-                       return Fallback::Preserve;
-                   }
-          +        if mode == Fallback::DefaultInline
-          +            && (!Self::plain(path, req.headers())
-          +                || req.headers().keys().any(|key| {
-          +                    key.as_str().contains("signature") || key.as_str().starts_with("x-amz-")
-          +                }))
-          +        {
-          +            return Fallback::Optimize;
-          +        }
-                   mode
-               }
-          =ctx=
-          @@ -348,6 +371,41 @@ impl BatchRuntime {
-               }
-           }
-          =ctx=
-          +// af9f752c _gemini_contents_to_messages defaults a missing role to
-          +// "user". Only admit an otherwise complete single text turn. Reuse
-          +// format_inline's envelope, key, text, marker and byte limits; do not
-          +// merge text parts, rewrite policy, add tools or enroll a continuation.
-          +pub(super) fn default_role(body: &Value, len: usize) -> Option<Bytes> {
-          +    if len > CREATE_LIMIT {
-          +        return None;
-          +    }
-          +    let [row] = body["batch"]["input_config"]["requests"]["requests"]
-          +        .as_array()?
-          +        .as_slice()
-          +    else {
-          +        return None;
-          +    };
-          +    let request = row.get("request")?;
-          +    let [turn] = request["contents"].as_array()?.as_slice() else {
-          +        return None;
-          +    };
-          +    if row["metadata"].as_object()?.len() != 1
-          +        || request.get("systemInstruction").is_some()
-          +        || request
-          +            .get("tools")
-          +            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-          +        || turn.get("role").is_some()
-          +        || turn["parts"].as_array()?.len() != 1
-          +    {
-          +        return None;
-          +    }
-          +    let text = turn["parts"][0]["text"].as_str()?;
-          +    if text.contains("<<ccr:") || text.contains("__dropped:") || text.contains("_ccr_dropped") {
-          +        return None;
-          +    }
-          +    format_inline(body.clone(), len)
-          +}
-          +
-           // Mirrors the af9f752 text-only message round trip, independently of
-           // SmartCrusher. Validate the whole envelope before emitting any change.
-           // No synthetic tool, storage key, savings claim, or extra upstream call.
-          diff --git a/crates/headroom-proxy/src/gemini_compat.rs b/crates/headroom-proxy/src/gemini_compat.rs
-          index 75afb9745a9147eb28fedfe54b3d6262dac8bce4..07445cb25651f37901334f87a6d05e64e062089c 100644
-          --- a/crates/headroom-proxy/src/gemini_compat.rs
-          +++ b/crates/headroom-proxy/src/gemini_compat.rs
-          @@ -609,9 +609,27 @@ async fn prepare(
-                       return Ok(prepared);
-                   }
-                   let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
-          +        // Decide on the untouched parse. optimize() can change its input
-          +        // before declining; never serialize that intermediate value.
-          +        if !skip && inline_batch && fallback == batch_runtime::Fallback::DefaultInline {
-          +            if let Some(bytes) = batch_runtime::default_role(&value, body.len()) {
-          +                return Ok(Preparation {
-          +                    model: Some(model),
-          +                    daily,
-          +                    formatted: Some(bytes),
-          +                    inline_batch,
-          +                    ..Preparation::default()
-          +                });
-          +            }
-          +        }
-                   // Rejected opt-in wire fixtures must remain byte-identical, even
-                   // when they would otherwise qualify for ordinary lossless rewriting.
-          -        let replacement = if !skip && fallback == batch_runtime::Fallback::Optimize {
-          +        let replacement = if !skip
-          +            && matches!(
-          +                fallback,
-          +                batch_runtime::Fallback::Optimize | batch_runtime::Fallback::DefaultInline
-          +            )
-          +        {
-                       optimize(&state, &mut value, &model, op, cloud, body.len())
-                   } else {
-                       None
-          diff --git a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          index 393b5acf924517d1de59cd65b3020d726eeb5b83..59945c243dfd053fcb8cf2179c0d85f90704b93b 100644
-          --- a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          +++ b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
-          @@ -958,3 +958,138 @@ async fn format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless() {
-               }
-               server.abort();
-           }
-          +
-          +fn clear_batch_switches() {
-          +    for name in [
-          +        "HEADROOM_GEMINI_BATCH_CONTINUATION",
-          +        "HEADROOM_GEMINI_BATCH_USER_ARRAYS",
-          +        "HEADROOM_GEMINI_BATCH_MAX_ROUNDS",
-          +        WIRE,
-          +    ] {
-          +        std::env::remove_var(name);
-          +    }
-          +}
-          +
-          +#[tokio::test]
-          +async fn default_role_matches_release_create_bytes_with_only_caller_poll() {
-          +    let _settings = SETTINGS.lock().await;
-          +    let (mut row, text, compact) = fixture();
-          +    let wire = status(&ccr_hash12(&compact)).to_string();
-          +    let (base, provider, server) = start_mock(&wire).await;
-          +    configure(&base, "3");
-          +    clear_batch_switches();
-          +    let app = Proxy::start(false, false, None).await;
-          +
-          +    // af9f752c batch.py rebuilds each row request-first. Preserve the
-          +    // original pretty-printed 200-record string, not the compact array.
-          +    let target = json!({"request":row["request"],"metadata":row["metadata"]});
-          +    row["request"]["contents"][0]
-          +        .as_object_mut()
-          +        .unwrap()
-          +        .remove("role");
-          +    let input = create(json!([row]));
-          +    let expected = create(json!([target]));
-          +    assert_ne!(input, expected);
-          +    format_pair(&app, &provider, &wire, &input, &expected).await;
-          +    let short = create(json!([{"metadata":{"key":"fixture"},"request":{
-          +        "contents":[{"parts":[{"text":"棚卸\nB."}]}]
-          +    }}]));
-          +    let golden = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"role":"user","parts":[{"text":"棚卸\nB."}]}]},"metadata":{"key":"fixture"}}]}}}}"#;
-          +    format_pair(&app, &provider, &wire, &short, golden).await;
-          +    // Partial/pending replies must remain opaque even on another poll.
-          +    for pending in [
-          +        r#"{ "name": "batches/run-1", "done":false }"#,
-          +        r#"{ "name":"batches/run-1","done":true,"response":{} }"#,
-          +    ] {
-          +        provider.lock().unwrap().result = pending.into();
-          +        verify_passthrough(app.poll(), pending, &provider).await;
-          +    }
-          +    assert_eq!(
-          +        app.state
-          +            .requests_compressed
-          +            .load(std::sync::atomic::Ordering::Relaxed),
-          +        0
-          +    );
-          +    let store = app.state.store.as_ref().unwrap();
-          +    assert!(store.retrieve(&ccr_hash(&text)).is_none());
-          +    assert!(store.retrieve(&ccr_hash12(&compact)).is_none());
-          +    server.abort();
-          +}
-          +
-          +#[tokio::test]
-          +async fn default_role_preserves_other_shapes_and_configured_listeners() {
-          +    let _settings = SETTINGS.lock().await;
-          +    let wire = status("0123456789ab").to_string();
-          +    let (base, provider, server) = start_mock(&wire).await;
-          +    configure(&base, "1");
-          +    clear_batch_switches();
-          +    let app = Proxy::start(false, false, None).await;
-          +    let row = json!({"metadata":{"key":"fixture"},"request":{
-          +        "contents":[{"parts":[{"text":"Hello."}]}],"tools":[]
-          +    }});
-          +    let original = create(json!([row]));
-          +    let lossless = Proxy::start(false, true, None).await;
-          +    format_pair(&lossless, &provider, &wire, &original, &original).await;
-          +    for (name, setting) in [
-          +        ("HEADROOM_GEMINI_BATCH_CONTINUATION", "0"),
-          +        ("HEADROOM_GEMINI_BATCH_CONTINUATION", "1"),
-          +        ("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1"),
-          +        ("HEADROOM_GEMINI_BATCH_MAX_ROUNDS", "2"),
-          +        (WIRE, "0"),
-          +        (WIRE, "extended"),
-          +    ] {
-          +        std::env::set_var(name, setting);
-          +        let configured = Proxy::start(false, false, None).await;
-          +        clear_batch_switches();
-          +        format_pair(&configured, &provider, &wire, &original, &original).await;
-          +    }
-          +    let mut other = row.clone();
-          +    other["metadata"]["key"] = json!("second");
-          +    let mut system = row.clone();
-          +    system["request"]["systemInstruction"] = json!({"parts":[{"text":"rule"}]});
-          +    let mut tools = row.clone();
-          +    tools["request"]["tools"] = json!([{"googleSearch":{}}]);
-          +    let mut multipart = row.clone();
-          +    multipart["request"]["contents"][0]["parts"] = json!([{"text":"A."},{"text":"B."}]);
-          +    let mut opaque = row.clone();
-          +    opaque["request"]["contents"][0]["parts"][0]["thoughtSignature"] = json!("opaque");
-          +    for input in [
-          +        create(json!([row, other])),
-          +        create(json!([system])),
-          +        create(json!([tools])),
-          +        create(json!([multipart])),
-          +        create(json!([opaque])),
-          +        original.replace("input_config", "inputConfig"),
-          +        original.replace("Hello.", "Retrieve original: hash=0123456789ab"),
-          +        original.replace("Hello.", "Retrieve more: hash=0123456789ab"),
-          +        original.replace("Hello.", "<<ccr:0123456789ab>>"),
-          +        original.replace("Hello.", "_ccr_dropped"),
-          +        original.replace("Hello.", "  "),
-          +        original.replace(r#""parts":"#, r#""role":"user","parts":"#),
-          +        original.replace(r#""parts":"#, r#""role":null,"parts":"#),
-          +        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_owned(),
-          +    ] {
-          +        let exact = format!("  {input}\n");
-          +        format_pair(&app, &provider, &wire, &exact, &exact).await;
-          +    }
-          +    for (header, value) in [
-          +        ("x-headroom-bypass", "1"),
-          +        ("x-headroom-mode", "passthrough"),
-          +        ("content-encoding", "identity"),
-          +        ("content-digest", "fixture"),
-          +    ] {
-          +        let response = app
-          +            .request(Method::POST, CREATE)
-          +            .header("x-goog-api-key", KEY)
-          +            .header(header, value)
-          +            .body(original.clone())
-          +            .send()
-          +            .await
-          +            .unwrap();
-          +        assert_eq!(response.text().await.unwrap(), ACCEPTED);
-          +        let calls = take(&provider);
-          +        assert_eq!(calls.len(), 1);
-          +        assert_eq!(calls[0].data, original.as_bytes());
-          +    }
-          +    server.abort();
-          +}
-          diff --git a/docs/compatibility-046.md b/docs/compatibility-046.md
-          index d30c99023eb3247f09d9c00a73eb4a964f724250..77db3fd0dc91d529d299d652d6688a95f1da3e59 100644
-          --- a/docs/compatibility-046.md
-          +++ b/docs/compatibility-046.md
-          @@ -389,8 +389,15 @@ python3 -I -B scripts/compat_046.py \
-          =ctx=
-           ### Gemini batch scope
-          =ctx=
-          -With no batch switches the ordinary proxy does not start an additional
-          -generation request. A separate, **non-default** array profile requires
-          +With all four batch switches unset, the ordinary proxy supplies the
-          +implicit `user` role on a single keyed inline row containing just one
-          +plain text part, no system instruction and no tools (or an empty tools
-          +list). The request is serialized as compact JSON; the text is not
-          +changed. This does not enable compression, storage or generation. File
-          +inputs, explicit roles, multipart text, lossless mode and frozen prefixes
-          +are excluded from the role fix.
-          +
-          +A separate, **non-default** array profile requires
-           `HEADROOM_GEMINI_BATCH_CONTINUATION=1` **and**
-           `HEADROOM_GEMINI_BATCH_USER_ARRAYS=1`. Each additional request may be
-           billable. The limit is one per eligible row unless the operator sets
-          @@ -466,9 +473,11 @@ The optional Gemini probe separates four comparisons:
-          =ctx=
-           - **Zero configuration.** The pinned Python handlers use their normal
-             pipeline; only the Gemini origin points to a local peer. Parsed JSON
-          -  matches on 10/13 creates and 12/13 final polls. Rust preserves omitted
-          -  roles, separate user text parts and system role/parts instead of
-          -  rewriting them. For a retrieval never issued by the proxy, the release
-          +  matched on 10/13 creates and 12/13 final polls before the omitted-role
-          +  correction. The historical probe asserts the previous omitted-role
-          +  difference and is not an acceptance check for this change. Separate
-          +  user text parts and system role/parts are still preserved. For a
-          +  retrieval never issued by the proxy, the release
-             sends one additional request with a missing-entry error; Rust sends
-             none and preserves the poll.
-           - **Opt-in arrays.** For the configured Python array pipeline, the two
-          FN_PATCH1
-      - name: Isolated 249 node verifier and archive manifest
+      - name: Pinned 249 node Cargo graph from GD1
         run: |
           set -euo pipefail
           : <<'FN_GRAPH'
@@ -695,7 +387,7 @@ jobs:
                   print("Candidate verification stopped at",label,"category:",git.reason if "git" in globals() else "input")
                   sys.exit(2)
           FN_GRAPH
-      - name: Private directory ownership and verified cleanup
+      - name: Temporary directory ownership and deadline control
         run: |
           set -euo pipefail
           : <<'FN_OWNER'
@@ -853,7 +545,9 @@ jobs:
                   roots.create(D)
                   if role=="measure":
                       transport = make_transport(work_end,roots)  # constructor: NO Docker operations
-                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
+                  def protect():
+                      arm("transport",min(time.monotonic()+105,work_end+105))
+                  result = work(roots,transport,work_end,protect)  # postchecks, no receipt output yet
                   need(time.monotonic()<work_end and not interrupted)
                   roots.both()
               finally:
@@ -879,11 +573,11 @@ jobs:
               need(not interrupted)
               return result
           FN_OWNER
-      - name: Bound source, verified compiler, locked graph and fresh CLI
+      - name: Exact published source and fresh Rust CLI
         run: |
           set -euo pipefail
           : <<'FN_BUILD'
-          """Build only the sealed scratch product. Workspace regression is separate from the offline CLI proof."""
+          """Rebuild exact published product in GD1 scratch path before one projected loopback check."""
           import hashlib, os, re, shutil, stat, sys
           from pathlib import Path as P
 
@@ -892,18 +586,10 @@ jobs:
           S,D = T/"phase-a",T/"dense-work"
           R = S/"product"
           PY = P("/usr/bin/python3.12")
-          WORKING = "b42fad5e1dec89893bc30220c2f5465caa983c73"
+          WORKING = "53779495d554a1a3235c3c7577589d0e94661edf"
           BASE = "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
           TREE = "c66d01db037f474e1f83a3151ea57008c6ba87e2"
-          PATCH = "e55c9a2ee9479dd8b9b9099d5d558325eba3339f0127d8890e0417f1d045f087"
-          BASE_LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
           LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          CHANGES = {
-              "crates/headroom-proxy/src/gemini_batch_runtime.rs": "c8e3c284877a9331f855e3f400d9b1be162726db",
-              "crates/headroom-proxy/src/gemini_compat.rs": "07445cb25651f37901334f87a6d05e64e062089c",
-              "crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs": "59945c243dfd053fcb8cf2179c0d85f90704b93b",
-              "docs/compatibility-046.md": "77db3fd0dc91d529d299d652d6688a95f1da3e59"
-          }
           CI = {
               "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
               "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
@@ -962,15 +648,15 @@ jobs:
                       *args,cwd=R,timeout=timeout,collect=True)
               git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
                   "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
-              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "f0ccef54892f21edef1a14d214beeee989215e2f"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"f7b420d76f7b71aa11fcb123e846e708506c7110\n")
+              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,TREE,
+                   "b42fad5e1dec89893bc30220c2f5465caa983c73"])
+              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"a8f71785e25320c2bcc46bdd687ce13ae4886bd2\n")
               git("read-tree",WORKING)
-              need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
+              need(git("write-tree")==TREE.encode()+b"\n" and not list(R.iterdir()))
               git("checkout-index","--all")
               need(not any(os.path.lexists(R/k) for k in (".git",".github","target")))
 
-          def source(patched=True,built=False,base=R):
+          def source(built=False,base=R):
               need(base.resolve(strict=True)==base)
               seen,proof,ci = {},[],{}
               def scan(d):
@@ -1002,7 +688,7 @@ jobs:
                   need(rows or d.is_relative_to(base/".github"))
                   return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
               need(base in (R,S/"graph") and (base!=R or not os.path.lexists(base/".github")))
-              need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==(LOCK if patched else BASE_LOCK))
+              need(scan(base).hex()==TREE and digest(base/"Cargo.lock")==LOCK)
               need(ci==(GRAPH_CI if base==S/"graph" else {}))
               need(len(seen)==307 and len(proof)==62)
               need(digest(base/"scripts/compat_046.py")=="03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d")
@@ -1018,7 +704,7 @@ jobs:
                   CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
                   CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
 
-          def build(owner,encoded,graph,rev,run,rust,setup):
+          def build(owner,graph,rev,run,rust,setup):
               global stage,roots,TOOL,BIN
               roots = owner
               roots.both()
@@ -1033,21 +719,7 @@ jobs:
               checked(rev)
               stage = "published"
               published()
-              stage = "patch"
-              old = source(False)
-              lines = encoded.split(b"\n")
-              need(len(encoded)==13323 and lines.count(b"=ctx=")==5 and not lines[-1])
-              data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==13303 and hashlib.sha256(data).hexdigest()==PATCH)
-              patch = S/"integrated.patch"
-              with patch.open("xb") as f:
-                  f.write(data)
-              for flags in (["--check"],[]):
-                  need(digest(patch)==PATCH)
-                  invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
-              updated = source()
-              need(updated.keys()==old.keys())
-              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
+              source()
               stage = "rustup"
               need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
               invoke(setup,"toolchain","install",rust,"--profile","minimal","--no-self-update",timeout=150,
@@ -1095,413 +767,800 @@ jobs:
                   magic = f.read(20)
                   need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
               sha = digest(binary)
-              receipt = ":".join(("gd1",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
+              receipt = ":".join(("gpb1",rust,run,"1",rev,WORKING,BASE,TREE,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
               roots.both()
               return receipt
           FN_BUILD
-      - name: Local wrapper smoke with inert children and no external provider
+      - name: Sealed 13-pair projected-reference probe
         run: |
           set -euo pipefail
-          : <<'FN_SMOKE'
-          """Smoke the newly built binary with local-only discovery and inert stand-ins."""
-          import os, socket, stat, subprocess, sys, threading
-          from hashlib import sha256
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          _, binary, pin, work = sys.argv
-          binary,work = Path(binary),Path(work)
-          need(binary.resolve(strict=True)==binary and work.resolve(strict=True)==work and Path.cwd()==work)
-          need(binary.is_file() and not list(work.iterdir()) and stat.S_IMODE(work.stat().st_mode)==0o700)
-          need(sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode)
-          def identity():
-              with binary.open("rb") as f:
-                  import hashlib
-                  need(hashlib.file_digest(f,"sha256").hexdigest()==pin)
-          identity()
-          binpath = work/"stubs"
-          binpath.mkdir(mode=0o700)
-          marker=work/"called"
-          # Builtins only. No vendor binaries, configuration, login, or live API requests.
-          stub=b"""#!/bin/sh
-          set -eu
-          printf 'invoked' > called
-          test -z "${HEADROOM_PROXY_TOKEN+x}"
-          case "$0" in
-            */agy)
-              test "$AGY_LLM_GATEWAY_URL" = "$EXPECTED/agy/v1"
-              test "$AGY_LLM_GATEWAY_WIRE_PROTOCOL" = openai
-              test "$AGY_LLM_GATEWAY_API_KEY" = demo-key
-              test "$AGY_LLM_GATEWAY_MODELS" = demo-model
-              ;;
-            */grok)
-              test "$GROK_XAI_API_BASE_URL" = "$EXPECTED/xai/v1"
-              test "$GROK_CLI_CHAT_PROXY_BASE_URL" = "$EXPECTED/grok/v1"
-              ;;
-            */codex)
-              test "$1" = -c && test "$2" = 'model_provider="headroom"' && test "$3" = -c || exit 3
-              if test "$MODE" = chatgpt; then
-                test -z "${OPENAI_BASE_URL+x}"
-              else
-                test "$OPENAI_BASE_URL" = "$EXPECTED/v1"
-              fi
-              case "$4" in
-                *"base_url=\\\"$EXPECTED/$MODE\\\""*'supports_websockets=false'*) ;;
-                *) exit 4 ;;
-              esac
-              shift 4
-              ;;
-            *) exit 5 ;;
-          esac
-          test "$#" = 2 && test "$1" = exec && test "$2" = 'local only' || exit 6
-          printf 'stub-ok'
+          : <<'FN_PROJECTION'
+          """GDPROJ1: exercise a trusted built CLI against projected, not live SDK, expectations.
+          Run as a fresh -IBS process in reviewed CI with outbound traffic disabled.
+          Positional args: binary, binary SHA-256 from build receipt, immutable fixture path.
+          The caller authenticates the compiler, product and this script separately.
           """
-          for tool in ("grok","codex","agy"):
-              p=binpath/tool
-              with p.open("xb") as file:
-                  file.write(stub)
-              p.chmod(0o700)
+          import hashlib
+          import json
+          from pathlib import Path
+          from socketserver import TCPServer
+          from http.server import HTTPServer
+          import sys
+          import tempfile
+          import threading
+          from types import SimpleNamespace
 
-          def run(tool,mode,status,routes,success):
-              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
-                  listener.bind(("127.0.0.1",0))
-                  listener.listen(1)
-                  listener.settimeout(6)
-                  port=str(listener.getsockname()[1])
-                  base="http://127.0.0.1:"+port
-                  env=dict(PATH=str(binpath), HOME=str(work), LANG="C.UTF-8", HEADROOM_PROJECT="fixture",
-                           MODE=mode, EXPECTED=base, HEADROOM_OFFLINE="1", AWS_EC2_METADATA_DISABLED="true")
-                  if tool=="agy":
-                      env.update(AGY_LLM_GATEWAY_URL="https://api.openai.com/v1",
-                                 AGY_LLM_GATEWAY_API_KEY="demo-key",AGY_LLM_GATEWAY_MODELS="demo-model")
-                  args=[binary,"wrap",tool,"--port",port]
-                  if mode=="chatgpt":
-                      env["OPENAI_BASE_URL"]="unused"
-                      args.append("--chatgpt")
-                  args.extend(("--","exec","local only"))
-                  seen=[]
-                  def serve():
-                      conn,addr=listener.accept()
-                      with conn:
-                          need(addr[0]=="127.0.0.1")
-                          conn.settimeout(4)
-                          data=b""
-                          while b"\r\n\r\n" not in data:
-                              chunk=conn.recv(1024)
-                              need(chunk and len(data)+len(chunk)<8192)
-                              data+=chunk
-                          need(data.startswith(b"HEAD /health HTTP/1.1\r\n") and data.endswith(b"\r\n\r\n"))
-                          need(all(k not in data.lower() for k in (b"authorization:",b"x-headroom-token:",
-                              b"x-headroom-proxy-token:",b"demo-key")))
-                          info="x-headroom-wrap: "+routes+"\r\n" if routes else ""
-                          conn.sendall(("HTTP/1.1 "+status+"\r\n"+info+"Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
-                          seen.append(True)
-                  server=threading.Thread(target=serve,daemon=True)
-                  server.start()
-                  need(not os.path.lexists(marker))
-                  result=subprocess.run(args,cwd=work,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=9)
-                  server.join(7)
-                  need(not server.is_alive() and seen==[True])
-                  need(b"demo-key" not in result.stdout+result.stderr)
-                  if success:
-                      need(result.returncode==0 and result.stdout==b"stub-ok" and marker.read_bytes()==b"invoked")
-                      marker.unlink()
-                  else:
-                      need(result.returncode!=0 and not result.stdout and not os.path.lexists(marker))
-                      need(b"requires an updated Headroom listener" in result.stderr)
+          FROZEN = "af7f55104bbf5cf870116bd79a7ac66470c0e7bb466a8df57d45ec881e48d8ad"
+          PROJECTED = "da2547e6201532bdf002455768478a7887f1ecedfbf20326e522694c7f7c0f6f"
+          # From project13.py: [canonical create JSON, canonical poll JSON, optional exact create].
+          # Five pure Gemini conversion methods, canonical serializer and historical
+          # fixture outcomes only. No release startup, inference or retrieval evaluation.
+          EXPECTED = {"protected":["554144f2c5c90c25118afd0fb7f1563509bc220b1853d2175c6e27e895d03665","1618c745fa8845b32ad3757d3ee9c911b25e8753b526eed2cc8ec4a1a9dfcb63"],"files":["a1d5b4cfa24f78a8e14e098dbafe01261663d6b1c53acce54aeec0f23e424d99","0dfa98f5be4d04c77b42f2181694c9fad1beb5a5dccbd498e1bad8831bfd73ac"],"ordinary":["6a1fcd26ef0d995029f45f0852e5482ddc6ba477eed1830ae30d21001575bf48","718f34ee7d0c78bbf476aa4f6ec300687f0080467c7dabfdc7f553776193252b"],"omitted":["554144f2c5c90c25118afd0fb7f1563509bc220b1853d2175c6e27e895d03665","b89eaf37dc8961fce14784eeb220891a998544774b93bc580d4441182abe9771","9abdc8b30e919706b8e91ac226f6c459adbc7a8d0769662aab7d112297ad33ee"],"multipart":["554144f2c5c90c25118afd0fb7f1563509bc220b1853d2175c6e27e895d03665","c8107657459a91fbf22312aeef9957b7b652041cb21a9d84c9d2f39bbe968f68"],"system":["575902d0ac0c2182e5856e3b3f238ce77df422e9d2aa3c03d144106b101d6731","2e3413926045df8ff4b866feb2f92e71dfa518b2319e2ecd9ac8711b0904b8ae"],"siblings":["2aa7387ce669ab05f1f106961f7ae6cbcfcef8f86d9499dcc22885cc04f3d502","fbb948b7ce217db8c1b9876740cdebb1eacbbd3edb65645e7f77be04b7996288"],"opaque":["df74d55c015bae006cd8e0d441ffc82a8b749104df2773a024de5f580d6e8883","7124e01ccc398a8aabaf10b207ed8af96e3a9dcfac7c4cba0aa3b8e92c7c1a96"],"typed":["b65c1b1c2c0153db82e2f7f25fbe90986acc8f0ff81960931022f816e867ca81","43b07bcb5a00195c2c1d78cd4f75ecc84f6f92c654e7bddc1092edd199286fc2"],"unicode":["cfc8e7eea5d5c8dd99a48350c277dd7257f25ce953e86c37d5a71edb839483d0","e4bcfec906ab9c55e3d57cc8a5170e84774c4d7ff4ede7aa5c9af28419b9db80"],"mixed":["d3a07865035c734d1d5b1edcffdc77bf601a3648d2a122a5475569139067e82c","3c21944eb5cd938f33c37fb20fcd3804ad21c41e245880df3749b80d43b3c343"],"empty":["c782133221d5144603495a3bbb8b9a387f70faef8b07b25ed534bbcd6c7debc0","6ff450220d38e93db4313c2bf6c24b1445ce479786607e2d3213e4aac305338c"],"unrequested":["554144f2c5c90c25118afd0fb7f1563509bc220b1853d2175c6e27e895d03665","61ff6e02dc954b33a4769d9e55a8b9a0c0a7b045238102c51ae4ddf03e4cff79"]}
 
-          for tool,mode in (("grok","grok"),("codex","v1"),("codex","chatgpt"),("agy","agy")):
-              run(tool,mode,"200 OK","agents-openai-v1",True)
-              run(tool,mode,"401 Unauthorized","",False)
-          run("agy","agy","200 OK","agents-v1",False)
-          identity()
-          print("WRAP13:4:5")
-          FN_SMOKE
-      - name: Named workspace suite, metric history and unchanged SDK import guards
-        run: |
-          set -euo pipefail
-          : <<'FN_REGRESS'
-          """Pin all 835 previous tests plus two default Gemini cases. Retain both import orders."""
-          import hashlib, os, re, shutil, stat, time
-
-          OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
-          CLI = "cf34ed90a353bc94b65d391ed69eb6130574b6ad789bfcad7ac564f7220ee2cd"
-          EXTRA = {"expand_046::tests::exact_wire_and_numeric_tokens","expand_046::tests::byte_limits_and_framing"}
-          ORIGINAL = "35937f595aebc51ac7b4279744a8853c73e01712182084a99e5f0da5657a3deb"
-          FACTOR = {"expand_046::tests::factor_preserves_rejected_tied_and_larger_inputs",
-                    "expand_046::tests::factor_keeps_order_and_number_tokens"}
-          stage = "preflight"
 
           def need(ok):
               if not ok:
-                  raise ValueError()
+                  raise ValueError("GDPROJ1 expectation failed")
+
 
           def sha(raw):
               return hashlib.sha256(raw).hexdigest()
 
-          def names_pin(names):
-              return sha("".join(n+"\n" for n in sorted(names)).encode())
 
-          def validate(log):
-              # Each original name exactly once; no invented summary or replacement.
-              text = log.decode("utf-8")
-              summary = r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
-              tests = r"^test (.+) \.\.\. ok$"
-              groups,all_names,pos = [],[],0
-              for m in re.finditer(summary,text,re.M):
-                  names = re.findall(tests,text[pos:m.start()],re.M)
-                  need(len(names)==int(m[1]))
-                  groups.append(set(names))
-                  all_names.extend(names)
-                  pos = m.end()
-              need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              need(len(all_names)==len(set(all_names))==837)
-              delta = set("""rounds::wire_046::default_role_matches_release_create_bytes_with_only_caller_poll
-          rounds::wire_046::default_role_preserves_other_shapes_and_configured_listeners
-          """.splitlines())
-              need(len(delta)==2 and names_pin(delta)=="13e160add8218f5fc06003bc29aca5f84f676c7ace60f319360e754dead447b4")
-              gemini, = [g for g in groups if "rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings" in g]
-              need(delta <= gemini)
-              retained835 = set(all_names)-delta
-              need(len(retained835)==835 and names_pin(retained835)=="180251151945fe7b7705401c53d699164c06311b080270f6854a5aa12c4598ca")
-              wave = set("""native_proxy::tests::bedrock_crc_is_explicit_and_cannot_disable_verification
-          native_proxy::tests::vertex_region_is_scoped_to_an_explicit_project_and_cli_wins
-          rounds::wire_046::format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless
-          rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings
-          server::fixed_origin::fixed_compression::tests::local_tables_change_only_the_unmarked_paired_result_string
-          server::fixed_origin::fixed_compression::tests::paired_tables_decline_protected_ambiguous_and_unmatched_turns
-          server::fixed_origin::fixed_eventstream::tests::complete_binary_frames_survive_fragmentation_and_coalescing
-          server::fixed_origin::fixed_eventstream::tests::incomplete_or_corrupt_binary_frames_are_never_emitted
-          server::fixed_origin::fixed_eventstream::tests::only_binary_bedrock_streaming_posts_are_selected
-          server::fixed_origin::fixed_rollout::tests::library_default_keeps_the_stream_on_without_inventing_a_request
-          """.splitlines())
-              need(len(wave)==10 and names_pin(wave)=="9b4583cc55adb523a6548e672636208fafe03b5aedd22df9f364c46a174adfb2")
-              need(wave <= retained835)
-              for representative,prefix in (
-                  ("native_proxy::tests::sizes_and_deadlines_are_bounded_and_explicit","native_proxy::tests::"),
-                  ("server::tests::model_ids_are_sanitized","server::fixed_origin::"),
-                  ("rounds::wire_046::release_threshold_updates_only_the_sample_and_reuses_one_replay","rounds::wire_046::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & wave == {n for n in wave if n.startswith(prefix)})
-              retained825 = retained835-wave
-              need(len(retained825)==825 and names_pin(retained825)=="314dff5bd66cfc28321fb2b6be59b7c7a5bd433da68410942c711631a050938e")
-              search = set("""transforms::search_compressor::tests::retained_rows_preserve_individual_line_endings
-          transforms::search_compressor::tests::crlf_does_not_change_keyword_selection_or_grouped_output
-          compress_request::tests::search_preview_without_a_marker_preserves_every_match
-          compress_request::tests::search_marker_requires_a_stored_original
-          compress_request::tests::search_mixed_endings_round_trip_on_both_wire_formats
-          """.splitlines())
-              need(len(search)==5 and names_pin(search)=="4d81a41bf95a0a92a507a1a0e32a2f682c77ce562803c2ac9648be07e189a2c6")
-              need(search <= retained825)
-              for representative,prefix in (
-                  ("transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors","transforms::search_compressor::tests::"),
-                  ("compress_request::tests::small_tool_result_untouched","compress_request::tests::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & search == {n for n in search if n.startswith(prefix)})
-              retained820 = retained825-search
-              need(len(retained820)==820 and names_pin(retained820)=="84377dd387156e63b1e58174b5e3cd8389c0fb701447597aa6675ab786b56d31")
-              additions = set("""responses_reject_oversized_or_corrupt_zstd_before_forwarding
-          responses_zstd_preserves_project_queries_and_integrity_bound_bytes
-          server::tests::agy_rejects_route_overrides
-          server::tests::agy_requires_an_intentional_openai_upstream
-          upstream::tests::agent_routes_keep_responses_and_auxiliary_requests_on_their_provider
-          wrap::tests::agy_selects_openai_without_exporting_credentials
-          wrap::tests::chatgpt_uses_http_provider_and_preserves_user_arguments
-          wrap::tests::grok_routes_api_keys_and_login_separately
-          wrap::tests::wrap_listener_probe_checks_the_selected_route_without_credentials
-          wrap_agy_refuses_a_different_listener_upstream
-          wrap_local_auth_is_separate_from_provider_authorization
-          zstd_responses_are_decoded_before_transformation_and_forwarding
-          """.splitlines())
-              need(len(additions)==12 and names_pin(additions)=="9a287b2c7905aa1e4747df429bbd1e89cdc3b0b3a1b5cacd746b9004e954bbaa")
-              need(additions<=set(all_names))
-              for representative,subset in (
-                  ("wrap::tests::unwrap_prints_unset",{n for n in additions if n.startswith("wrap::")}),
-                  ("server::tests::model_ids_are_sanitized",{n for n in additions if n.startswith(("server::","upstream::"))}),
-                  ("upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1",{n for n in additions if "::" not in n}),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & additions == subset)
-              retained=retained820-additions
-              need(len(retained)==808)
-              cli_added = {"tests::savings_days_is_bounded_and_never_combines_with_reset",
-                           "tests::savings_days_bounds_all_sections_at_one_instant"}
-              store_added = {"ledger::tests::explicit_report_dates_respect_offsets_and_reject_malformed_values"}
-              extras = cli_added|store_added
-              need(extras<=set(all_names))
-              previous = retained-extras
-              need(len(previous)==805 and names_pin(previous)=="cdf99a9e719c73b4794019eabf15b4dda2a2d13456e612aaeb16763534fcdc29")
-              store, = [g for g in groups if "ledger::tests::iso8601_roundtrip" in g]
-              need(store_added<=store)
-              four = EXTRA|FACTOR
-              cli, = [g for g in groups if g & four]
-              need(len(cli)==23 and (four|cli_added)<=cli and names_pin(cli-four-cli_added)==CLI and not cli&store)
-              need(len(FACTOR)==2 and names_pin(FACTOR)=="77b7b24436e9c3035139dfd7328a0f60e569d32567000895ce0cba7f3f18e00c")
-              need(len(four)==4 and names_pin(four)=="76dbc1123c4e734164d2a65b39fadf29e85565ef768ae11ce9a5d88059887f46")
-              original = previous-FACTOR
-              need(len(original)==803 and names_pin(original)==ORIGINAL)
-              kept = original-EXTRA
-              need(len(kept)==801 and names_pin(kept)==OLD)
-              # Re-run the original locked graph helper's two historical subset seals too.
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = kept-{prefix+n for n in added}
-              need(len(kept)==792 and names_pin(kept)==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              need(names_pin(prior)==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              return len(groups),len(all_names),names_pin(all_names),names_pin(retained835),names_pin(delta)
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
 
-          IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
-          import importlib, os, sys
+
+          def fixture(path):
+              raw = path.read_bytes()
+              need(sha(raw) == FROZEN)
+              need(sha((json.dumps(EXPECTED, separators=(",", ":")) + "\n").encode()) == PROJECTED)
+              scope = {"__name__": "_frozen_046", "__file__": str(path)}
+              exec(compile(raw, str(path), "exec"), scope)
+              g = SimpleNamespace(**scope)
+              need(g.HOST == "127.0.0.1" and len(g.DEFAULTS) == 13 and list(g.DEFAULTS) == list(EXPECTED))
+              return g
+
+
+          def exercise(g, binary):
+              calls, attempts, created, polls = [], [], {}, {}
+              names = list(g.DEFAULTS)
+
+              class Local(HTTPServer):
+                  # Avoid name service lookup during HTTPServer.server_bind.
+                  def server_bind(self):
+                      TCPServer.server_bind(self)
+                      self.server_name, self.server_port = self.server_address
+
+                  def handle_error(self, request, client_address):
+                      self.errors.append("peer error")
+
+              class Peer(g.Provider):
+                  def parse_request(self):
+                      attempts.append(1)
+                      return super().parse_request()
+
+                  def exchange(self):
+                      need(not self.headers.get("x-headroom-token"))
+                      need(self.headers.get_all("x-goog-api-key") == [g.AUTH])
+                      need("Transfer-Encoding" not in self.headers)
+                      length = int(self.headers.get("Content-Length", "0"))
+                      need(0 <= length <= 256 * 1024)
+                      raw = self.rfile.read(length)
+                      index = len(calls)
+                      need(index < 2 * len(names) and len(raw) == length)
+                      name = names[index // 2]
+                      if index % 2 == 0:
+                          need(self.command == "POST" and self.path == g.CREATE)
+                          calls.append("create:" + name)
+                          created[name] = raw
+                          return json.dumps({"name": "batches/" + name}).encode()
+                      need(self.command == "GET" and self.path == g.POLL + name and not raw)
+                      calls.append("poll:" + name)
+                      polls[name] = g.default_result(name)
+                      return polls[name]
+
+              with tempfile.TemporaryDirectory() as home, Local((g.HOST, 0), Peer) as peer:
+                  peer.errors, peer.failures = [], False
+                  env = {k: v for k, v in g.environment(home, peer.server_port).items()
+                         if not k.startswith("HEADROOM_GEMINI_BATCH_")}
+                  env["TMPDIR"] = home
+                  need(all(v == g.origin(peer.server_port)
+                           for k, v in env.items() if k.endswith("_TARGET_API_URL")))
+                  thread = threading.Thread(target=peer.serve_forever, args=(0.05,), daemon=True)
+                  thread.start()
+                  try:
+                      # Frozen client, including exact client-facing poll bytes, HTTP status,
+                      # workspace/output hygiene, bounded startup and process teardown.
+                      g.rust(SimpleNamespace(candidate=binary), "defaults", env, home, {})
+                  finally:
+                      peer.shutdown()
+                      thread.join(timeout=5)
+                  need(not peer.errors and not thread.is_alive() and len(attempts) == len(calls))
+              return calls, created, polls
+
+
+          def check(g, calls, created, polls):
+              names = list(g.DEFAULTS)
+              need(calls == [op + ":" + n for n in names for op in ("create", "poll")])
+              need(list(created) == names == list(polls))
+              before, changes, bad_create, bad_poll, transcript = [], [], [], [], []
+              for name in names:
+                  target, answer, *exact = EXPECTED[name]
+                  original = json.dumps(g.DEFAULTS[name], indent=1).encode()
+                  actual = created[name]
+                  if sha(g.stable(g.DEFAULTS[name]).encode()) != target:
+                      before.append(name)
+                  if actual != original:
+                      changes.append(name)
+                  if name == "omitted":
+                      need(exact == [sha(actual)])
+                  else:
+                      need(not exact and actual == original)
+                  if sha(g.stable(json.loads(actual)).encode()) != target:
+                      bad_create.append(name)
+                  # exercise() has already verified actual CLI reply bytes against
+                  # the fixture; compare those bytes structurally with the projected
+                  # Python final response, not with the Python continuation body.
+                  need(polls[name] == g.default_result(name))
+                  if sha(g.stable(json.loads(polls[name])).encode()) != answer:
+                      bad_poll.append(name)
+                  transcript.append([name, sha(actual), sha(polls[name])])
+              need(before == ["omitted", "multipart", "system"] and changes == ["omitted"])
+              need(bad_create == ["multipart", "system"] and bad_poll == ["unrequested"])
+              return (len(names), len(names)-len(bad_create), len(polls), len(polls)-len(bad_poll),
+                      len(calls), len(calls)-2*len(names), sha(json.dumps(transcript).encode()))
+
+
+          def main():
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+              _, exe, pin, script = sys.argv
+              binary, source = Path(exe).resolve(strict=True), Path(script).resolve(strict=True)
+              need(binary.is_file() and source.is_file() and digest(binary) == pin)
+              g = fixture(source)
+
+              def local_only(event, args):
+                  if event in ("socket.bind", "socket.connect", "socket.sendto"):
+                      need(args[1][0] == g.HOST)
+                  if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+                      need(args[0] in (g.HOST, g.HOST.encode()))
+
+              sys.addaudithook(local_only)
+              result = check(g, *exercise(g, binary))
+              need(digest(binary) == pin and digest(source) == FROZEN)
+              print(":".join(map(str, ("gdproj1", pin, FROZEN, PROJECTED, *result))))
+
+
+          if __name__ == "__main__":
+              main()
+          FN_PROJECTION
+      - name: Offline inventory check and isolated Python driver
+        run: |
+          set -euo pipefail
+          : <<'FN_ENTRY'
+          """Read-only entrypoint. Verify the sealed files before and after the isolated child."""
+          import hashlib, json, os, re, socket, stat, subprocess, sys
           from pathlib import Path
 
           def need(ok):
               if not ok:
                   raise ValueError()
 
-          def guard(event, args):
-              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec")) or event in {
-                      "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
-                  denied.append(event)
-                  raise PermissionError()
+          def digest(p):
+              with p.open("rb") as f:
+                  return hashlib.file_digest(f,"sha256").hexdigest()
 
-          def module(name):
-              m = importlib.import_module(name)
-              need(Path(m.__file__).resolve(strict=True) == root / (name + ".py"))
-              return m
+          _,seal,pin = sys.argv
+          fixture = "/scripts/verify_gemini_batch_046.py"
+          binary = "/usr/bin/headroom"
+          probe = "/gdproj1.py"
+          def check():
+              need(__debug__ and sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode)
+              need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12")
+              need(os.getuid()==os.getgid()==65534 and os.statvfs("/").f_flag&os.ST_RDONLY)
+              need(Path.cwd()==Path("/tmp") and [n for _,n in socket.if_nameindex()]==["lo"])
+              path = Path("/inventory.json")
+              need(digest(path)==seal)
+              rows = json.loads(path.read_bytes())
+              need(300<len(rows)<665 and len(rows)==len({r[0] for r in rows}))
+              for key,kind,mode,length,value in rows:
+                  p = Path(key)
+                  need(p.is_absolute() and p.resolve(strict=True)==p and (kind.startswith("apt:") or
+                       key in (binary,probe,fixture,"/check.py")))
+                  st = p.lstat()
+                  need(stat.S_ISREG(st.st_mode) and st.st_uid==st.st_gid==0 and st.st_nlink==1)
+                  need(stat.S_IMODE(st.st_mode)==mode and st.st_size==length and digest(p)==value)
+              need(digest(Path(binary))==pin)
 
-          def optional():
-              c = module("headroom_codec")
-              need(callable(c.bind_cli) and not hasattr(c, "expand_compacted"))
-              need(not hasattr(c, "factor_if_smaller"))
-              need(c.__all__ == ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"])
-              return c
+          check()
+          proc = subprocess.run([sys.executable,"-IBS",probe,binary,pin,fixture],cwd="/tmp",
+              env={"HOME":"/tmp","PATH":"/usr/bin:/bin","LANG":"C.UTF-8","TMPDIR":"/tmp"},
+              capture_output=True,stdin=subprocess.DEVNULL,timeout=105)
+          need(proc.returncode==0 and not proc.stderr)
+          need(re.fullmatch(rb"gdproj1:[0-9a-f:]{250,380}\n",proc.stdout))
+          check()
+          sys.stdout.buffer.write(proc.stdout)
+          FN_ENTRY
+      - name: Authenticated system package and library inventory
+        run: |
+          set -euo pipefail
+          : <<'FN_HOST'
+          """Package-owned system inputs only. Never read host profiles, site packages or caches."""
+          import hashlib, io, json, os, re, resource, shutil, stat, subprocess, sys, tarfile, tempfile
+          from pathlib import Path as P
 
-          def defaults():
-              old = module("headroom_rust_compat")
-              local = module("headroom_local")
-              names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
-              exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
-              need(all(map(callable, exports)))
-              for target in (old, local):
-                  need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
-                  need(not hasattr(target, "factor_if_smaller"))
-              need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
-              try:
-                  importlib.import_module("headroom_rust_sdk")
-              except RuntimeError as error:
-                  need(str(error) == "use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
-              else:
+          G = 1024**3
+          M = P("/usr/lib/x86_64-linux-gnu")
+          TRIPLE = "x86_64-unknown-linux-gnu"
+          members, records, packages = {}, {}, {}
+          stage = "image"
+          origins = set("""
+          python3.12-minimal python3.12 libpython3.12-stdlib libpython3.12-minimal python3.12-venv
+          openssl libc6 libc6-dev libstdc++6 libgcc-s1 libgcc-13-dev libstdc++-13-dev
+          gcc-13-x86-64-linux-gnu gcc-13 binutils-x86-64-linux-gnu libbinutils libctf0 libsframe1
+          libbz2-1.0 libffi8 libsqlite3-0 libssl3t64 liblzma5 libzstd1 libexpat1 zlib1g libuuid1
+          libtinfo6 libgmp10 libmpfr6 libmpc3 libisl23 libcrypt1 libbsd0 libmd0
+          """.split())
+
+          def status():
+              return stage
+
+          def need(ok):
+              if not ok:
                   raise ValueError()
-              return (old, local, *exports)
 
-          _, path, order = sys.argv
-          root = Path(path)
-          need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__)
-          need(sys.version_info[:3] == (3,12,3) and not os.environ.get("HEADROOM_OFFLINE"))
-          need(root.resolve(strict=True) == root and root.is_dir() and order in ("default","optional"))
-          need(not any(k.startswith("headroom") for k in sys.modules))
-          denied = []
-          sys.addaudithook(guard)
-          sys.path.insert(0, str(root))
-          start = (sys.path[:], dict(os.environ), os.getcwd())
-          if order == "default":
-              first = defaults()
-              need("headroom_codec" not in sys.modules)
-              codec = optional()
-          else:
-              codec = optional()
-              need(not any(k.startswith("headroom") and k != "headroom_codec" for k in sys.modules))
-              first = defaults()
-          need(optional() is codec)
-          need(all(x is y for x,y in zip(first,defaults(),strict=True)))
-          need(not any(k == "headroom" or k.startswith("headroom.") for k in sys.modules))
-          need("headroom_rust_sdk" not in sys.modules and not denied)
-          need(start == (sys.path, dict(os.environ), os.getcwd()))
-          print("import046:" + order)
-          '''
+          def invoke(*args, limit=20):
+              return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                                    timeout=limit, text=True).stdout.strip()
 
-          def regress(b,roots,commit,run,receipt,end,rust,smoke):
+          def digest(p, alg="sha256"):
+              with p.open("rb") as src:
+                  return hashlib.file_digest(src, alg).hexdigest()
+
+          def encode(v):
+              return json.dumps(v, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+
+          def add(name, src, origin, executable=False):
+              # Five literal, tracked paths only. Do not widen the general archive grammar.
+              docs = origin=="release" and name in {
+                  "/official/docs/app/(home)/layout.tsx","/official/docs/app/(home)/page.tsx",
+                  "/official/docs/app/docs/[[...slug]]/page.tsx",
+                  "/official/docs/app/llms.mdx/docs/[[...slug]]/route.ts",
+                  "/official/docs/app/og/docs/[...slug]/route.tsx",
+              }
+              need((docs or re.fullmatch(r"/[a-zA-Z0-9_+./-]+",name)) and ".." not in P(name).parts)
+              need(name == str(P(name)) and src == src.resolve(strict=True))
+              st = src.stat()
+              need(stat.S_ISREG(st.st_mode) and st.st_size <= 512*1024**2 and not st.st_mode & 0o6022)
+              need(not executable or st.st_mode & 0o111)
+              row = [name,origin,0o555 if executable else 0o444,st.st_size,digest(src)]
+              need(name not in records or row == records[name])
+              records[name], members[name] = row, src
+
+          def canonical(name):
+              return "/usr" + name if name.startswith(("/lib/", "/lib64/")) else name
+
+          def database(pkg):
+              if pkg not in packages:
+                  need(pkg in origins)
+                  data = invoke("dpkg-query","-W","-f=${db:Status-Abbrev}|${Architecture}|${Version}",pkg)
+                  status, arch, ver = data.split("|")
+                  need(status == "ii " and arch in ("amd64","all") and re.fullmatch(r"[-a-zA-Z0-9+:~.]+",ver))
+                  table = {}
+                  for row in invoke("dpkg-query","--control-show",pkg,"md5sums").splitlines():
+                      md, name = row.split("  ",1)
+                      name = canonical("/"+name)
+                      need(name not in table and re.fullmatch("[a-f0-9]{32}",md))
+                      table[name] = md
+                  packages[pkg] = (pkg + ":" + arch + "=" + ver,table)
+              return packages[pkg]
+
+          def elf_step(kind,name,dependency=""):
+              # Fixed class plus digests only. Do not print readelf or package text.
               global stage
-              roots.both()
-              stage = "snapshot"
-              need(receipt and rust in b.REVS)
-              binary,saved = b.R/"target/debug/headroom",b.S/"pretest.bin"
-              size,pin = receipt.split(":")[-2:]
-              need(b.digest(binary)==pin and str(binary.stat().st_size)==size)
-              with binary.open("rb") as src, saved.open("xb") as dst:
-                  shutil.copyfileobj(src,dst)
-              saved.chmod(0o400)
-              saved_id = saved.lstat()
-              def unchanged():
-                  st = saved.lstat()
-                  need(os.path.samestat(st,saved_id) and stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid())
-                  need(stat.S_IMODE(st.st_mode)==0o400 and st.st_nlink==1 and str(st.st_size)==size and b.digest(saved)==pin)
-              unchanged()
-              (b.S/"tmp").mkdir(mode=0o700)
-              stage = "imports"
-              need(sha(IMPORTS.encode())=="515328d1b814ba5ad81d2b9d7f9ffa2e0fa73ba90830ccad83c6be65df7cc7c9")
-              orders = ("default","optional")
-              for order in orders:
-                  out = b.invoke(b.PY,"-IBS","-c",IMPORTS,b.R/"adapters/python-compat",order,
-                                 cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8"},timeout=15,collect=True)
-                  need(out==("import046:"+order+"\n").encode())
-              b.source(built=True)
-              stage = "wrap"
-              work=b.S/"wrap"
-              work.mkdir(mode=0o700)
-              need(sha(smoke)=="6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832")
-              need(b.digest(binary)==pin)
-              out=b.invoke(b.PY,"-IBS","-c",smoke.decode(),binary,pin,work,
-                           cwd=work,env={"HOME":str(work),"LANG":"C.UTF-8"},timeout=100,collect=True)
-              need(out==b"WRAP13:4:5\n" and b.digest(binary)==pin)
-              unchanged()
-              b.source(built=True)
+              stage = "elf "+kind+" component="+elf_id(name)
+              if dependency:
+                  stage += " target="+elf_id(dependency)
 
-              stage = "history"
-              history = b.R/"adapters/python-compat/verify_metric_history.py"
-              need(b.digest(history)=="0fffa3320e28ba5c6fbfe56ff95a4a851e8b73417ae36f56a5dfc6e3f7cf6f60")
-              out = b.invoke("/bin/sh","-c",'exec "$@" 2>&1',"history",b.PY,"-IBS",history,
-                             cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8","TMPDIR":str(b.S/"tmp")},
-                             timeout=30,collect=True)
-              checks = ("test_isolation_and_fail_closed","test_report_preview","test_summary_is_not_page_limited_or_clamped")
-              header = "".join(f"{name} (__main__.HistoryTests.{name}) ... ok\n" for name in checks)
-              need(re.fullmatch(re.escape(header)+r"\n-+\nRan 3 tests in [0-9.]+s\n\nOK\n",out.decode()))
-              b.source(built=True)
-              stage = "workspace"
-              need(end-time.monotonic()>490)
-              log = b.invoke(b.BIN/"cargo","test","--locked","--offline","--workspace","--no-fail-fast",
-                             env=b.clean()|{"TMPDIR":str(b.S/"tmp")},timeout=480,collect=True)
-              stage = "names"
-              suites,count,digest,retained,added = validate(log)
-              stage = "post"
-              b.source(built=True)
-              b.checked(commit)
-              roots.both()
-              unchanged()
-              return ":".join(("gdreg1",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
-                               "4","5",sha(smoke),
-                               str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode()),
-                               retained,added,str(len(checks)),b.digest(history)))
-          FN_REGRESS
-      - name: Require fresh wrapper, report and workspace receipts after teardown
+          def elf_id(value):
+              return hashlib.sha256(P(value).name.encode("utf-8","surrogatepass")).hexdigest()
+
+          def owner(src):
+              global stage
+              key = str(src)
+              for pkg,(label,table) in packages.items():
+                  if key in table:
+                      return pkg
+              paths = [key]
+              if key.startswith("/usr/lib/"):
+                  paths.append(key[4:])
+              for path in paths:
+                  q = subprocess.run(["dpkg-query","-S",path],capture_output=True,text=True,timeout=10)
+                  if q.returncode == 1:
+                      continue
+                  need(q.returncode == 0)
+                  line, = q.stdout.splitlines()
+                  pkg, match = line.split(": ",1)
+                  pkg = pkg.removesuffix(":amd64")
+                  if stage.startswith("elf package ") and match==path and pkg not in origins:
+                      stage += " denied-owner="+elf_id(pkg)
+                  need(match == path and pkg in origins)
+                  return pkg
+              raise ValueError()
+
+          def system(src, dest=None):
+              real = src.resolve(strict=True)
+              need(real.is_relative_to("/usr") and real.stat().st_uid == 0)
+              label, checksums = database(owner(real))
+              need(digest(real,"md5") == checksums[str(real)])
+              if src.is_symlink():
+                  need(src.lstat().st_uid == 0)
+              add(str(dest or src),real,"apt:"+label,bool(real.stat().st_mode & 0o111))
+
+          def python():
+              global stage
+              stage = "python-packages"
+              system(P("/usr/bin/python3.12"))
+              system(P("/usr/bin/openssl"))
+              libs = set("""_asyncio _bisect _blake2 _bz2 _contextvars _csv _ctypes _datetime _decimal _hashlib
+              _heapq _json _lzma _multiprocessing _opcode _pickle _posixshmem _posixsubprocess _queue _random
+              _sha1 _sha2 _sha3 _socket _sqlite3 _ssl _statistics _struct _uuid _zoneinfo array binascii cmath
+              fcntl grp math mmap pyexpat resource select termios unicodedata zlib""".split())
+              for pkg in ("python3.12-minimal","libpython3.12-minimal","libpython3.12-stdlib","python3.12","python3.12-venv"):
+                  if pkg.endswith("-venv") and subprocess.run(["dpkg-query","-W","-f=${db:Status-Abbrev}",pkg],
+                                                              text=True,capture_output=True,timeout=10).stdout != "ii ":
+                      continue
+                  for name in database(pkg)[1]:
+                      if not name.startswith("/usr/lib/python3.12/"):
+                          continue
+                      p = P(name)
+                      rel = name.removeprefix("/usr/lib/python3.12/")
+                      if rel.startswith(("dist-packages/","site-packages/","test/","idlelib/","tkinter/")):
+                          continue
+                      if (p.suffix == ".py" or re.fullmatch("venv/scripts/(common|posix)/[A-Za-z.0-9_-]+",rel)
+                          or (p.parent.name == "lib-dynload" and p.suffix == ".so" and p.name.split(".")[0] in libs)):
+                          system(p)
+
+          def linker():
+              global stage
+              stage = "linker"
+              gcc = P("/usr/bin/cc").resolve(strict=True)
+              need(gcc == P("/usr/bin/x86_64-linux-gnu-gcc-13") and invoke(gcc,"-dumpversion") == "13")
+              for dest in (str(gcc),"/usr/bin/cc","/usr/bin/gcc"):
+                  system(gcc,dest)
+              for name in ("as","ld"):
+                  src = P("/usr/bin") / name
+                  system(src)
+                  system(src,src.resolve(strict=True))
+                  system(src,"/usr/bin/x86_64-linux-gnu-"+name)
+              for item in ("collect2","lto-wrapper"):
+                  p = P(invoke(gcc,"-print-prog-name="+item))
+                  need(p.is_absolute() and p.name == item)
+                  system(p.resolve(strict=True))
+              for item in ("liblto_plugin.so","crtbeginS.o","crtendS.o","crtbegin.o","crtend.o","libgcc.a",
+                           "libgcc_s.so","libgcc_eh.a","crt1.o","crti.o","crtn.o","Scrt1.o","libstdc++.so",
+                           "libc.so","libm.so","libdl.a","librt.a","libutil.a","libpthread.a","libc_nonshared.a"):
+                  file = P(invoke(gcc,"-print-file-name="+item))
+                  need(file.is_absolute() and file.name == item)
+                  system(file,file.parent.resolve(strict=True)/item)
+              for name in ("libgcc_s.so.1","libstdc++.so.6","libm.so.6","libmvec.so.1","libc.so.6",
+                           "ld-linux-x86-64.so.2","libpthread.so.0","libdl.so.2","librt.so.1","libutil.so.1"):
+                  system(M/name)
+              system(M/"ld-linux-x86-64.so.2","/lib64/ld-linux-x86-64.so.2")
+
+          def toolchain(root):
+              global stage
+              stage = "rust-sysroot"
+              need(invoke(root/"bin/rustc","--print","sysroot") == str(root))
+              inventory = set()
+              for pkg in ("rustc","rust-std"):
+                  mf = root/"lib/rustlib"/("manifest-"+pkg+"-"+TRIPLE)
+                  need(mf.resolve(strict=True) == mf)
+                  for line in mf.read_text().splitlines():
+                      prefix,sep,name = line.partition(":")
+                      need(sep and prefix in ("file","dir") and not name.startswith("/") and ".." not in P(name).parts)
+                      if prefix == "file":
+                          inventory.add(name)
+              def allowed(name):
+                  if name in ("bin/rustc","lib/rustlib/"+TRIPLE+"/bin/rust-lld","lib/rustlib/"+TRIPLE+"/bin/gcc-ld/ld.lld"):
+                      return True
+                  return re.fullmatch(r"lib/lib(?:LLVM|rustc_driver)[\w.+-]*",name) or re.fullmatch(
+                      r"lib/rustlib/"+TRIPLE+r"/lib/(?:self-contained/)?[\w.+-]+\.(?:rlib|rmeta|so|a|o)",name)
+              for name in sorted(n for n in inventory if allowed(n)):
+                  src = (root/name).resolve(strict=True)
+                  actual = src.relative_to(root).as_posix()
+                  need(actual in inventory and allowed(actual))
+                  add("/toolchain/"+name,src,"rust:1.100.1",name.startswith("bin/") or "/bin/" in name)
+              for suffix in ("rust-lld","gcc-ld/ld.lld"):
+                  need("/toolchain/lib/rustlib/"+TRIPLE+"/bin/"+suffix in records)
+              need(any(n.endswith(".rlib") and "/libstd-" in n for n in records if n.startswith("/toolchain/")))
+
+          def measured_jansson(name,p):
+              # Only the single Noble linker edge observed in run 49159726830.
+              need(name == "/usr/bin/x86_64-linux-gnu-ld" and p == P(name+".bfd"))
+              need(P(name).resolve(strict=True)==p and records[name][1].startswith("apt:binutils-x86-64-linux-gnu:amd64="))
+              link = M/"libjansson.so.4"
+              real = M/"libjansson.so.4.14.0"
+              need(str(link) not in records and str(real) not in records)
+              need(M.resolve(strict=True)==M and M.stat().st_uid==0 and not M.stat().st_mode & 0o022)
+              need(link.is_symlink() and link.lstat().st_uid==0 and os.readlink(link)==real.name)
+              st = real.lstat()
+              need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode & 0o6022 and 0<st.st_size<=1024**2)
+              need(real.resolve(strict=True)==real and link.resolve(strict=True)==real)
+              pkg = "libjansson4:amd64"
+              need(invoke("dpkg-query","-W","-f=${db:Status-Abbrev}|${Architecture}|${Version}",pkg) ==
+                   "ii |amd64|2.14-2build2")
+              for item in (link,real):
+                  need(invoke("dpkg-query","-S",item)==pkg+": "+str(item))
+              rows = invoke("dpkg-query","--control-show",pkg,"md5sums").splitlines()
+              md, = [s.split("  ",1)[0] for s in rows if s.endswith("  "+str(real.relative_to("/")))]
+              data = real.read_bytes()
+              need(len(data)==st.st_size and re.fullmatch("[a-f0-9]{32}",md))
+              need(hashlib.md5(data,usedforsecurity=False).hexdigest()==md)
+              add(str(link),real,"apt:libjansson4:amd64=2.14-2build2")
+              need(records[str(link)][-1]==hashlib.sha256(data).hexdigest())
+
+          def closure():
+              global stage
+              stage = "elf"
+              jansson = str(M/"libjansson.so.4")
+              confirmed = False
+              remaining = list(members)
+              seen = set()
+              while remaining:
+                  name = remaining.pop()
+                  p = members[name]
+                  if p in seen:
+                      continue
+                  seen.add(p)
+                  elf_step("unavailable",name)
+                  with p.open("rb") as f:
+                      magic = f.read(20)
+                  if not magic.startswith(b"\x7fELF"):
+                      continue
+                  elf_step("arch",name)
+                  need(magic[4:6] == b"\x02\x01" and magic[18:] == b">\x00")
+                  elf_step("unavailable",name)
+                  details = invoke("/usr/bin/readelf","-Wd",p)
+                  elf_step("SONAME",name)
+                  names = re.findall(r"\(SONAME\).*?\[([^]]+)\]",details)
+                  if name == jansson:
+                      need(names == ["libjansson.so.4"] and details.count("(SONAME)")==1)
+                      need(all(tag not in details for tag in ("(RPATH)","(RUNPATH)","(FILTER)","(AUXILIARY)")))
+                  if names and name.startswith(str(M)+"/") and ".so." in name:
+                      elf_step("SONAME",name,names[0])
+                      need(names == [P(name).name])
+                  elf_step("DT_NEEDED",name)
+                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",details)
+                  need(len(libs) == details.count("(NEEDED)"))
+                  if name == jansson:
+                      elf_step("DT_NEEDED",name,next((s for s in libs if s!="libc.so.6"),""))
+                      need(libs==["libc.so.6"] and records[str(M/"libc.so.6")][1].startswith("apt:libc6:amd64="))
+                      confirmed = True
+                  for so in libs:
+                      elf_step("DT_NEEDED",name,so)
+                      need(re.fullmatch(r"lib[A-Za-z0-9_+.-]+\.so(?:\.[\w.-]+)?|ld-linux-x86-64\.so\.2",so))
+                      if so == "libjansson.so.4":
+                          elf_step("package",name,so)
+                          measured_jansson(name,p)
+                          remaining.append(jansson)
+                          continue
+                      if "/toolchain/lib/"+so in records or "/toolchain/lib/rustlib/"+TRIPLE+"/lib/"+so in records:
+                          continue
+                      lib = M/so
+                      if str(lib) not in records:
+                          elf_step("package",name,so)
+                          try:
+                              system(lib)
+                          except OSError:
+                              elf_step("unavailable",name,so)
+                              raise
+                          remaining.append(str(lib))
+              elf_step("package","x86_64-linux-gnu-ld","libjansson.so.4")
+              need(confirmed)
+              print("Verified linker edge libjansson4:amd64=2.14-2build2 SHA256",records[jansson][-1],flush=True)
+
+          def cap(size):
+              def bound():
+                  resource.setrlimit(resource.RLIMIT_FSIZE,(size,size))
+              return bound
+
+          def docker(tmp,*args,seconds=6,limit=8192):
+              env = {"PATH":"/usr/bin:/bin","HOME":str(tmp/"home"),"LANG":"C"}
+              with tempfile.TemporaryFile(dir=tmp) as out, tempfile.TemporaryFile(dir=tmp) as err:
+                  r = subprocess.run(["docker",*args],stdin=subprocess.DEVNULL,cwd=tmp,env=env,stdout=out,stderr=err,
+                                     timeout=seconds,preexec_fn=cap(limit))
+                  out.seek(0)
+                  err.seek(0)
+                  r.stdout,r.stderr = out.read(limit+1),err.read(limit+1)
+                  need(len(r.stdout)<limit and len(r.stderr)<limit)
+                  return r
+
+          FN_HOST
+      - name: Networkless read-only execution and verified cleanup
+        run: |
+          set -euo pipefail
+          : <<'FN_THIN'
+          def thin(b,binary,pin,payload,entry):
+              global stage
+              need(not members and not records)
+              python()
+              linker()
+              toolchain(b.TOOL)
+              closure()
+              stage = "inventory"
+              # Require the previously validated exact Noble host as provenance. Do
+              # not ship build tools, Rust or package caches in the test container.
+              rows = [records[k] for k in sorted(records)]
+              need(len(rows)==660 and hashlib.sha256(encode(rows)).hexdigest()==
+                   "5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
+              def selected(name):
+                  return (name in ("/usr/bin/python3.12","/lib64/ld-linux-x86-64.so.2")
+                      or name.startswith("/usr/lib/python3.12/")
+                      or (P(name).parent==M and ".so." in P(name).name))
+              plan = [(k,origin) for k,origin,*_ in rows if selected(k)]
+              for k in list(records):
+                  if not selected(k):
+                      del records[k],members[k]
+              need(300<len(plan)<660 and all(v.startswith("apt:") for _,v in plan))
+              need("/usr/bin/python3.12" in members and "/lib64/ld-linux-x86-64.so.2" in members)
+              need(records["/usr/lib/x86_64-linux-gnu/libjansson.so.4"][-1]==
+                  "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26")
+              for name,body in (("gdproj1.py",payload),("check.py",entry)):
+                  with (b.S/name).open("xb") as f:
+                      f.write(body)
+              for name,source,origin,value in (
+                  ("/check.py",b.S/"check.py","guard",hashlib.sha256(entry).hexdigest()),
+                  ("/gdproj1.py",b.S/"gdproj1.py","probe",hashlib.sha256(payload).hexdigest()),
+                  ("/scripts/verify_gemini_batch_046.py",b.R/"scripts/verify_gemini_batch_046.py","fixture",
+                   "af7f55104bbf5cf870116bd79a7ac66470c0e7bb466a8df57d45ec881e48d8ad"),
+                  ("/usr/bin/headroom",binary,"cli",pin)):
+                  need(name not in records and digest(source)==value)
+                  add(name,source,origin,origin=="cli")
+                  need(records[name][-1]==value)
+                  plan.append((name,origin))
+              stage = "runtime-elf"
+              for key,p in members.items():
+                  with p.open("rb") as f:
+                      magic = f.read(20)
+                  if not magic.startswith(b"\x7fELF"):
+                      continue
+                  need(magic[4:6]==b"\x02\x01" and magic[18:]==b">\x00")
+                  detail = invoke("/usr/bin/readelf","-Wd",p)
+                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",detail)
+                  need(len(libs)==detail.count("(NEEDED)"))
+                  need(all(P(lib).name==lib and str(M/lib) in members for lib in libs))
+              return sorted(plan)
+
+          def create(tmp,plan,selector):
+              global stage
+              stage = "tar"
+              rows = [records[n] for n in sorted(records)]
+              host = [row for row in rows if row[1].startswith(("apt:","rust:"))]
+              def exact(candidate):
+                  return [(r[0],r[1]) for r in candidate]==plan
+              denied = ["/unauthorized.py","excluded",0o444,1,"0"*64]
+              need(300<len(host)<660 and len(rows)==len(host)+4 and exact(rows))
+              need(not exact(sorted(rows+[denied])) and not exact(rows+[rows[-1]]))
+              need(not exact(sorted([denied]+rows[1:])) and "/inventory.json" not in records)
+              manifest = tmp/"inventory.json"
+              with manifest.open("xb") as f:
+                  f.write(encode(rows))
+              print("host-root",len(host),hashlib.sha256(encode(host)).hexdigest(),
+                    "manifest",len(rows),digest(manifest),flush=True)
+              add("/inventory.json",manifest,"inventory")
+              items = []
+              dirs = {str(d) for name in records for d in P(name).parents if str(d) != "/"}
+              need(not dirs.intersection(records) and not dirs.intersection({"/lib","/bin"}))
+              need(len(records)==len(rows)+1 and set(records)==set(members))
+              for name in sorted(dirs | records.keys() | {"/lib","/bin"}):
+                  info = tarfile.TarInfo(name[1:])
+                  if name in ("/lib","/bin"):
+                      info.type,info.linkname,info.mode = tarfile.SYMTYPE,"usr"+name,0o777
+                  elif name in dirs:
+                      info.type,info.mode = tarfile.DIRTYPE,0o555
+                  else:
+                      info.mode,info.size = records[name][2:4]
+                  items.append((name,info))
+              fmt = tarfile.GNU_FORMAT
+              count = 1024 + sum(len(t.tobuf(format=fmt))+512*((t.size+511)//512) for _,t in items)
+              count = ((count+10239)//10240)*10240
+              need(count <= 512*1024**2 and len(items) <= 1500)
+              drv = docker(tmp,"info","--format","{{.DockerRootDir}}",seconds=15)
+              need(drv.returncode==0 and not drv.stderr and drv.stdout.strip()==b"/var/lib/docker")
+              need(P("/var/lib/docker").stat().st_dev == tmp.stat().st_dev)
+              need(shutil.disk_usage(tmp).free >= 3*count+G)
+              stage = "import"
+              print("image-bytes",count,flush=True)
+              with (tempfile.TemporaryFile(dir=tmp) as out, tempfile.TemporaryFile(dir=tmp) as err,
+                    subprocess.Popen(["docker","image","import","--change","LABEL "+selector,"-"],stdin=subprocess.PIPE,stdout=out,
+                                     stderr=err,cwd=tmp,preexec_fn=cap(8192)) as proc):
+                  try:
+                      with tarfile.open(mode="w|",fileobj=proc.stdin,format=fmt) as archive:
+                          for name,info in items:
+                              if info.isfile():
+                                  raw = members[name].read_bytes()
+                                  need(len(raw) == info.size and hashlib.sha256(raw).hexdigest() == records[name][-1])
+                                  archive.addfile(info,io.BytesIO(raw))
+                              else:
+                                  archive.addfile(info)
+                      proc.stdin.close()
+                      need(proc.wait(timeout=120) == 0)
+                      out.seek(0)
+                      err.seek(0)
+                      image = out.read(8193).decode().strip()
+                      need(not err.read(1) and out.tell()<8192)
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+              need(re.fullmatch("sha256:[a-f0-9]{64}",image))
+              print("scratch-image",image,flush=True)
+              return image,digest(manifest)
+
+          def session(tmp,plan,core,deadline,protect):
+              global stage
+              import time, uuid, subprocess as sp
+              nonce = "gdp1-"+uuid.uuid4().hex
+              selector = "gdp1="+nonce
+              labels = {"gdp1":nonce}
+              image = cid = None
+              importing = creating = False
+              until = None
+              class Transient(Exception):
+                  pass
+              def request(*args,seconds=10,limit=8192):
+                  if until is not None:
+                      seconds = min(seconds,until-time.monotonic())
+                      need(seconds>.05)
+                  return docker(tmp,*args,seconds=seconds,limit=limit)
+              def control(*args,seconds=10,limit=8192):
+                  result = request(*args,seconds=seconds,limit=limit)
+                  if result.returncode:
+                      raise Transient()
+                  need(not result.stderr)
+                  return result.stdout
+              def exact(kind,key):
+                  need(kind in ("container","image"))
+                  need(re.fullmatch(("sha256:" if kind=="image" else "")+"[0-9a-f]{64}",key))
+                  return key
+              def one(kind,query):
+                  raw = control(kind,"ls","-aq","--no-trunc","--filter",query,seconds=5)
+                  ids = raw.decode("ascii").splitlines()
+                  need(len(ids)<=1)
+                  return exact(kind,ids[0]) if ids else None
+              def locate(kind):
+                  return one(kind,"label="+selector)
+              def by_name():
+                  return one("container","name=^/"+nonce+"$")
+              def details(kind,key,*fields):
+                  fmt = "\n".join("{{json ."+field+"}}" for field in fields)
+                  raw = control(kind,"inspect","--format",fmt,exact(kind,key),seconds=6)
+                  items = [json.loads(x) for x in raw.splitlines()]
+                  need(len(items)==len(fields))
+                  return items
+              def inspect(*fields):
+                  return details("container",cid,*fields)
+              def owned_image(key):
+                  # An imported image is untagged and has exactly the newly chosen nonce.
+                  i,j,t,d = details("image",key,"Id","Config.Labels","RepoTags","RepoDigests")
+                  need((i,j)==(key,labels) and t in (None,[]) and d in (None,[]))
+              def owned_container(key):
+                  need(image and details("container",key,"Id","Name","Image","Config.Labels")==
+                       [key,"/"+nonce,image,labels])
+              def absent_image(key):
+                  # Docker has no image-ls ID filter. Only exact not-found is absence.
+                  result = request("image","inspect","--format","{{json .Id}}",exact("image",key),seconds=5)
+                  if result.returncode==0:
+                      need(not result.stderr and json.loads(result.stdout)==key)
+                      return False
+                  if (result.returncode==1 and result.stdout.strip() in (b"",b"[]") and
+                      re.fullmatch(rb"(?:Error response from daemon: |Error: )No such (?:image|object): "+
+                                   re.escape(key.encode()),result.stderr.strip())):
+                      return True
+                  raise Transient()
+              def purge():
+                  nonlocal until,cid,image
+                  if not importing:
+                      return
+                  start_cleanup = time.monotonic()
+                  until = min(start_cleanup+100,deadline+100)
+                  pending = image is None or (creating and cid is None)
+                  settled = start_cleanup+(30 if pending else 0)
+                  quiet = 0
+                  for _ in range(80):
+                      need(time.monotonic()<until)
+                      try:
+                          found = locate("container")
+                          if by_name()!=found:
+                              raise Transient()
+                          if found:
+                              need(creating and (cid is None or cid==found))
+                              owned_container(found)
+                              cid = found
+                              control("container","rm","--force",cid,seconds=10)
+                              quiet = 0
+                          elif cid and one("container","id="+cid) is not None:
+                              raise Transient()
+                          elif creating and cid is None and time.monotonic()<settled:
+                              # Do not discard the image while an interrupted create may complete.
+                              quiet = 0
+                          else:
+                              found = locate("image")
+                              if found:
+                                  need(image is None or image==found)
+                                  owned_image(found)
+                                  image = found
+                                  control("image","rm",image,seconds=15)
+                                  quiet = 0
+                              elif image and not absent_image(image):
+                                  raise Transient()
+                              elif time.monotonic()>=settled:
+                                  quiet += 1
+                                  if quiet==3:
+                                      return
+                      except (OSError,sp.TimeoutExpired,Transient):
+                          quiet = 0
+                      time.sleep(min(1,max(0,until-time.monotonic())))
+                  raise ValueError()
+              try:
+                  stage = "import"
+                  need(control("info","--format","{{.DockerRootDir}}").strip()==b"/var/lib/docker")
+                  need(P("/var/lib/docker").stat().st_dev==tmp.stat().st_dev)
+                  need(locate("image") is None and locate("container") is None and by_name() is None)
+                  importing = True
+                  image,seal = create(tmp,plan,selector)
+                  need(locate("image")==exact("image",image))
+                  owned_image(image)
+                  stage = "budget"
+                  need(tmp.resolve(strict=True)==tmp and time.monotonic()+155 < deadline)
+                  argv = ["/usr/bin/python3.12","-IBS","/check.py",seal,core]
+                  variables = ["PATH=/usr/bin:/bin","HOME=/tmp","LANG=C.UTF-8",
+                               "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+                  opts = "rw,noexec,nodev,nosuid,size=268435456,mode=1777"
+                  stage = "create"
+                  creating = True
+                  created = control("container","create","--name",nonce,"--label",selector,"--network=none","--pull=never","--read-only",
+                      "--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                      "--pids-limit=256","--cpus=3","--ipc=none","--memory=2g","--memory-swap=2g","--workdir=/tmp",
+                      "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables),image,*argv,seconds=20)
+                  stage = "identity"
+                  cid = exact("container",created.strip().decode("ascii"))
+                  need(locate("container")==cid and by_name()==cid)
+                  owned_container(cid)
+                  stage = "restrictions"
+                  fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                            "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                            "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                            "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                            "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                            "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                            "HostConfig.DeviceRequests","Mounts")
+                  got = inspect(*fields)
+                  expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                              True,False,256,2*G,2*G,3000000000,"none",False,["ALL"],["no-new-privileges"],
+                              "none",{"/tmp":opts}]
+                  need(len(got)==30 and encode(got[:22])==encode(expected))
+                  need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+                  stage = "start"
+                  result = docker(tmp,"container","start","-a",cid,seconds=135,limit=8192)
+                  code = result.returncode
+                  stage = "state"
+                  state,oom,exitcode = inspect("State.Status","State.OOMKilled","State.ExitCode")
+                  need(type(oom) is bool and type(exitcode) is int and state=="exited" and not oom and code==exitcode)
+                  need(time.monotonic()<deadline)
+              finally:
+                  protect()
+                  checkpoint = stage
+                  stage = "transport-cleanup"
+                  purge()
+                  stage = checkpoint
+              stage = "output"
+              need(code==0 and not result.stderr and len(result.stdout)<512)
+              return seal,result.stdout
+
+          FN_THIN
+      - name: Require one projected-reference receipt after verified teardown
         timeout-minutes: 34
         run: |
           set -euo pipefail
@@ -1515,18 +1574,19 @@ jobs:
           report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
             /usr/bin/timeout -k 70s 1850s /usr/bin/python3.12 -IBS - \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$setup" "$TEST_RUST" 2>/dev/null <<'FN_CONTROLLER'
-          import hashlib, re, sys, subprocess as sp
+          import contextlib, hashlib, io, re, sys, subprocess as sp, time
           from types import ModuleType
           from pathlib import Path
 
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH1": "0ff7f91ac52df3119b3b2071283140a6403f88371310c2a98c3a4508519fde35",
               "FN_GRAPH": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3",
-              "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_BUILD": "30ddb2c8c462bea11c15a18aff74cf82bb537331e0a6e7ebf3f05411d8d9e679",
-              "FN_SMOKE": "6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832",
-              "FN_REGRESS": "bd0cfbab1e3661c46e0843f6b2356bdbcb0fe1b70e703219be35b69b8d054dc6"
+              "FN_OWNER": "e7e7094afdd29072dc898d2e0b6a78d08dae8d6bfd2249d6837bb5d519036ed4",
+              "FN_BUILD": "0ab5a4f07d1c76c22e1ade754a34b63332dad881e2a83a839b37fa8e95ef7927",
+              "FN_PROJECTION": "fe2b614ab782a945d3b2532095b52003ab7a3d73a0869908e38aed3a2917f0c4",
+              "FN_ENTRY": "0d18aecf0aac4b607a0653705e489e4817404d263cd47f79190dbaf37d050934",
+              "FN_HOST": "79615e18222fb2e4a900b925a945d32ca9e5fc47307c31809d3bd1a0ab6a55e7",
+              "FN_THIN": "59a2a35be3c9207caeeacf937b375d017857957f2e3f2aaea11397d272f129f6"
           }
           stage = "preflight"
           driver = owner = None
@@ -1557,26 +1617,48 @@ jobs:
               exec(compile(raw,name,"exec"),m.__dict__)
               return m
 
-          def work(roots,transport,end):
+          def work(roots,transport,end,protect):
               global stage,driver
               stage = "sources"
               roots.both()
               build = driver = module("FN_BUILD",data["FN_BUILD"])
               need(build.W==Path.cwd() and build.S==owner.S and build.D==owner.D)
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
-              need(transport is None and rust in build.REVS)
+              need(transport is None and rust=="1.100.1" and rust in build.REVS)
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
-              joined = data["FN_PATCH1"]
-              need(hashlib.sha256(joined).hexdigest()=="0ff7f91ac52df3119b3b2071283140a6403f88371310c2a98c3a4508519fde35")
-              receipt = build.build(roots,joined,data["FN_GRAPH"],commit,runid,rust,Path(setup))
+              receipt = build.build(roots,data["FN_GRAPH"],commit,runid,rust,Path(setup))
               roots.both()
-              need(350<len(receipt)<1024 and re.fullmatch(r"gd1:[a-f0-9:.]+",receipt))
-              driver = module("FN_REGRESS",data["FN_REGRESS"])
-              suite = driver.regress(build,roots,commit,runid,receipt,end,rust,data["FN_SMOKE"])
-              need(350<len(suite)<1024 and re.fullmatch(r"gdreg1:[0-9a-f:.]+",suite))
-              return receipt+" "+suite
+              need(350<len(receipt)<1024 and re.fullmatch(r"gpb1:[a-f0-9:.]+",receipt))
+              binary = build.R/"target/debug/headroom"
+              pin = receipt.rsplit(":",1)[1]
+              need(build.digest(binary)==pin and re.fullmatch("[0-9a-f]{64}",pin))
+              historical = "155de715687b86718afda9748ccdb22cece0e051f949b7cbea6adbcb6d99eafe"
+              fixture = "af7f55104bbf5cf870116bd79a7ac66470c0e7bb466a8df57d45ec881e48d8ad"
+              projected = "da2547e6201532bdf002455768478a7887f1ecedfbf20326e522694c7f7c0f6f"
+              need(time.monotonic()+255<end)
+              runtime = driver = module("FN_HOST",data["FN_HOST"])
+              need(hashlib.sha256(data["FN_THIN"]).hexdigest()==PINS["FN_THIN"])
+              exec(compile(data["FN_THIN"],"FN_THIN","exec"),runtime.__dict__)
+              plan = runtime.thin(build,binary,pin,data["FN_PROJECTION"],data["FN_ENTRY"])
+              roots.both()
+              seal,raw = runtime.session(build.S,plan,pin,end,protect)
+              need(runtime.digest(build.S/"inventory.json")==seal)
+              need(re.fullmatch(rb"gdproj1:[a-f0-9:]{250,380}\n",raw))
+              result = raw.decode("ascii").removesuffix("\n")
+              parts = result.split(":")
+              need(parts[:-1]==["gdproj1",pin,fixture,projected,"13","11","13","12","26","0"])
+              need(re.fullmatch(r"[0-9a-f]{64}",parts[-1]))
+              runtime.stage = "post"
+              build.source(built=True)
+              build.checked(commit)
+              roots.both()
+              need(build.digest(binary)==pin)
+              manifest = ":".join(("projected-reference",runid,commit,build.TREE,PINS["FN_PROJECTION"],seal,
+                  str(len(plan)),historical,str(int(pin==historical)),hashlib.sha256(raw).hexdigest()))
+              need(len(manifest)<512 and re.fullmatch("projected-reference:[0-9a-f:]+",manifest))
+              return receipt+" "+manifest+" "+result
 
           try:
               _,commit,runid,setup,rust = sys.argv
@@ -1585,25 +1667,27 @@ jobs:
               data = payloads()
               owner = module("FN_OWNER",data["FN_OWNER"])
               owner.cleanup_error = None
-              report = owner.guarded("calibrate",None,work)
+              with contextlib.redirect_stdout(io.StringIO()) as logs:
+                  report = owner.guarded("calibrate",None,work)
+              need(len(logs.getvalue())<16384)
           except BaseException as error:
               label = getattr(owner,"cleanup_error",None) or getattr(driver,"stage",stage)
-              if label not in ("preflight","sources","setup","published","patch","rustup","compiler","locked-graph",
-                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
-                               "create","transport","post","transport-cleanup","local-cleanup",
-                               "snapshot","wrap","imports","history","workspace","names"):
+              if label not in ("preflight","sources","setup","published","rustup","compiler","locked-graph",
+                               "normal-build","receipt","image","identity","inventory","runtime-elf","budget","tar",
+                               "create","restrictions","start","state","post","transport-cleanup","local-cleanup",
+                               "python-packages","linker","rust-sysroot","elf","output","import"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("GD1 stop:"+label+":"+kind)
+              print("GP1 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^GD1\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^GP1\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'GD1 guard failed'
+              echo 'GP1 guard failed'
             fi
             exit 2
           fi
@@ -1611,5 +1695,5 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^gd1:[a-f0-9:.]+\ gdreg1:[a-f0-9:.]+$ ]] || exit 2
+          [[ "$report" =~ ^gpb1:[a-f0-9:.]+\ projected-reference:[a-f0-9:]+\ gdproj1:[a-f0-9:]+$ ]] || exit 2
           printf '%s\n' "$report"
