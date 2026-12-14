@@ -46,6 +46,34 @@ callback = LocalCompression(client=client)
 # Register callback using your application's normal LiteLLM configuration.
 ```
 
+## Optional Python decoder preview
+
+Use Python 3.11+ and keep the local modules together in a trusted directory.
+This opt-in path runs in memory without a proxy, CLI or installed SDK. Use
+only trusted local data in Headroom's v0.46.0 CSV-schema format.
+
+```python
+from headroom_native import expand_compacted, is_compacted
+
+text = "[1]{id:int}\n7\n"
+rows = expand_compacted(text) if is_compacted(text) else None
+assert rows == [{"id": 7}]
+```
+
+A header match is not validation. Keep the input if decoding returns
+`None`: partial tables, removal markers, ambiguous legacy forms and
+over-budget renders are refused. This is not a general CSV or JSON reader.
+
+Detection accepts at most 64 MiB of UTF-8. Expansion accepts at most 4 MiB
+including a JSON-string wrapper, 16,384 total table rows, 131,072 layout
+and value units, 4 MiB of charged UTF-8 and 32 MiB of projected materialization.
+Nested tables share those limits. These conservative limits are stricter
+than upstream and do not guarantee process memory usage.
+
+Local result classes are distinct from `headroom` classes. This preview
+does not replace the identity-preserving SDK bridge or implement the full
+SDK. Run `python3 -IBS verify_native.py` from this directory to check it.
+
 ## Explicit native expansion (Linux, Python 3.11+)
 
 Use the **normal workspace CLI** from a trusted installation. The standalone
