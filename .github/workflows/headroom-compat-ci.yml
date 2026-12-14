@@ -1,4 +1,4 @@
-name: Headroom bounded Python SDK preview
+name: Headroom offline-gate calibration v0.46.0
 
 on:
   push:
@@ -9,14 +9,14 @@ permissions:
 
 concurrency:
   group: headroom-compat-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  ss3:
-    name: SS3 / CPython 3.12 / 14 tests and two isolated import orders
+  ca046:
+    name: Rebuild and seal offline inputs only
     if: >-
-      github.event.before == '69317e989dbe292ef354d53d543497840d810ae1' &&
-      github.event.head_commit.message == 'ci: verify bounded SDK preview a8f71785 f0ccef54 69317e98 d31195d3'
+      github.event.before == '2e9e5b5706eb7df76307788ddd372642a96fe144' &&
+      github.event.head_commit.message == 'ci: calibrate offline seed a8f71785 2e9e5b57 b42fad5e'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -25,12 +25,12 @@ jobs:
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
     steps:
-      - name: Require the exact one-shot job shape
+      - name: Require exact trial shape
         run: |
           set -euo pipefail
           test "$APPROVED_SHAPE" = true
@@ -44,6 +44,8 @@ jobs:
           test "$RUNNER_ARCH" = X64
           test "$ImageOS" = ubuntu24
           test "$ImageVersion" = 20261129.29.1
+          test "$RUNNER_TEMP" = /home/runner/work/_temp
+          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test "$(realpath -e /usr/bin/python3.12)" = /usr/bin/python3.12
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,1466 +53,886 @@ jobs:
           persist-credentials: false
           set-safe-directory: false
           fetch-depth: 2
-          ref: ${{ github.sha }}
-      - name: Require exactly one workflow-only child; preserve the public product
+          ref: b42fad5e1dec89893bc30220c2f5465caa983c73
+      - name: Calibrate the candidate, locked reference and seed without running either product
+        timeout-minutes: 47
+        env:
+          CA_BUILD: |
+            import contextlib, hashlib, io, json, os, re, resource, shutil, signal, stat, subprocess as sp
+            import sys, tempfile, time
+            from pathlib import Path as P
+            from types import ModuleType
+
+            W = P("/home/runner/work/headroom/headroom")
+            T = P("/home/runner/work/_temp")
+            S,D,C,I,H,O = (T/n for n in ("phase-a","dense-work","strict-core","strict-inputs","headroom-ci","strict-core.jsonl"))
+            B,J = W/"target",T/"strict-sse.jsonl"
+            TOOL = S/"rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu"
+            BIN = TOOL/"bin"
+            SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
+            FLAGS = os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW
+            stage = "identity"
+            diag = ""
+            class Deadline(BaseException):
+                pass
+
+            def need(ok):
+                if not ok:
+                    raise ValueError()
+
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
+
+            def sha(p):
+                need(p.resolve(strict=True)==p and p.is_file())
+                with p.open("rb") as f:
+                    return hashlib.file_digest(f,"sha256").hexdigest()
+
+            def stamp(st,folder=True):
+                need(st.st_uid==os.getuid() and (stat.S_ISDIR(st.st_mode) if folder else
+                     stat.S_ISREG(st.st_mode) and st.st_nlink==1))
+                return st.st_dev,st.st_ino
+
+            class Owner:
+                def __init__(self):
+                    self.held,self.writer = {},None
+                    self.fds = {p:os.open(p,FLAGS|os.O_DIRECTORY) for p in (W,T)}
+                    need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0)
+                    self.check()
+
+                def check(self):
+                    for p,fd in self.fds.items():
+                        need(p.resolve(strict=True)==p and stamp(p.lstat())==stamp(os.fstat(fd)))
+                    for p,(fd,mode,d) in self.held.items():
+                        parent = self.fds[p.parent]
+                        st = os.stat(p.name,dir_fd=parent,follow_symlinks=False)
+                        need(stamp(st,d)==stamp(os.fstat(fd),d) and st.st_dev==os.fstat(parent).st_dev)
+                        need(p.resolve(strict=True)==p and stat.S_IMODE(st.st_mode)==mode)
+
+                def acquire(self,p):
+                    self.check()
+                    need(p in (S,D,C,I,H,B,O,J,X) and p not in self.held)
+                    d,fd = p not in (O,J),self.fds[p.parent]
+                    mode = 0o755 if p==I else 0o700 if d else 0o600
+                    prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                    try:
+                        if d:
+                            os.mkdir(p.name,mode,dir_fd=fd)
+                            child = os.open(p.name,FLAGS|os.O_DIRECTORY,dir_fd=fd)
+                        else:
+                            child = os.open(p.name,FLAGS|os.O_CREAT|os.O_EXCL|os.O_RDWR,mode,dir_fd=fd)
+                        self.held[p] = (child,mode,d)
+                        self.check()
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+
+                def settle(self):
+                    p = self.writer
+                    if p is None:
+                        return
+                    if p.poll() is None:
+                        need(os.getpgid(p.pid)==p.pid)
+                        try:
+                            os.killpg(p.pid,signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        p.wait(timeout=3)
+                    for _ in range(40):
+                        try:
+                            os.killpg(p.pid,0)
+                        except ProcessLookupError:
+                            self.writer = None
+                            return
+                        time.sleep(.05)
+                    raise ValueError()
+
+                def execute(self,args,cwd=W,env=None,timeout=30,collect=False,stream=None):
+                    self.check()
+                    need(not self.writer and not (stream and collect))
+                    if stream and stream!=Q:
+                        need(stream in (O,J))
+                        self.acquire(stream)
+                    with (Q.open("xb") if stream==Q else os.fdopen(os.dup(self.held[stream][0]),"wb")
+                          if stream else tempfile.TemporaryFile(dir=S)) as out:
+                        prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
+                        try:
+                            self.writer = sp.Popen(args,cwd=cwd,env=PLAIN if env is None else env,start_new_session=True,
+                                preexec_fn=lambda:signal.pthread_sigmask(signal.SIG_SETMASK,prior),
+                                stdin=sp.DEVNULL,stdout=out if stream or collect else sp.DEVNULL,stderr=sp.DEVNULL)
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK,prior)
+                        rc = self.writer.wait(timeout=timeout)
+                        self.settle()
+                        self.check()
+                        need(rc==0)
+                        if stream:
+                            need(0<out.tell()<16<<20)
+                        elif collect:
+                            need(out.tell()<1<<20)
+                            out.seek(0)
+                            return out.read()
+
+                def erase(self):
+                    self.settle()
+                    self.check()
+                    for p in reversed(tuple(self.held)):
+                        self.check()
+                        fd,_,directory = self.held.pop(p)
+                        parent = self.fds[p.parent]
+                        if directory:
+                            shutil.rmtree(p.name,dir_fd=parent)
+                        else:
+                            os.unlink(p.name,dir_fd=parent)
+                        try:
+                            os.stat(p.name,dir_fd=parent,follow_symlinks=False)
+                        except FileNotFoundError:
+                            need(os.fstat(fd).st_nlink==0)
+                        else:
+                            raise ValueError()
+                        os.close(fd)
+                    self.check()
+                    for fd in self.fds.values():
+                        os.close(fd)
+
+            X = T/("metering."+os.urandom(4).hex())
+            Q = S/"oracle.jsonl"
+
+            def guard(perform):
+                global stage
+                end = time.monotonic()+2450
+                until,cleaning,interrupted,owner = end,False,False,None
+                def alarm(sig,_):
+                    nonlocal interrupted
+                    if sig==signal.SIGALRM:
+                        if time.monotonic()<until:
+                            signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                            return
+                        raise Deadline()
+                    interrupted = True
+                    if not cleaning:
+                        raise KeyboardInterrupt()
+                for sig in SIGS:
+                    signal.signal(sig,alarm)
+                signal.setitimer(signal.ITIMER_REAL,2450)
+                try:
+                    owner = Owner()
+                    for p in (S,D,C,I,H,B,O,J,X):
+                        need(not os.path.lexists(p))
+                    for p in (S,D,C,H):
+                        owner.acquire(p)
+                    def protect():
+                        nonlocal until,cleaning
+                        cleaning = True
+                        until = min(end+105,time.monotonic()+105)
+                        signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                    result = perform(owner,end,protect)
+                    need(time.monotonic()<until and not interrupted)
+                finally:
+                    before,stage = stage,"cleanup"
+                    cleaning = True
+                    until = min(end+180,time.monotonic()+75)
+                    signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                    if owner:
+                        owner.erase()
+                    need(time.monotonic()<until and not interrupted)
+                    signal.setitimer(signal.ITIMER_REAL,0)
+                    cleaning = False
+                    stage = before
+                return result
+
+            PLAIN = {"HOME":str(S/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                     "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+            PARENT = "2e9e5b5706eb7df76307788ddd372642a96fe144"
+            GRAPH_SOURCE = "69317e989dbe292ef354d53d543497840d810ae1"
+            WORKING = "b42fad5e1dec89893bc30220c2f5465caa983c73"
+            TREE = "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
+            OLD = "7c4cc47968be0899e09c9b29914c6e859592b80b"
+            LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
+            RUST = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            COMPILER = BIN/"cargo"
+            GRAPH = S/"graph"
+            WF = ".github/workflows/headroom-compat-ci.yml"
+            CI = {
+                "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
+                "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+                "verify_icu046_git.py":"98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+                "icu046.rs":"078cd803bd3c26bd58bbe5fc68de94ed55e5dcbeec1c582b05d84c47d7db5e91",
+                "icu046.toml":"6884f76ed441dd4c81eb26e528f61e36955522c9230c3263d3261a79bf2216d9",
+                "icu046-git/Cargo.toml":"a5e543b65e4289ff2b35bbce04f87ff4317738782d11a451e52dbec5b0020f2f",
+            }
+            STAGER = "strict_native_046.py"
+            GRAPH_KEY = "verify_dense_cargo_046.py"
+            GRAPH_PIN = "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"
+
+            def clean(repo):
+                for d in [D/"cargo-home",*(q/".cargo" for q in (repo,*repo.parents))]:
+                    for name in ("config","config.toml","credentials","credentials.toml"):
+                        need(not os.path.lexists(d/name))
+                return PLAIN|dict(PATH=str(BIN)+":/usr/bin:/bin",HOME=str(D/"home"),CARGO_HOME=str(D/"cargo-home"),
+                    CARGO_NET_OFFLINE="true",CARGO_INCREMENTAL="0",CARGO_PROFILE_DEV_DEBUG="0",CARGO_PROFILE_TEST_DEBUG="0",
+                    CARGO_TERM_COLOR="never",AWS_EC2_METADATA_DISABLED="true",HEADROOM_OFFLINE="1",HF_HUB_OFFLINE="1")
+
+            def trial_source(owner):
+                global stage
+                stage = "trial"
+                folder = S/"objects"
+                owner.execute(["git","init","--bare","-q",folder],cwd=S)
+                def g(*args):
+                    return owner.execute(["git",*args],cwd=folder,collect=True)
+                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=13",
+                               "https://github.com/sahenjp/headroom.git",trial],cwd=folder,timeout=90)
+                need(g("rev-parse","FETCH_HEAD").strip()==trial.encode())
+                need(g("show","-s","--format=%P",trial).strip()==PARENT.encode())
+                need(g("cat-file","commit",trial).split(b"\n\n",1)[1].rstrip(b"\n")==
+                     b"ci: calibrate offline seed a8f71785 2e9e5b57 b42fad5e")
+                need(g("rev-parse",PARENT+"^{tree}").strip()==b"9035a580f680bb3efa8b33b8fe3414e548f8cfb5")
+                need(g("diff","--name-status","--no-renames",PARENT,trial)==("M\t"+WF+"\n").encode())
+                need(g("ls-tree",trial,"--",WF).startswith(b"100644 blob "))
+                parent = g("cat-file","blob",PARENT+":"+WF)
+                need(len(parent)==75816 and digest(parent)=="07cf91d762ca626b081fdedac50c6b35c5f546be9ea4ccb62b86e602749bb787")
+                need(g("show","-s","--format=%P",PARENT).strip()==GRAPH_SOURCE.encode())
+                need(g("rev-parse",GRAPH_SOURCE+"^{tree}").strip()==b"e314aa15c7ffbfa4ffdee7da068d4be9aa5a440b")
+                need(g("diff","--name-status","--no-renames",GRAPH_SOURCE,PARENT)==("M\t"+WF+"\n").encode())
+                need(g("ls-tree",PARENT,"--",WF).startswith(b"100644 blob "))
+                previous = g("cat-file","blob",GRAPH_SOURCE+":"+WF)
+                need(len(previous)==141475 and digest(previous)=="dff4691b7e9990d5662bd0dcaf2b274a81f9dd8012fea33207d1894756f469a5")
+                _,rest = previous.split(b"\n          : <<'FN_GRAPH'\n")
+                segment,_ = rest.split(b"\n          FN_GRAPH\n")
+                rows = segment.split(b"\n")
+                need(all(not line or line.startswith(b" "*10) for line in rows))
+                graph = b"".join(line[10:]+b"\n" for line in rows)
+                need(digest(graph)==GRAPH_PIN)
+                need(g("rev-parse",trial+":.github/ci").strip()==b"136892bb43676729db2792d4c386b307fcfaeab4")
+                raw = g("cat-file","blob",trial+":"+WF)
+                need(len(raw)<480000)
+                files = {}
+                for name,pin in dict(CI,**{"verify_dense_raw_046.py":"58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c", STAGER:"cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329"}).items():
+                    body = g("cat-file","blob",trial+":.github/ci/"+name)
+                    need(digest(body)==pin)
+                    files[name] = body
+                files[GRAPH_KEY] = graph
+                source = "38fb3874c3e0baad422fd10401561a0c06bcc87d"
+                need(g("rev-parse",trial+"~12").strip()==source.encode())
+                prior = g("cat-file","blob",source+":"+WF)
+                need(len(prior)==479971 and digest(prior)=="6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f")
+                return files,digest(raw),prior.decode()
+
+            def product(owner,build=False,copy=False):
+                def git(*args):
+                    return owner.execute(["git",*args],collect=True)
+                need(git("show","-s","--format=%H %T %P","HEAD").split()==
+                     [WORKING.encode(),TREE.encode(),b"f0ccef54892f21edef1a14d214beeee989215e2f"])
+                need(git("show","-s","--format=%T","HEAD^").strip()==b"f7b420d76f7b71aa11fcb123e846e708506c7110")
+                need(not os.path.lexists(W/".github") and not git("status","--porcelain","-uno"))
+                need(not git("ls-files","--others","-z","--",".",":(exclude)target"))
+                if not build:
+                    need(not os.path.lexists(B))
+                data = git("ls-tree","-rz","HEAD")
+                rows = data.removesuffix(b"\0").split(b"\0")
+                need(len(rows)==307 and data.endswith(b"\0"))
+                proof = []
+                for row in rows:
+                    item,key = row.split(b"\t",1)
+                    mode,kind,oid = item.split()
+                    rel = key.decode("ascii")
+                    p = W/rel
+                    need(kind==b"blob" and mode in (b"100644",b"100755") and p.resolve(strict=True)==p)
+                    st = p.stat()
+                    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o6022)
+                    need(bool(st.st_mode&0o111)==(mode==b"100755"))
+                    raw = p.read_bytes()
+                    need(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest().encode()==oid)
+                    if rel.startswith(("adapters/python-compat/","scripts/")):
+                        proof.append((rel,f"{mode.decode()}\t{oid.decode()}\t{len(raw)}\t{rel}\n"))
+                    dest = GRAPH/rel
+                    if copy:
+                        dest.parent.mkdir(parents=True,exist_ok=True)
+                        need(not os.path.lexists(dest))
+                        shutil.copy(p,dest)
+                    need(dest.resolve(strict=True)==dest and dest.read_bytes()==raw)
+                need(digest(git("diff","--name-only","--no-renames","HEAD^","HEAD"))==
+                     "ab449f0e2ed5e6e8c4473e861e3bf286a5e4c77ecd41038ab6717353a2c7d2f3")
+                need(sha(W/"Cargo.lock")==LOCK and len(proof)==62 and sum((W/rel).stat().st_size for rel,_ in proof)==842666)
+                names = "".join("/port/"+name+"\n" for name,_ in sorted(proof)).encode()
+                need(digest(names)=="9fbe8d9a0d99a56dfcaa706542bd46e5e12634f5698bc205c2ff201d3b305951")
+                need(digest("".join(r for _,r in sorted(proof)).encode())=="bcf7304be44206d1ed14ff06fc9b2964078155c8ff7d753d66b204757331f57f")
+                need(sha(W/"scripts/compat_046.py")=="03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d")
+
+            def prepare(owner,files):
+                global stage
+                stage = "compiler"
+                setup = P(rustup)
+                need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
+                (S/"bootstrap").mkdir(mode=0o700)
+                owner.execute([setup,"toolchain","install","1.100.1","--profile","minimal","--no-self-update"],cwd=S,
+                    env=dict(PATH="/usr/bin:/bin",HOME=str(S/"home"),LANG="C.UTF-8",RUSTUP_HOME=str(S/"rustup"),
+                             CARGO_HOME=str(S/"bootstrap")),timeout=150)
+                for name,pin in (("rustc",RUST),("cargo","3acc79c0c841844675bc53a605922dbfc441e750")):
+                    path = BIN/name
+                    need(path.resolve(strict=True)==path and os.access(path,os.X_OK))
+                    rows = owner.execute([path,"-Vv"],collect=True).decode().splitlines()
+                    need(rows[0].startswith(name+" 1.100.1 (") and "commit-hash: "+pin in rows and
+                         "host: x86_64-unknown-linux-gnu" in rows)
+                stage = "graph"
+                helper = GRAPH/".github/ci"
+                for name in CI:
+                    p = helper/name
+                    p.parent.mkdir(parents=True,exist_ok=True)
+                    with p.open("xb") as f:
+                        f.write(files[name])
+                    need(sha(p)==(GRAPH_PIN if name==GRAPH_KEY else CI[name]))
+                clean(GRAPH)
+                need(not list(D.iterdir()))
+                owner.execute([sys.executable,"-IBS",helper/"verify_dense_cargo_046.py","prepare","1.100.1",D,BIN],
+                              cwd=GRAPH,timeout=840)
+                product(owner)
+
+            def package(owner):
+                global stage,diag
+                stage = "candidate"
+                owner.acquire(B)
+                need(not list(B.iterdir()) and not list(C.iterdir()))
+                def cargo(*args,stream=None):
+                    owner.execute([COMPILER,*args],env=clean(W),timeout=480,stream=stream)
+                    need(sha(W/"Cargo.lock")==LOCK)
+                cargo("build","--locked","--offline","-p","headroom-cli","--bin","headroom","--example","headroom-proxy")
+                cargo("build","--locked","--offline","-p","headroom-core","--lib","--example","verify_046","--example","sdk_046")
+                pair = []
+                for name in ("headroom","examples/headroom-proxy"):
+                    p = B/"debug"/name
+                    st = p.lstat()
+                    need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=256<<20 and st.st_mode&0o111 and not st.st_mode&0o6022)
+                    with p.open("rb") as f:
+                        header = f.read(20)
+                        need(header[:6]==b"\x7fELF\x02\x01" and header[18:]==b">\x00")
+                    raw = sha(p)
+                    dest = H/p.name
+                    need(not os.path.lexists(dest))
+                    shutil.copy(p,dest)
+                    need(raw==sha(dest))
+                    pair.append((str(st.st_size),raw))
+                (_,cli),(_,example) = pair
+                diag = ":".join(v for row in pair for v in row)
+                need(cli!=example and all(re.fullmatch("[0-9a-f]{64}",d) for _,d in pair))
+                with (H/"fingerprint.txt").open("x") as f:
+                    f.write(f"commit={trial}\nsource_tree={TREE}\nrust=1.100.1\ncompiler={RUST}\n"
+                            f"lock_sha256={LOCK}\n{cli}  headroom\n{example}  headroom-proxy\n")
+                stage = "workspace"
+                cargo("test","--locked","--offline","--workspace","--no-run")
+                stage = "strict"
+                cargo("build","--locked","--offline","-p","headroom-core","--lib","--target-dir",C,
+                      "--message-format=json-render-diagnostics",stream=O)
+                cargo("test","--locked","--offline","-p","headroom-proxy","--test","sse_contract_046","--no-run",
+                      "--message-format=json-render-diagnostics",stream=J)
+                product(owner,build=True)
+                need(sha(H/"headroom")==cli and sha(H/"headroom-proxy")==example)
+                return cli
+
+            def witness(owner,raw,cli):
+                global stage,diag
+                stage = "stage"
+                line = ('TREE = "'+OLD+'"').encode()
+                mkdir = b"    out.mkdir(mode=0o755)\n"
+                need(len(raw)==7242 and raw.count(line)==raw.count(mkdir)==1)
+                bound = raw.replace(line,('TREE = "'+TREE+'"').encode())
+                prior_lock = b'LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"'
+                need(bound.count(prior_lock)==1)
+                bound = bound.replace(prior_lock,('LOCK = "'+LOCK+'"').encode())
+                bound = bound.replace(mkdir,b"    acquire_stage_dir(out, mode=0o755)\n")
+                need(len(bound)==7255 and digest(bound)=="b327f164c0759481f42d989b9445ec599118ebf79b48a6825c93a67c207d5705")
+                def acquire_stage_dir(out,*,mode):
+                    need(out==I and mode==0o755 and not owner.writer)
+                    owner.acquire(I)
+                mod = ModuleType("bound_stage")
+                mod.acquire_stage_dir = acquire_stage_dir
+                exec(compile(bound,STAGER,"exec"),mod.__dict__)
+                owner.check()
+                need(mod.TREE==TREE and mod.LOCK==LOCK and not owner.writer and not os.path.lexists(I))
+                with contextlib.redirect_stdout(io.StringIO()) as msg:
+                    mod.stage(T)
+                owner.check()
+                need(I in owner.held)
+                stage = "manifest"
+                prov = I/"provenance.json"
+                meta = json.loads(prov.read_bytes())
+                files = meta["sha256"]
+                need(meta=={"trial":trial,"source_tree":TREE,"rust":"1.100.1","compiler":RUST,"cli_sha256":cli,"sha256":files})
+                def seal(value):
+                    return digest((json.dumps(value,sort_keys=True,indent=2)+"\n").encode())
+                def compact(value):
+                    return digest(json.dumps(value,sort_keys=True,separators=(",",":")).encode())
+                manifest = sha(prov)
+                need(manifest==seal(meta))
+                need(msg.getvalue()==f"strict inputs: {len(files)} manifest: {manifest} candidate core: {files['debug/libheadroom_core.rlib']}\n")
+                abi = {k:v for k,v in files.items() if k.endswith((".rlib",".so"))}
+                keys = ["debug/libheadroom_core.rlib","debug/examples/verify_046","debug/examples/sdk_046","debug/sse_contract_046"]
+                diag += ":"+":".join((manifest,str(len(files)),compact(files),str(len(abi)),compact(abi),*(files[k] for k in keys)))
+                need(files["Cargo.lock"]==LOCK and len(files)==92 and len(abi)==88)
+                need(set(files)==set(abi)|set(keys)|{"Cargo.lock"} and keys[0] in abi)
+                need(len(set(files[k] for k in keys))==4 and all(re.fullmatch("[0-9a-f]{64}",v) for v in files.values()))
+                entries = list(I.rglob("*"))
+                need(all(not p.is_symlink() and (p.is_file() or p.is_dir()) for p in entries))
+                need({p.relative_to(I).as_posix() for p in entries if p.is_file()}==set(files)|{"provenance.json"})
+                need(sum(p.stat().st_size for p in entries if p.is_file())<=256<<20)
+                for name,pin in files.items():
+                    p = I/name
+                    need(sha(p)==pin and stat.S_IMODE(p.stat().st_mode)==(0o555 if name in keys[1:] else 0o444))
+                rows = [json.loads(l) for l in O.read_bytes().splitlines()]
+                seg, = [r for r in rows if r["reason"]=="compiler-artifact" and r["target"]["name"]=="icu_segmenter"]
+                need(seg["features"]==["compiled_data"])
+                need(sha(H/"headroom")==cli==sha(B/"debug/headroom"))
+                need(sha(H/"headroom-proxy")==sha(B/"debug/examples/headroom-proxy"))
+                need(sha(C/keys[0])==files[keys[0]] and all(sha(B/k)==files[k] for k in keys[1:3]))
+                return files,manifest
+          CA_HOST: |
+            """Trusted, bounded construction on one pinned GitHub-hosted runner."""
+            import hashlib, json, os, re, shutil, stat, subprocess, sys, time
+            from pathlib import Path as P
+
+            root,tmp,scratch,tools,cargo,tool = B.W,B.T,B.S,B.BIN,B.COMPILER,B.TOOL
+            trial,tree = B.trial,B.TREE
+            official = scratch/"official"
+            rust = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            release = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+            upstream = "64d70561e911eae65e87b7532b8942c4ae2cc030"
+            lock = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
+            pins = {
+                "scripts/compat_046.py": "03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d",
+                "scripts/verify_auth_mode_046.py": "5d76449c5ea6893cf74ce1a31a8a14999d16ac793ad1fcdcea25c04471a24659",
+                "scripts/verify_cache_control_046.py": "22f29ecffde90acffcf82a4c903340fab5bd267d750e56db486a32fed5e510d9",
+                "scripts/compare_native_046.py": "66e37430046687bd5f53e67121acb7568da02d27010451962fdc78175bfc6d26",
+                "scripts/policy_vector_046.rs": "c260c2b63a6da490b8d06da3533f85c25eefd0396313ef708b619b4b4cb40acc",
+                "scripts/cache_control_vectors_046.rs": "942d6ac5cca96cf3d6e66bbb2c4063851f556f78b9e8605a5e6ece65d7506282",
+                "scripts/native_046.rs": "4ad51d268a2ee8d2d2319d016624408fcdefe5e8b40f0592070ae5a2765d24be",
+                ".github/ci/strict_native_046.py": "cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329",
+                "Cargo.lock": "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64",
+                ".github/ci/verify_dense_raw_046.py": "58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c",
+                ".github/ci/verify_icu046.py": "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+                ".github/ci/verify_icu046_git.py": "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+                ".github/ci/verify_dense_cargo_046.py": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"
+            }
+            modules = {
+                "image.py": "07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df",
+                "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
+                "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
+                "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
+                "launch.py": "914342f916d03ca4d6de4541b8f42a588bb0957e6dece8568dd5fdeb2e0dd4ae",
+                "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
+            }
+            stage = "inputs"
+            G = 1024**3
+            plain = {"HOME":str(scratch/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                     "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+
+            def need(ok):
+                if not ok:
+                    raise ValueError()
+
+            def sha(p):
+                need(p.is_file() and p.resolve(strict=True)==p)
+                with p.open("rb") as f:
+                    return hashlib.file_digest(f,"sha256").hexdigest()
+
+            def execute(*args,cwd=root,env=plain,timeout=60,stream=None):
+                out = owner.execute(args,cwd=cwd,env=env,timeout=timeout,stream=stream,collect=not stream)
+                return None if stream else out.strip()
+
+            def product():
+                B.product(owner,build=True)
+                for key,pin in pins.items():
+                    if key.startswith(".github/ci/"):
+                        need(B.digest(ci_files[P(key).name])==pin)
+                    else:
+                        need(sha(root/key)==pin)
+                need(sha(root/"Cargo.lock")==lock and sha(tmp/"headroom-ci/headroom")==cli)
+
+            def helper(name):
+                need(name in modules and name in loaded)
+                return loaded[name].__dict__
+
+            def clean(repo,home):
+                for d in [home/"cargo-home",*(p/".cargo" for p in (repo,*repo.parents))]:
+                    for name in ("config","config.toml","credentials","credentials.toml"):
+                        need(not os.path.lexists(d/name))
+                return plain | {"PATH":str(tools)+":/usr/bin:/bin","HOME":str(home/"home"),
+                    "CARGO_HOME":str(home/"cargo-home"),"CARGO_NET_OFFLINE":"true","CARGO_INCREMENTAL":"0",
+                    "CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0","CARGO_TERM_COLOR":"never",
+                    "AWS_EC2_METADATA_DISABLED":"true","HEADROOM_OFFLINE":"1","HF_HUB_OFFLINE":"1"}
+
+            def reference():
+                need(sha(official/"Cargo.lock")=="a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5")
+                need(sha(official/"uv.lock")=="362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804")
+                verifier = helper("proxy.py")
+                need(not os.path.lexists(official/".git") and verifier["TREE"]==upstream)
+                need(sha(root/"scripts/compat_046.py")==pins["scripts/compat_046.py"])
+                verifier["source"](official)
+                need(sum(p.stat().st_size for p in official.rglob("*") if p.is_file())==78991509)
+
+            def prepare_official():
+                global stage
+                stage = "official-fetch"
+                objects = scratch/"reference-objects"
+                official.mkdir()
+                execute("git","init","-q",objects)
+                def git(*args):
+                    return execute("git","-C",objects,*args,timeout=180)
+                git("-c","http.followRedirects=false","fetch","--no-tags","--depth=1","https://github.com/headroomlabs-ai/headroom.git",release)
+                need(git("rev-parse","FETCH_HEAD")==release.encode() and git("rev-parse","FETCH_HEAD^{tree}")==upstream.encode())
+                git("read-tree",release)
+                need(git("write-tree")==upstream.encode())
+                rows = git("ls-files","--stage","-z").split(b"\x00")
+                need(len(rows)==2974 and not rows[-1] and all(x.startswith((b"100644 ",b"100755 ")) for x in rows[:-1]))
+                git("checkout-index","--all","--prefix="+str(official)+"/")
+                reference()
+                (scratch/"cargo-home").mkdir(mode=0o700)
+                online = clean(official,scratch)
+                del online["CARGO_NET_OFFLINE"]
+                execute(cargo,"fetch","--locked",env=online,cwd=official,timeout=300)
+                reference()
+                print("Authenticated product",tree,"trial",trial,"official",upstream,"locked source setup",flush=True)
+
+                stage = "official-core"
+                need(shutil.disk_usage(tmp).free >= 2*G and not os.path.lexists(scratch/"oracle"))
+                reference()
+                execute(cargo,"build","--frozen","--lib","-p","headroom-core","--target-dir",scratch/"oracle",
+                        "--message-format=json-render-diagnostics",env=clean(official,scratch),cwd=official,timeout=480,
+                        stream=scratch/"oracle.jsonl")
+                reference()
+                product()
+
+            def artifacts(image,label,repo,target,stream,files=None):
+                rows = [json.loads(line) for line in stream.read_bytes().splitlines()]
+                need(rows[-1] == {"reason":"build-finished","success":True})
+                builds = [r for r in rows if r["reason"] == "compiler-artifact"]
+                prod = files is not None
+                seg, = [r for r in builds if r["target"]["name"]=="icu_segmenter"]
+                wanted = {"compiled_data"} if prod else {"compiled_data","default","auto","lstm"}
+                need(set(seg["features"])==wanted)
+                home = repo/"crates/headroom-core"
+                found = {}
+                for row in builds:
+                    t = row["target"]
+                    for path in map(P,row["filenames"]):
+                        if path.suffix not in (".rlib",".so"):
+                            continue
+                        rel = path.relative_to(target).as_posix()
+                        need(rel not in found and not row["profile"]["test"])
+                        if t["name"]=="headroom_core":
+                            need(t["kind"]==t["crate_types"]==["lib"] and row["fresh"] is False)
+                            need(row["manifest_path"]==str(home/"Cargo.toml") and t["src_path"]==str(home/"src/lib.rs"))
+                            need(row["features"]==([] if prod else ["default","ml"]) and rel=="debug/libheadroom_core.rlib")
+                        else:
+                            need(re.fullmatch(r"debug/(?:deps|build/[\w.-]+/[\w.-]+/out)/lib\w+(?:-[a-f0-9]+)?\.(?:rlib|so)",rel))
+                            need(path.suffix != ".so" or t["kind"]==["proc-macro"])
+                            need(path.name.split("-")[0].split(".")[0]=="lib"+t["name"].replace("-","_"))
+                        found[rel] = sha(path)
+                        if prod:
+                            path = tmp/"strict-inputs"/rel
+                            need(sha(path)==found[rel]==files[rel])
+                        image["add"]("/"+label+"/"+rel,path,label)
+                need(sum(P(k).match("libhttp-*.rlib") for k in found)==1)
+                need(any(P(k).match("libserde_json-*.rlib") for k in found))
+                if prod:
+                    need(set(found)=={k for k in files if k.endswith((".rlib",".so"))})
+                else:
+                    need(len(found)<=1024 and sum((target/k).stat().st_size for k in found)<=1200*1024**2)
+                result = found["debug/libheadroom_core.rlib"]
+                identity = hashlib.sha256(image["encode"](found)).hexdigest()
+                print(label,"abi",len(found),identity,"core",result,flush=True)
+                if prod:
+                    need(len(found)==88 and identity==B.diag.split(":")[8])
+                else:
+                    need(len(found)==273 and identity=="30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053")
+                    need(result=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
+                return result,found,identity
+
+            def seed(image,second,files,oracle_files,probe):
+                global stage
+                stage = "seed-check"
+                # Reconstruct independent member sets from the locked trees and fresh ABI.
+                def add(key,src,origin,pin=None):
+                    need(key not in second["records"] and (pin is None or sha(src)==pin))
+                    second["add"](key,src,origin)
+                for name in sorted(files):
+                    if name.endswith((".rlib",".so")):
+                        add("/candidate/"+name,B.I/name,"candidate",files[name])
+                for name in sorted(oracle_files):
+                    add("/oracle/"+name,scratch/"oracle"/name,"oracle",oracle_files[name])
+                for name in sorted(pins):
+                    if name.startswith("scripts/"):
+                        add("/port/"+name,root/name,"port",pins[name])
+                add("/official/Cargo.lock",official/"Cargo.lock","release",helper("proxy.py")["LOCK"])
+                raw = execute("git","-C",scratch/"reference-objects","ls-files","-z")
+                names = raw.removesuffix(b"\x00").split(b"\x00")
+                need(len(names)==len(set(names))==2973)
+                fixtures = sorted(name.decode("ascii") for name in names if re.fullmatch(
+                    rb"tests/parity/fixtures/(?:text_crusher|log_compressor|diff_compressor)/[^/]+\.json",name))
+                need(len(fixtures)==53)
+                for name in fixtures:
+                    add("/official/"+name,official/name,"release")
+                add("/probe.py",scratch/"probe.py","phase-a",probe)
+                need(len(second["records"])==423)
+                for data in (image,second):
+                    data["python"]()
+                    data["linker"]()
+                    data["toolchain"](tool)
+                    data["closure"]()
+                need(image["records"]==second["records"] and image["members"]==second["members"])
+                need(len(image["records"])==len(image["members"])==1083)
+                # Re-read the actual sources by file descriptor, including mode and length.
+                rows = []
+                for key,src in sorted(second["members"].items()):
+                    expected = second["records"][key]
+                    need(src.resolve(strict=True)==src)
+                    with os.fdopen(os.open(src,B.FLAGS),"rb") as f:
+                        st = os.fstat(f.fileno())
+                        need(stat.S_ISREG(st.st_mode) and not st.st_mode&0o6022 and st.st_size<=512<<20)
+                        value = hashlib.file_digest(f,"sha256").hexdigest()
+                        def stable(s):
+                            return (s.st_dev,s.st_ino,s.st_mode,s.st_nlink,s.st_uid,s.st_gid,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+                        need(stable(src.lstat())==stable(os.fstat(f.fileno()))==stable(st))
+                    origin = expected[1]
+                    if origin.startswith("apt:"):
+                        need(st.st_uid==0 and src.is_relative_to("/usr"))
+                        execute_bit = (key!="/usr/lib/x86_64-linux-gnu/libjansson.so.4" and bool(st.st_mode&0o111))
+                    elif origin=="rust:1.100.1":
+                        need(src.is_relative_to(tool) and key.startswith("/toolchain/"))
+                        execute_bit = "/bin/" in key
+                    else:
+                        need(origin in ("candidate","oracle","port","release","phase-a"))
+                        execute_bit = False
+                    row = [key,origin,0o555 if execute_bit else 0o444,st.st_size,value]
+                    need(row==expected)
+                    rows.append(row)
+                def seal(items):
+                    raw = json.dumps(items,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode("ascii")
+                    need(raw==image["encode"](items))
+                    return B.digest(raw)
+                host = [r for r in rows if r[1].startswith(("apt:","rust:"))]
+                rest = [r for r in rows if not r[1].startswith(("apt:","rust:"))]
+                need(len(rows)==1083 and len(host)==660 and len(rest)==423)
+                for label,n in (("candidate",88),("oracle",273),("port",7),("release",54),("phase-a",1)):
+                    need(sum(r[1]==label for r in rest)==n)
+                need(seal(host)=="5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
+                need(image["records"]["/usr/lib/x86_64-linux-gnu/libjansson.so.4"][-1]==
+                     "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26")
+                return seal(rows),seal(host),seal(rest)
+
+            def calibrate(files,probe):
+                global stage
+                product()
+                prepare_official()
+                stage = "abi"
+                image = helper("image.py")
+                candidate,abi,cid = artifacts(image,"candidate",root,B.C,B.O,files)
+                need(candidate==core and cid==B.diag.split(":")[8])
+                oracle,refs,oid = artifacts(image,"oracle",official,scratch/"oracle",B.Q)
+                add = image["add"]
+                for key in sorted(k for k in pins if k.startswith("scripts/")):
+                    add("/port/"+key,root/key,"port")
+                add("/official/Cargo.lock",official/"Cargo.lock","release")
+                for group in ("text_crusher","log_compressor","diff_compressor"):
+                    for p in (official/"tests/parity/fixtures"/group).glob("*.json"):
+                        add("/official/"+p.relative_to(official).as_posix(),p,"release")
+                need(sha(scratch/"probe.py")==probe)
+                add("/probe.py",scratch/"probe.py","phase-a")
+                need(len(image["records"])==423)
+                seed_sha,host_sha,rest_sha = seed(image,recheck,files,refs,probe)
+                stage = "proxy"
+                binary = helper("proxy.py")["proxy"](tmp,scratch,tools,official,B.X,owner)
+                stock = sha(binary)
+                need(stock=="b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3")
+                stage = "post"
+                product()
+                reference()
+                rustc = sha(tools/"rustc")
+                need(rustc=="4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df")
+                need(image["records"]["/toolchain/bin/rustc"][-1]==rustc)
+                need(sha(B.H/"headroom-proxy")==sha(B.B/"debug/examples/headroom-proxy")==example)
+                need(sha(B.B/"debug/headroom")==cli and sha(B.I/"provenance.json")==B.diag.split(":")[4])
+                need(sha(scratch/"probe.py")==probe and sha(scratch/"oracle/debug/libheadroom_core.rlib")==oracle)
+                for name,pin in files.items():
+                    need(sha(B.I/name)==pin)
+                verified = dict(candidate=cli,candidate_core=core,native_core=oracle,native_proxy=stock,rustc=rustc,
+                    codec=files["debug/examples/verify_046"],sdk_example=files["debug/examples/sdk_046"],
+                    sse_contract=files["debug/sse_contract_046"])
+                need(len(set(verified.values()))==8)
+                return (release,upstream,stock,oracle,oid,rustc,probe,host_sha,rest_sha,seed_sha,B.digest(image["encode"](verified)))
         run: |
           set -euo pipefail
-          test "$GITHUB_WORKSPACE" = /home/runner/work/headroom/headroom
-          test "$(pwd -P)" = "$GITHUB_WORKSPACE"
-          test "$RUNNER_TEMP" = /home/runner/work/_temp
-          test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
-          test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
-          test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=69317e989dbe292ef354d53d543497840d810ae1
-          workflow=.github/workflows/headroom-compat-ci.yml
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 96f61ea297a6876694edc40572f536978e3a06c6
-          test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
-          test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify bounded SDK preview a8f71785 f0ccef54 69317e98 d31195d3'
-          test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = e314aa15c7ffbfa4ffdee7da068d4be9aa5a440b
-          test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = dff4691b7e9990d5662bd0dcaf2b274a81f9dd8012fea33207d1894756f469a5
-          test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
-          test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
-          test -z "$(git status --porcelain --untracked-files=all)"
-          sha256sum "$workflow"
-      - name: Reviewed preview diff 1 of 4 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH1'
-          diff --git a/adapters/python-compat/headroom_decoder.py b/adapters/python-compat/headroom_decoder.py
-          new file mode 100644
-          index 0000000000000000000000000000000000000000..48cb469affbd2eb667dc0309b214f2ea6674c249
-          --- /dev/null
-          +++ b/adapters/python-compat/headroom_decoder.py
-          @@ -0,0 +1,372 @@
-          +"""Independent, in-process v0.46.0 csv-schema reader (Python 3.11+).
-          +
-          +Implements the wire grammar in headroom-core/.../compaction/formatter.rs
-          +and public API of headroom/transforms/compaction_codec.py at af9f752c.
-          +Adapted for the local SDK, © 2025 Headroom Contributors, Apache-2.0.
-          +This is not a token counter, subprocess wrapper or general CSV importer.
-          +
-          +Conservative local limits, stricter than upstream: 4 MiB input (including
-          +a JSON envelope), 16,384 total table rows, 131,072 layout/value units,
-          +4 MiB of charged UTF-8 and 32 MiB of projected materialization per render.
-          +Each unit reserves 256 bytes and each charged UTF-8 byte reserves six for
-          +escaping. Units include containers, columns, row slots even if missing,
-          +path components, bucket runs and a preflight bound for JSON objects.
-          +String charges include keys, expanded legend values and nested wire text.
-          +These are admission limits, not measurements of Python heap or process RSS.
-          +Any overrun returns None, not partial rows. The cheap detector accepts a
-          +larger input; detection never guarantees that expansion will be admitted.
-          +"""
-          +
-          +from __future__ import annotations
-          +
-          +import json
-          +import re
-          +from typing import Any
-          +
-          +__all__ = ["expand_compacted", "is_compacted"]
-          +
-          +_MAX_BYTES = 64 << 20
-          +_MAX_DECODE_BYTES = 4 << 20
-          +_MAX_ROWS = 16_384
-          +_MAX_UNITS = 131_072
-          +_MAX_OUTPUT_UTF8 = 4 << 20
-          +_MAX_MATERIAL = 32 << 20
-          +_MARKERS = ("<<ccr:", "__dropped:", "_ccr_dropped", "Retrieve more: hash=", "$serde_json::private::")
-          +_INTEGER = re.compile(r"(?:0|[1-9][0-9]{0,17})")
-          +_HEADER = re.compile(r"\[([0-9]+)(\+?)\]\{(.*)\}(?: __dict:([0-9]+))?")
-          +_COLUMN_TYPES = {"int", "float", "bool", "json", "null", "table", "string"}
-          +_SEPARATOR = re.compile('[,\n\r"]')
-          +_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
-          +_MISSING = object()
-          +
-          +
-          +def _unwrap(text):
-          +    if text[:1] == '"':
-          +        try:
-          +            return json.loads(text)
-          +        except (ValueError, TypeError):
-          +            pass
-          +    return text
-          +
-          +
-          +def _fits(text, limit=None):
-          +    # Charge the wrapper before JSON decoding. Avoid an additional UTF-8
-          +    # allocation proportional to an entire non-ASCII render.
-          +    if limit is None:
-          +        limit = _MAX_BYTES
-          +    if not isinstance(text, str) or not text or len(text) > limit:
-          +        return False
-          +    if text.isascii():
-          +        return True
-          +    remaining = limit
-          +    try:
-          +        for offset in range(0, len(text), 32768):
-          +            remaining -= len(text[offset:offset + 32768].encode("utf-8"))
-          +            if remaining < 0:
-          +                return False
-          +    except UnicodeError:
-          +        return False
-          +    return True
-          +
-          +
-          +def is_compacted(text: str) -> bool:
-          +    """Structural check only. Reject invalid UTF-8 or input over 64 MiB.
-          +
-          +    This local bound is stricter than the v0.46.0 detector. As with
-          +    expand_compacted, it also applies to the JSON-string envelope.
-          +    """
-          +    if not _fits(text):
-          +        return False
-          +    inner = _unwrap(text)
-          +    if inner is not text and not _fits(inner):
-          +        return False
-          +    first = inner.lstrip().partition("\n")[0]
-          +    if first.startswith("__buckets:"):
-          +        return True
-          +    count, sep, rest = first.partition("]")
-          +    return bool(sep and count.startswith("[") and count[1:].removesuffix("+").isdigit()
-          +                and rest.startswith("{") and "}" in rest)
-          +
-          +
-          +def _index(value):
-          +    if not _INTEGER.fullmatch(value):
-          +        raise ValueError
-          +    return int(value)
-          +
-          +
-          +def _reject_constant(_):
-          +    raise ValueError
-          +
-          +
-          +class _Pairs(list):
-          +    """Preserve repeated object members until validation."""
-          +
-          +
-          +def _json_value(value):
-          +    # Deliberately separate "not JSON" (the original text) from a valid
-          +    # but ambiguous/oversize tree (reject the whole render). Even members
-          +    # later overwritten by a duplicate key must be examined.
-          +    oversized = False
-          +
-          +    def number(token):
-          +        nonlocal oversized
-          +        if len(token) + bool(re.search("[Ee][0-9]", token)) > 640:
-          +            oversized = True
-          +            return 0
-          +        return float(token) if any(c in token for c in ".eE") else int(token)
-          +
-          +    def collapse(node):
-          +        if isinstance(node, _Pairs):
-          +            return {key: collapse(entry) for key, entry in node}
-          +        if isinstance(node, list):
-          +            return [collapse(entry) for entry in node]
-          +        return node
-          +
-          +    try:
-          +        root = json.loads(value, parse_float=number, parse_int=number,
-          +                          parse_constant=_reject_constant, object_pairs_hook=_Pairs)
-          +    except (ValueError, RecursionError):
-          +        return value
-          +    # Check all keys before falling back to opaque text for invalid
-          +    # Unicode/depth. Do not recurse on invalid deeply nested input.
-          +    valid = True
-          +    pending = [(root, 0)]
-          +    while pending:
-          +        entry, depth = pending.pop()
-          +        if isinstance(entry, str):
-          +            try:
-          +                entry.encode("utf-8")
-          +            except UnicodeError:
-          +                valid = False
-          +        elif isinstance(entry, list):
-          +            if depth >= 127:
-          +                valid = False
-          +            if isinstance(entry, _Pairs):
-          +                for name, item in entry:
-          +                    if name.startswith(_MARKERS[-1]):
-          +                        raise ValueError
-          +                    pending.append((name, depth))
-          +                    pending.append((item, depth + 1))
-          +            else:
-          +                pending.extend((item, depth + 1) for item in entry)
-          +    if not valid:
-          +        return value
-          +    parsed = collapse(root)
-          +    if oversized or isinstance(parsed, dict) and "_compaction" in parsed:
-          +        raise ValueError
-          +    return parsed
-          +
-          +
-          +class _Reader:
-          +    """One render cursor. Nested renders share a cumulative expansion allowance."""
-          +
-          +    def __init__(self, text, size):
-          +        self.remaining = 64 * len(text)
-          +        self.size = size
-          +        self.text, self.pos = text, 0
-          +        self.rows_left = _MAX_ROWS
-          +        self.units_left = _MAX_UNITS
-          +        self.utf8_left = _MAX_OUTPUT_UTF8
-          +        self.material_left = _MAX_MATERIAL
-          +
-          +    def reserve(self, units=0, written=0):
-          +        self.units_left -= units
-          +        self.utf8_left -= written
-          +        self.material_left -= 256 * units + 6 * written
-          +        if min(self.units_left, self.utf8_left, self.material_left) < 0:
-          +            raise ValueError
-          +
-          +    def json_cell(self, value):
-          +        # Before json.loads: each array/object may have a first element,
-          +        # each comma adds a sibling and each colon a member value. Count
-          +        # punctuation in strings too, and reserve for the collapsed copy.
-          +        potential = 1 + sum(value.count(ch) for ch in "[{,:")
-          +        self.reserve(units=2 * potential)
-          +        return _json_value(value)
-          +
-          +    def take(self, literal):
-          +        if not self.text.startswith(literal, self.pos):
-          +            raise ValueError
-          +        self.pos += len(literal)
-          +
-          +    def line(self):
-          +        end = self.text.index("\n", self.pos)
-          +        line = self.text[self.pos:end]
-          +        self.pos = end + 1
-          +        if "\r" in line:
-          +            raise ValueError
-          +        return line
-          +
-          +    def cell(self, delimiter):
-          +        start = self.pos
-          +        quoted = self.text.startswith('"', start)
-          +        if quoted:
-          +            offset = start + 1
-          +            while True:
-          +                end = self.text.index('"', offset)
-          +                if not self.text.startswith('"', end + 1):
-          +                    break
-          +                offset = end + 2
-          +            field = self.text[start + 1:end].replace('""', '"')
-          +            self.pos = end + 1
-          +        else:
-          +            match = _SEPARATOR.search(self.text, start)
-          +            if match is None:
-          +                raise ValueError
-          +            self.pos = match.start()
-          +            field = self.text[start:self.pos]
-          +        self.take(delimiter)
-          +        return quoted, field
-          +
-          +    def render(self, depth=0):
-          +        if self.text.startswith("__buckets:", self.pos):
-          +            rows = self.buckets(depth)
-          +        else:
-          +            rows = self.table(depth)
-          +        if self.pos != len(self.text):
-          +            raise ValueError
-          +        return rows
-          +
-          +    def buckets(self, depth):
-          +        self.take("__buckets:")
-          +        self.cell("\n")
-          +        self.take("__order:")
-          +        runs = []
-          +        counts = {}
-          +        total = 0
-          +        order = self.line()
-          +        self.reserve(units=1 + order.count(","))
-          +        for run in order.split(","):
-          +            key, star, multiplicity = run.partition("*")
-          +            key = _index(key)
-          +            n = _index(multiplicity) if star else 1
-          +            total += n
-          +            if n == 0 or total > min(self.size, self.rows_left):
-          +                raise ValueError
-          +            counts[key] = counts.get(key, 0) + n
-          +            runs.append((key, n))
-          +        if max(counts) + 1 != len(counts):
-          +            raise ValueError
-          +        self.reserve(units=1 + total + len(counts))
-          +        tables = []
-          +        for key in range(len(counts)):
-          +            self.take("__key:")
-          +            self.cell("\n")
-          +            part = self.table(depth)
-          +            if len(part) != counts[key]:
-          +                raise ValueError
-          +            tables.append(iter(part))
-          +        return [next(tables[key]) for key, n in runs for _ in range(n)]
-          +
-          +    def table(self, depth):
-          +        header = self.line()
-          +        match = _HEADER.fullmatch(header)
-          +        if not match:
-          +            raise ValueError
-          +        number, nested, spec, dictionary = match.groups()
-          +        count = _index(number)
-          +        if count > min(self.size, self.rows_left):
-          +            raise ValueError
-          +        self.rows_left -= count
-          +        width = 1 + spec.count(",") if spec else 0
-          +        # Reserve before splitting declarations, constructing path lists
-          +        # or allocating any rows. All nested tables use this same reader.
-          +        self.reserve(units=1 + width + spec.count(".") + count * (1 + width))
-          +        columns = {}
-          +        for declaration in spec.split(",") if spec else ():
-          +            key, colon, tag = declaration.rpartition(":")
-          +            kind = tag.removesuffix("?")
-          +            if not colon or kind not in _COLUMN_TYPES or key in columns or key.count(".") >= 64:
-          +                raise ValueError
-          +            columns[key] = kind
-          +        if bool(nested) != ("table" in columns.values()):
-          +            raise ValueError
-          +
-          +        legends = {}
-          +        if dictionary is not None:
-          +            n = _index(dictionary)
-          +            if not 0 < n <= len(columns):
-          +                raise ValueError
-          +            for _ in range(n):
-          +                self.take("@")
-          +                name, sep, payload = self.line().partition("=")
-          +                if not sep or columns.get(name) != "string" or name in legends:
-          +                    raise ValueError
-          +                self.reserve(written=len(payload.encode("utf-8")))
-          +                legend = self.json_cell(payload)
-          +                if not isinstance(legend, list) or not all(isinstance(x, str) for x in legend):
-          +                    raise ValueError
-          +                legends[name] = legend
-          +
-          +        fields = [(name.split("."), kind, legends.get(name),
-          +                   "\n" if i == len(columns) - 1 else ",")
-          +                  for i, (name, kind) in enumerate(columns.items())]
-          +        rows = []
-          +        for _ in range(count):
-          +            row = {}
-          +            if not fields:
-          +                self.take("\n")
-          +            for path, kind, legend, end in fields:
-          +                quoted, value = self.cell(end)
-          +                entry = self.convert(path, kind, legend, quoted, value, depth)
-          +                if entry is _MISSING:
-          +                    continue
-          +                parent = row
-          +                for key in path[:-1]:
-          +                    parent = parent.setdefault(key, {})
-          +                    if not isinstance(parent, dict):
-          +                        raise ValueError
-          +                if path[-1] in parent:
-          +                    raise ValueError
-          +                parent[path[-1]] = entry
-          +            rows.append(row)
-          +        return rows
-          +
-          +    def convert(self, path, kind, legend, quoted, value, depth):
-          +        if not quoted and not value:
-          +            return _MISSING
-          +        null = not quoted and value == "null"
-          +        if legend is not None and not quoted and not null:
-          +            idx = _index(value)
-          +            if idx >= len(legend):
-          +                raise ValueError
-          +            value = legend[idx]
-          +        self.remaining -= sum(map(len, path)) + len(value)
-          +        if self.remaining < 0:
-          +            raise ValueError
-          +        # Charge every written occurrence, even if a legend happens to
-          +        # share a Python string or multiple fields share a path prefix.
-          +        written = len(value.encode("utf-8")) + sum(len(key.encode("utf-8")) for key in path)
-          +        self.reserve(units=len(path), written=written)
-          +        if null:
-          +            return None
-          +        if kind == "string":
-          +            return value
-          +        if kind == "json":
-          +            return self.json_cell(value)
-          +        if kind == "bool" and not quoted and value in ("true", "false"):
-          +            return value == "true"
-          +        if kind in ("int", "float") and not quoted and len(value) <= 640 and _NUMBER.fullmatch(value):
-          +            return json.loads(value)
-          +        if kind == "table" and quoted and depth < 3:
-          +            outer = self.text, self.pos
-          +            self.text, self.pos = value, 0
-          +            try:
-          +                return self.render(depth + 1)
-          +            finally:
-          +                self.text, self.pos = outer
-          +        raise ValueError
-          +
-          +
-          +def expand_compacted(text: str) -> list[dict[str, Any]] | None:
-          +    """Decode one complete table or bucket group. Refuse loss signals and partial input."""
-          +    try:
-          +        if not _fits(text, min(_MAX_BYTES, _MAX_DECODE_BYTES)):
-          +            return None
-          +        inner = _unwrap(text)
-          +        size = len(inner.encode("utf-8"))
-          +        if size > min(_MAX_BYTES, _MAX_DECODE_BYTES) or any(marker in inner for marker in _MARKERS):
-          +            return None
-          +        return _Reader(inner, size).render()
-          +    except (ValueError, RecursionError, OverflowError):
-          +        return None
-          FN_PATCH1
-      - name: Reviewed preview diff 2 of 4 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH2'
-          diff --git a/adapters/python-compat/headroom_native.py b/adapters/python-compat/headroom_native.py
-          new file mode 100644
-          index 0000000000000000000000000000000000000000..35524b100501136f391e44bb33aa2f09a9fe6305
-          --- /dev/null
-          +++ b/adapters/python-compat/headroom_native.py
-          @@ -0,0 +1,259 @@
-          +"""Local v0.46.0 SDK namespace. Python 3.11+, no headroom-ai dependency.
-          +
-          +Keep this directory together. For example::
-          +
-          +    from headroom_native import CompressConfig, expand_compacted
-          +    cfg = CompressConfig(mode="agent")
-          +    rows = expand_compacted("[1]{n:int}\\n7\\n")
-          +    assert rows == [{"n": 7}]
-          +
-          +These are separate local types, not aliases for classes from the installed
-          +SDK. Pass fields explicitly when crossing that boundary. The original
-          +headroom_rust_sdk identity bridge, Linux CLI codec and their requirements
-          +are unchanged. Existing local helpers retain their documented restrictions
-          +(e.g. cache previews, no embedding inference or provider client).
-          +
-          +Interfaces adapted from headroom/{compress,config,exceptions,providers/base,
-          +memory/config,memory/models}.py at af9f752c. Local implementation with no
-          +model lookup, file-backed memory, provider calls or telemetry.
-          +© 2025 Headroom Contributors, Apache-2.0.
-          +"""
-          +
-          +from __future__ import annotations
-          +
-          +from abc import ABC, abstractmethod
-          +from dataclasses import dataclass, field
-          +from enum import Enum
-          +from pathlib import Path
-          +from typing import Any
-          +
-          +from headroom_analysis import (
-          +    CacheAligner, CacheAlignerConfig, CachePrefixMetrics, DiffArtifact, HeadroomMode,
-          +    MessageDecision, RequestMetrics, TransformDiff, TransformResult,
-          +)
-          +from headroom_cache_dispatch import CacheOptimizerConfig, CacheOptimizerRegistry
-          +from headroom_cache_policy import (
-          +    AnthropicCacheOptimizer, BaseCacheOptimizer, CacheConfig, CacheMetrics,
-          +    CacheResult, CacheStrategy, OpenAICacheOptimizer, OptimizationContext,
-          +)
-          +from headroom_context import HeadroomConfig, SmartCrusherConfig
-          +from headroom_decoder import expand_compacted, is_compacted
-          +from headroom_google_cache import GoogleCacheOptimizer
-          +from headroom_hooks import (
-          +    CANONICAL_PIPELINE_STAGES, CompressContext, CompressEvent, CompressionHooks,
-          +    PipelineEvent, PipelineExtensionManager, PipelineStage,
-          +)
-          +from headroom_local import (
-          +    TokenCounter, Tokenizer, WasteSignals, count_tokens_messages, count_tokens_text,
-          +)
-          +from headroom_parser import Block
-          +from headroom_pipeline import TransformPipeline
-          +from headroom_relevance import (
-          +    BM25Scorer, HybridScorer, RelevanceScore, RelevanceScorer, RelevanceScorerConfig,
-          +    create_scorer, _MODEL_LABEL,
-          +)
-          +from headroom_semantic_cache import SemanticCache, SemanticCacheLayer
-          +
-          +__all__ = [
-          +    "Provider", "TokenCounter", "HeadroomError", "ConfigurationError", "ProviderError",
-          +    "StorageError", "CompressionError", "TokenizationError", "CacheError",
-          +    "ValidationError", "TransformError", "HeadroomConfig", "HeadroomMode",
-          +    "SmartCrusherConfig", "CacheAlignerConfig", "CacheOptimizerConfig",
-          +    "RelevanceScorerConfig", "Block", "CachePrefixMetrics", "DiffArtifact",
-          +    "RequestMetrics", "SimulationResult", "MessageDecision", "TransformDiff",
-          +    "TransformResult", "WasteSignals", "CacheAligner", "TransformPipeline",
-          +    "BaseCacheOptimizer", "CacheConfig", "CacheMetrics", "CacheResult", "CacheStrategy",
-          +    "OptimizationContext", "CacheOptimizerRegistry", "AnthropicCacheOptimizer",
-          +    "OpenAICacheOptimizer", "GoogleCacheOptimizer", "SemanticCache", "SemanticCacheLayer",
-          +    "RelevanceScore", "RelevanceScorer", "BM25Scorer", "HybridScorer", "create_scorer",
-          +    "Tokenizer", "count_tokens_text", "count_tokens_messages", "ScopeLevel",
-          +    "MemoryConfig", "EmbedderBackend", "CompressConfig", "CompressResult",
-          +    "expand_compacted", "is_compacted", "CompressionHooks", "CompressContext",
-          +    "CompressEvent", "PipelineStage", "PipelineEvent", "PipelineExtensionManager",
-          +    "CANONICAL_PIPELINE_STAGES",
-          +]
-          +
-          +
-          +@dataclass
-          +class CompressConfig:
-          +    """Local compression options; constructing a config never launches a model."""
-          +
-          +    compress_user_messages: bool = False
-          +    compress_system_messages: bool = True
-          +    protect_recent: int = 4
-          +    protect_analysis_context: bool = True
-          +    frozen_message_count: int = 0
-          +    target_ratio: float | None = None
-          +    min_tokens_to_compress: int = 250
-          +    kompress_model: str | None = None
-          +    savings_profile: str | None = None
-          +    diagnostics: bool = False
-          +    mode: str | None = None
-          +    verify_lossless: bool = False
-          +
-          +
-          +@dataclass
-          +class CompressResult:
-          +    messages: list[dict[str, Any]]
-          +    tokens_before: int = 0
-          +    tokens_after: int = 0
-          +    tokens_saved: int = 0
-          +    compression_ratio: float = 0.0
-          +    transforms_applied: list[str] = field(default_factory=list)
-          +    diagnostics: list[MessageDecision] | None = None
-          +    lossless: bool | None = None
-          +    reverted_messages: int = 0
-          +
-          +
-          +@dataclass
-          +class SimulationResult:
-          +    tokens_before: int
-          +    tokens_after: int
-          +    tokens_saved: int
-          +    transforms: list[str]
-          +    estimated_savings: str
-          +    messages_optimized: list[dict[str, Any]]
-          +    block_breakdown: dict[str, int]
-          +    waste_signals: dict[str, int]
-          +    stable_prefix_hash: str
-          +    cache_alignment_score: float
-          +
-          +
-          +class HeadroomError(Exception):
-          +    """Use non-sensitive details: these values are part of the exception string."""
-          +
-          +    def __init__(self, message: str, details: dict[str, Any] | None = None):
-          +        super().__init__(message)
-          +        self.message = message
-          +        self.details = details or {}
-          +
-          +    def __str__(self) -> str:
-          +        if not self.details:
-          +            return self.message
-          +        pairs = ", ".join(f"{name}={value}" for name, value in self.details.items())
-          +        return f"{self.message} ({pairs})"
-          +
-          +
-          +class ConfigurationError(HeadroomError):
-          +    """Invalid configuration."""
-          +
-          +
-          +class ProviderError(HeadroomError):
-          +    """Provider-specific failure."""
-          +
-          +
-          +class StorageError(HeadroomError):
-          +    """Storage operation failed."""
-          +
-          +
-          +class CompressionError(HeadroomError):
-          +    """The content could not be compressed."""
-          +
-          +
-          +class TokenizationError(HeadroomError):
-          +    """The token counter could not process the input."""
-          +
-          +
-          +class CacheError(HeadroomError):
-          +    """Cache operation failed."""
-          +
-          +
-          +class ValidationError(HeadroomError):
-          +    """Setup validation failed."""
-          +
-          +
-          +class TransformError(HeadroomError):
-          +    """Transform application failed."""
-          +
-          +
-          +class Provider(ABC):
-          +    """Offline contract for explicit provider implementations, not a client."""
-          +
-          +    @property
-          +    @abstractmethod
-          +    def name(self) -> str: ...
-          +
-          +    @abstractmethod
-          +    def get_token_counter(self, model: str) -> TokenCounter: ...
-          +
-          +    @abstractmethod
-          +    def get_context_limit(self, model: str) -> int: ...
-          +
-          +    @abstractmethod
-          +    def supports_model(self, model: str) -> bool: ...
-          +
-          +    def estimate_cost(self, input_tokens: int, output_tokens: int, model: str,
-          +                      cached_tokens: int = 0) -> float | None:
-          +        return None
-          +
-          +    def get_output_buffer(self, model: str, default: int = 4000) -> int:
-          +        return default
-          +
-          +
-          +class ScopeLevel(Enum):
-          +    USER = "user"
-          +    SESSION = "session"
-          +    AGENT = "agent"
-          +    TURN = "turn"
-          +
-          +
-          +class StoreBackend(Enum):
-          +    SQLITE = "sqlite"
-          +    EXTERNAL = "external"
-          +
-          +
-          +class VectorBackend(Enum):
-          +    AUTO = "auto"
-          +    SQLITE_VEC = "sqlite_vec"
-          +    HNSW = "hnsw"
-          +    EXTERNAL = "external"
-          +
-          +
-          +class TextBackend(Enum):
-          +    FTS5 = "fts5"
-          +    EXTERNAL = "external"
-          +
-          +
-          +class EmbedderBackend(Enum):
-          +    LOCAL = "local"
-          +    ONNX = "onnx"
-          +    OPENAI = "openai"
-          +    OLLAMA = "ollama"
-          +
-          +
-          +@dataclass
-          +class MemoryConfig:
-          +    """Inert settings only: no embedding access, file creation or service discovery."""
-          +
-          +    store_backend: StoreBackend = StoreBackend.SQLITE
-          +    store_backend_name: str | None = None
-          +    db_path: Path = field(default_factory=lambda: Path("headroom_memory.db"))
-          +    vector_backend: VectorBackend = VectorBackend.AUTO
-          +    vector_backend_name: str | None = None
-          +    vector_dimension: int = 384
-          +    vector_db_path: Path | None = None
-          +    vector_cache_size_kb: int = 8192
-          +    hnsw_ef_construction: int = 200
-          +    hnsw_m: int = 16
-          +    hnsw_ef_search: int = 50
-          +    hnsw_max_entries: int | None = None
-          +    text_backend: TextBackend = TextBackend.FTS5
-          +    text_backend_name: str | None = None
-          +    embedder_backend: EmbedderBackend = EmbedderBackend.LOCAL
-          +    embedder_model: str = field(default_factory=lambda: _MODEL_LABEL)
-          +    openai_api_key: str | None = field(default=None, repr=False)
-          +    ollama_base_url: str = "http://localhost:11434"
-          +    cache_enabled: bool = True
-          +    cache_max_size: int = 1000
-          +    auto_bubble: bool = True
-          +    bubble_threshold: float = 0.7
-          +
-          +    def __post_init__(self) -> None:
-          +        for option in ("vector_dimension", "hnsw_ef_construction", "hnsw_m", "hnsw_ef_search", "cache_max_size"):
-          +            value = getattr(self, option)
-          +            if value < 1:
-          +                raise ValueError(f"{option} must be positive, got {value}")
-          +        if self.embedder_backend is EmbedderBackend.OPENAI and not self.openai_api_key:
-          +            raise ValueError("openai_api_key is required when using OpenAI embedder backend")
-          +        if isinstance(self.db_path, str):
-          +            self.db_path = Path(self.db_path)
-          FN_PATCH2
-      - name: Reviewed preview diff 3 of 4 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH3'
-          diff --git a/adapters/python-compat/verify_native.py b/adapters/python-compat/verify_native.py
-          new file mode 100644
-          index 0000000000000000000000000000000000000000..8d99a35760bc8f5b3cdd7b4825e9456d05956a5c
-          --- /dev/null
-          +++ b/adapters/python-compat/verify_native.py
-          @@ -0,0 +1,220 @@
-          +"""Isolated local SDK checks. No wheel, Rust, service, model or Python site.
-          +
-          +    python3 -IBS verify_native.py [path/to/compaction_codec/cases.json]
-          +
-          +With the optional pinned upstream fixture file, also run the same public
-          +codec checks used by verify_codec.py. This is a supplementary suite; it does
-          +not assert class identity with or replace any existing bridge test.
-          +"""
-          +
-          +from __future__ import annotations
-          +
-          +import argparse
-          +import hashlib
-          +import json
-          +import sys
-          +import unittest
-          +from dataclasses import asdict, replace
-          +from pathlib import Path
-          +
-          +
-          +class NoBridge:
-          +    """Fail even on an optional attempt to import a reference implementation."""
-          +
-          +    def find_spec(self, fullname, path=None, target=None):
-          +        if fullname.split(".")[0] in {"headroom", "headroom_reference", "headroom_rust_sdk"}:
-          +            raise AssertionError(f"unexpected dependency: {fullname}")
-          +
-          +
-          +class NativeTests(unittest.TestCase):
-          +    def test_exports(self):
-          +        self.assertEqual(len(set(sdk.__all__)), len(sdk.__all__))
-          +        for name in sdk.__all__:
-          +            self.assertIsNotNone(getattr(sdk, name))
-          +        for name in ("headroom", "headroom_reference", "headroom_rust_sdk"):
-          +            self.assertNotIn(name, sys.modules)
-          +
-          +    def test_options(self):
-          +        base = sdk.CompressConfig()
-          +        self.assertTrue(base.compress_system_messages)
-          +        self.assertFalse(base.compress_user_messages)
-          +        self.assertEqual((base.protect_recent, base.min_tokens_to_compress), (4, 250))
-          +        agent = replace(base, mode="agent", diagnostics=True, verify_lossless=True)
-          +        self.assertIsNone(base.mode)
-          +        self.assertEqual(agent, sdk.CompressConfig(**asdict(agent)))
-          +        self.assertRaises(TypeError, sdk.CompressConfig, unknown=True)
-          +
-          +    def test_results(self):
-          +        messages = [{"role": "tool", "content": "[0]{}\n"}]
-          +        d = sdk.MessageDecision(1, "tool", 70, 30, "compressed")
-          +        r = sdk.CompressResult(messages, 70, 30, 40, diagnostics=[d], lossless=True)
-          +        r.transforms_applied.append("smart_crusher")
-          +        self.assertEqual(sdk.CompressResult(messages).transforms_applied, [])
-          +        self.assertIs(r.messages, messages)
-          +        self.assertEqual(asdict(r)["diagnostics"][0]["action"], "compressed")
-          +        s = sdk.SimulationResult(70, 30, 40, r.transforms_applied, "estimate",
-          +                                 messages, {"tool": 30}, {}, "hash", 0.5)
-          +        self.assertEqual(s, sdk.SimulationResult(**asdict(s)))
-          +        self.assertRaises(TypeError, sdk.SimulationResult)
-          +        self.assertRaises(TypeError, sdk.CompressResult)
-          +
-          +    def test_errors(self):
-          +        for cls in (sdk.ConfigurationError, sdk.ProviderError, sdk.StorageError,
-          +                    sdk.CompressionError, sdk.TokenizationError, sdk.CacheError,
-          +                    sdk.ValidationError, sdk.TransformError):
-          +            err = cls("invalid", {"column": "値", "index": 2})
-          +            self.assertIsInstance(err, sdk.HeadroomError)
-          +            self.assertEqual(err.args, ("invalid",))
-          +            self.assertEqual(str(err), "invalid (column=値, index=2)")
-          +            self.assertEqual(str(cls("invalid")), "invalid")
-          +
-          +    def test_provider(self):
-          +        class TinyProvider(sdk.Provider):
-          +            name = "test"
-          +
-          +            def get_token_counter(self, model):
-          +                raise NotImplementedError
-          +
-          +            def get_context_limit(self, model):
-          +                return 4096
-          +
-          +            def supports_model(self, model):
-          +                return model == "example"
-          +
-          +        self.assertRaises(TypeError, sdk.Provider)
-          +        provider = TinyProvider()
-          +        self.assertIsNone(provider.estimate_cost(10, 1, "example"))
-          +        self.assertEqual(provider.get_output_buffer("example"), 4000)
-          +        self.assertEqual(provider.get_output_buffer("example", 512), 512)
-          +
-          +    def test_memory_config(self):
-          +        self.assertEqual(sdk.ScopeLevel("session"), sdk.ScopeLevel.SESSION)
-          +        self.assertEqual(sdk.MemoryConfig(db_path="sample.db").db_path, Path("sample.db"))
-          +        for field in ("vector_dimension", "hnsw_m", "hnsw_ef_search",
-          +                      "hnsw_ef_construction", "cache_max_size"):
-          +            with self.assertRaisesRegex(ValueError, field):
-          +                sdk.MemoryConfig(**{field: 0})
-          +        self.assertRaises(ValueError, sdk.MemoryConfig, embedder_backend=sdk.EmbedderBackend.OPENAI)
-          +        self.assertNotIn("placeholder", repr(sdk.MemoryConfig(openai_api_key="placeholder")))
-          +
-          +    def test_structural_gate(self):
-          +        for render in ("[1]{n:int}\n", "__buckets:kind", " [３+]{a:table}\n"):
-          +            self.assertTrue(sdk.is_compacted(render))
-          +            self.assertTrue(sdk.is_compacted(json.dumps(render)))
-          +            self.assertIsNone(sdk.expand_compacted(render))
-          +        for text in ("", "[]", "[+]{a:table}", "[1]{\n}"):
-          +            self.assertFalse(sdk.is_compacted(text))
-          +
-          +    def test_detector_budget(self):
-          +        from unittest.mock import patch
-          +        import headroom_decoder as decoder
-          +
-          +        self.assertEqual(decoder._MAX_BYTES, 64 << 20)
-          +        for text in ("[0]{}\n", "__buckets:界", "[1]{v:string}\n" + "界" * 32769 + "\n"):
-          +            for value in (text, json.dumps(text, ensure_ascii=False), json.dumps(text)):
-          +                size = len(value.encode())
-          +                with patch.object(decoder, "_MAX_BYTES", size):
-          +                    self.assertTrue(sdk.is_compacted(value))
-          +                with patch.object(decoder, "_MAX_BYTES", size - 1), patch.object(
-          +                    decoder, "_unwrap", side_effect=AssertionError("decoded over-budget input")
-          +                ):
-          +                    self.assertFalse(sdk.is_compacted(value))
-          +        for bad in (None, b"[0]{}", "[0]{}\n\ud800", json.dumps("[0]{}\n\ud800")):
-          +            self.assertFalse(sdk.is_compacted(bad))
-          +
-          +    def test_total_limits(self):
-          +        from unittest.mock import patch
-          +        import headroom_decoder as decoder
-          +
-          +        empty = "[1]{}\n\n"
-          +        value = "[1]{k:string}\n界\n"
-          +        nested = '[1+]{data:table}\n"[2]{}\n\n\n"\n'
-          +        buckets = "__buckets:k\n__order:0,1\n__key:a\n" + empty + "__key:b\n" + empty
-          +        for limit, admitted, text in (
-          +            ("_MAX_DECODE_BYTES", len(value.encode()), value),
-          +            ("_MAX_DECODE_BYTES", len(json.dumps(value)), json.dumps(value)),
-          +            ("_MAX_ROWS", 3, nested),
-          +            ("_MAX_ROWS", 2, buckets),
-          +            ("_MAX_UNITS", 2, empty),
-          +            ("_MAX_OUTPUT_UTF8", 4, value),
-          +            ("_MAX_MATERIAL", 512, empty),
-          +        ):
-          +            with self.subTest(limit=limit), patch.object(decoder, limit, admitted):
-          +                self.assertIsNotNone(sdk.expand_compacted(text))
-          +            with self.subTest(limit=limit), patch.object(decoder, limit, admitted - 1):
-          +                self.assertIsNone(sdk.expand_compacted(text))
-          +
-          +    def test_expanded_values_and_json_budget(self):
-          +        from unittest.mock import patch
-          +        import headroom_decoder as decoder
-          +
-          +        text = '[2]{k:string} __dict:1\n@k=["界"]\n0\n0\n'
-          +        # Legend payload (7 bytes) plus two written key/value pairs (4 each).
-          +        with patch.object(decoder, "_MAX_OUTPUT_UTF8", 15):
-          +            self.assertEqual(sdk.expand_compacted(text), [{"k": "界"}, {"k": "界"}])
-          +        with patch.object(decoder, "_MAX_OUTPUT_UTF8", 14):
-          +            self.assertIsNone(sdk.expand_compacted(text))
-          +        cell = '[1]{v:json}\n"[1,2]"\n'
-          +        self.assertEqual(sdk.expand_compacted(cell), [{"v": [1, 2]}])
-          +        with patch.object(decoder, "_MAX_UNITS", 6), patch.object(
-          +            decoder.json, "loads", side_effect=AssertionError("JSON parsed before admission")
-          +        ):
-          +            self.assertIsNone(sdk.expand_compacted(cell))
-          +
-          +    def test_legend(self):
-          +        table = '[5]{v:string?} __dict:1\n@v=["界"]\n0\n\nnull\n""\n"null"\n'
-          +        values = [{"v": "界"}, {}, {"v": None}, {"v": ""}, {"v": "null"}]
-          +        self.assertEqual(sdk.expand_compacted(table), values)
-          +        self.assertEqual(sdk.expand_compacted(json.dumps(table)), values)
-          +        self.assertIsNone(sdk.expand_compacted(table.replace("\n0\n", "\n1\n")))
-          +
-          +    def test_nested(self):
-          +        table = '[1+]{a.x:table,a.y:bool}\n"[1]{s:string}\n""a,b""\n",true\n'
-          +        row = sdk.expand_compacted(table)[0]["a"]
-          +        self.assertIs(row["y"], True)
-          +        self.assertEqual(row["x"], [{"s": "a,b"}])
-          +        self.assertIsNone(sdk.expand_compacted(table.replace("1+", "1")))
-          +
-          +    def test_buckets(self):
-          +        table = ("__buckets:name\n__order:1,0*2\n"
-          +                 "__key:a\n[2]{k:int}\n2\n3\n__key:b\n[1]{v:json}\n[1]\n")
-          +        self.assertEqual(sdk.expand_compacted(table), [{"v": [1]}, {"k": 2}, {"k": 3}])
-          +        self.assertIsNone(sdk.expand_compacted(table.replace("0*2", "0*3")))
-          +
-          +    def test_strict(self):
-          +        for raw in ("[1]{n:int}\n1\ntrailing", "[1]{n:int}\ntrue\n",
-          +                    "[1]{t:string}\n__dropped:1\n", "[1]{v:json}\n" + "1" * 641 + "\n",
-          +                    '[1]{v:json}\n"{""_compaction"":1}"\n', "[1]{a:int,a.b:int}\n1,2\n"):
-          +            self.assertIsNone(sdk.expand_compacted(raw))
-          +        self.assertEqual(sdk.expand_compacted("[1]{n:json}\nNaN\n"), [{"n": "NaN"}])
-          +        self.assertEqual(repr(sdk.expand_compacted("[1]{n:float}\n-0.0\n")[0]["n"]), "-0.0")
-          +
-          +
-          +def main():
-          +    global sdk
-          +    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
-          +        raise SystemExit("run with python3 -IBS")
-          +    parser = argparse.ArgumentParser()
-          +    parser.add_argument("cases", type=Path, nargs="?")
-          +    args = parser.parse_args()
-          +    sys.meta_path.insert(0, NoBridge())
-          +    sys.path.insert(0, str(Path(__file__).resolve().parent))
-          +    import headroom_native as sdk
-          +
-          +    suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeTests)
-          +    if not unittest.TextTestRunner().run(suite).wasSuccessful():
-          +        raise SystemExit(1)
-          +    if args.cases:
-          +        from verify_codec import FIXTURE, check, public
-          +
-          +        with args.cases.open("rb") as fp:
-          +            data = fp.read(498469)
-          +        check(len(data) == 498468 and hashlib.sha256(data).hexdigest() == FIXTURE)
-          +        cases = json.loads(data)
-          +        check(len(cases) == len({case["name"] for case in cases}) == 193)
-          +        arrays, rejected, exact = public(sdk.expand_compacted, cases)
-          +        print(f"codec {FIXTURE} arrays={arrays} rejected={rejected} exact={exact}")
-          +
-          +
-          +if __name__ == "__main__":
-          +    main()
-          FN_PATCH3
-      - name: Reviewed preview diff 4 of 4 (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH4'
-          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
-          index 77ba405fda229195f2bdbc056d668e3455aa1566..0c7d3cc05584d0aa873d89bb0b73391b66b507f4 100644
-          --- a/adapters/python-compat/README.md
-          +++ b/adapters/python-compat/README.md
-          @@ -46,6 +46,34 @@ callback = LocalCompression(client=client)
-           # Register callback using your application's normal LiteLLM configuration.
-           ```
-          =ctx=
-          +## Optional Python decoder preview
-          +
-          +Use Python 3.11+ and keep the local modules together in a trusted directory.
-          +This opt-in path runs in memory without a proxy, CLI or installed SDK. Use
-          +only trusted local data in Headroom's v0.46.0 CSV-schema format.
-          +
-          +```python
-          +from headroom_native import expand_compacted, is_compacted
-          +
-          +text = "[1]{id:int}\n7\n"
-          +rows = expand_compacted(text) if is_compacted(text) else None
-          +assert rows == [{"id": 7}]
-          +```
-          +
-          +A header match is not validation. Keep the input if decoding returns
-          +`None`: partial tables, removal markers, ambiguous legacy forms and
-          +over-budget renders are refused. This is not a general CSV or JSON reader.
-          +
-          +Detection accepts at most 64 MiB of UTF-8. Expansion accepts at most 4 MiB
-          +including a JSON-string wrapper, 16,384 total table rows, 131,072 layout
-          +and value units, 4 MiB of charged UTF-8 and 32 MiB of projected materialization.
-          +Nested tables share those limits. These conservative limits are stricter
-          +than upstream and do not guarantee process memory usage.
-          +
-          +Local result classes are distinct from `headroom` classes. This preview
-          +does not replace the identity-preserving SDK bridge or implement the full
-          +SDK. Run `python3 -IBS verify_native.py` from this directory to check it.
-          +
-           ## Explicit native expansion (Linux, Python 3.11+)
-          =ctx=
-           Use the **normal workspace CLI** from a trusted installation. The standalone
-          FN_PATCH4
-      - name: Private directory ownership and verified cleanup
-        run: |
-          set -euo pipefail
-          : <<'FN_OWNER'
-          import os, shutil, signal, stat, time, sys, re, hashlib, tempfile, subprocess as sp
-          from types import ModuleType
-          from pathlib import Path
-
-          T = Path("/home/runner/work/_temp")
-          S,D = T/"phase-a",T/"dense-work"
-          OPEN = os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC
-          SIGS = {signal.SIGALRM,signal.SIGTERM,signal.SIGINT}
-          class Deadline(BaseException):
-              pass
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def stamp(st):
-              need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid())
-              return st.st_dev,st.st_ino
-
-          class Roots:
-              def __init__(self):
-                  self.held = {}
-                  self.writer = None
-                  need(shutil.rmtree.avoids_symlink_attacks and os.getuid()!=0 and T.resolve(strict=True)==T)
-                  self.fd = os.open(T,OPEN)
-                  self.anchor = stamp(os.fstat(self.fd))
-                  self.parent()
-
-              def parent(self):
-                  need(T.resolve(strict=True)==T and stamp(T.lstat())==self.anchor==stamp(os.fstat(self.fd)))
-
-              def verify(self,p):
-                  self.parent()
-                  fd,key = self.held[p]
-                  current = os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
-                  need(stamp(current)==key==stamp(os.fstat(fd)) and key[0]==self.anchor[0])
-                  need(stat.S_IMODE(current.st_mode)==0o700 and p.resolve(strict=True)==p)
-
-              def create(self,p):
-                  need(p in (S,D) and p.parent==T and p not in self.held)
-                  old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                  try:
-                      self.parent()
-                      os.mkdir(p.name,mode=0o700,dir_fd=self.fd)  # pre-existing => never adopt
-                      fd = os.open(p.name,OPEN,dir_fd=self.fd)
-                      self.held[p] = (fd,stamp(os.fstat(fd)))
-                      self.verify(p)
-                  finally:
-                      signal.pthread_sigmask(signal.SIG_SETMASK,old)
-
-              def both(self):
-                  self.verify(S)
-                  self.verify(D)
-
-              def settle(self):
-                  p = self.writer
-                  if p is None:
-                      return
-                  if p.poll() is None:
-                      need(os.getpgid(p.pid)==p.pid)
-                      try:
-                          os.killpg(p.pid,signal.SIGKILL)
-                      except ProcessLookupError:
-                          pass
-                      p.wait(timeout=3)
-                  for _ in range(40):
-                      try:
-                          os.killpg(p.pid,0)
-                      except ProcessLookupError:
-                          self.writer = None
-                          return
-                      time.sleep(.05)
-                  raise ValueError()
-
-              def execute(self,args,cwd,env,timeout,collect):
-                  self.both()
-                  need(self.writer is None)
-                  with tempfile.TemporaryFile(dir=S) as out:
-                      old = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                      try:
-                          self.writer = sp.Popen(args,cwd=cwd,env=env,start_new_session=True,stdin=sp.DEVNULL,
-                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,old),
-                              stdout=out if collect else sp.DEVNULL,stderr=sp.DEVNULL)
-                      finally:
-                          signal.pthread_sigmask(signal.SIG_SETMASK,old)
-                      rc = self.writer.wait(timeout=timeout)
-                      self.settle()
-                      self.both()
-                      need(rc==0 and out.tell()<1<<20)
-                      out.seek(0)
-                      return out.read()
-
-              def erase(self,end):
-                  failures = 0
-                  try:
-                      self.settle()
-                      for p in (D,S):
-                          if p not in self.held:
-                              continue
-                          fd,_ = self.held[p]
-                          try:
-                              need(time.monotonic()<end)
-                              self.verify(p)
-                              shutil.rmtree(p.name,dir_fd=self.fd)
-                              self.parent()
-                              try:
-                                  os.stat(p.name,dir_fd=self.fd,follow_symlinks=False)
-                              except FileNotFoundError:
-                                  need(os.fstat(fd).st_nlink==0)
-                              else:
-                                  raise ValueError()
-                          except Exception:
-                              failures += 1
-                          finally:
-                              os.close(fd)
-                  finally:
-                      os.close(self.fd)
-                  need(not failures and time.monotonic()<end)
-
-          def guarded(role,make_transport,work):
-              # Single-use owner in the step's main thread. No untrusted child or file before this point.
-              global cleanup_error
-              need(role in ("calibrate","measure"))
-              start = time.monotonic()
-              work_end = start+(1650 if role=="calibrate" else 2330)
-              phase,until,interrupted = "work",work_end,False
-              roots = transport = None
-              def alarm(sig,_):
-                  nonlocal interrupted
-                  if sig==signal.SIGALRM:
-                      if time.monotonic()<until:  # stale timer during transition
-                          signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
-                          return
-                      raise Deadline()
-                  interrupted = True
-                  if phase=="work":
-                      raise KeyboardInterrupt()
-              for signum in SIGS:
-                  signal.signal(signum,alarm)
-              def arm(label,end):
-                  nonlocal phase,until
-                  prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
-                  try:
-                      phase,until = label,end
-                      signal.setitimer(signal.ITIMER_REAL,max(.001,end-time.monotonic()))
-                  finally:
-                      signal.pthread_sigmask(signal.SIG_SETMASK,prior)
-              arm("work",work_end)
-              try:
-                  roots = Roots()
-                  roots.create(S)
-                  roots.create(D)
-                  if role=="measure":
-                      transport = make_transport(work_end,roots)  # constructor: NO Docker operations
-                  result = work(roots,transport,work_end)  # postchecks, no receipt output yet
-                  need(time.monotonic()<work_end and not interrupted)
-                  roots.both()
-              finally:
-                  try:
-                      arm("transport",min(time.monotonic()+100,work_end+100))
-                      if transport is not None:
-                          transport.purge(until)
-                      need(time.monotonic()<until)
-                  except BaseException:
-                      cleanup_error = "transport-cleanup"
-                      raise
-                  finally:
-                      try:
-                          arm("local",min(time.monotonic()+45,work_end+145))
-                          if roots is not None:
-                              roots.erase(until)
-                          need(time.monotonic()<until)
-                          signal.setitimer(signal.ITIMER_REAL,0)
-                          phase = "work"
-                      except BaseException:
-                          cleanup_error = "local-cleanup"
-                          raise
-              need(not interrupted)
-              return result
-          FN_OWNER
-      - name: Offline Python tests and import guards
-        run: |
-          set -euo pipefail
-          : <<'FN_PROBE'
-          """Run one fixed no-site Python test or SDK import in a fresh process."""
-          import contextlib, hashlib, importlib, io, os, re, runpy, sys, unittest
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def guard(event, args):
-              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec", "ctypes.dlopen")) or event in {
-                      "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
-                  denied.append(event)
-                  raise PermissionError()
-
-          class NoExternal:
-              def find_spec(self, fullname, path=None, target=None):
-                  if fullname.split(".")[0] in forbidden:
-                      denied.append("import")
-                      raise ImportError()
-
-          def module(name):
-              m = importlib.import_module(name)
-              need(Path(m.__file__).resolve(strict=True) == root / (name + ".py"))
-              return m
-
-          def optional():
-              m = module("headroom_native")
-              need(len(m.__all__) == len(set(m.__all__)) == 62)
-              need(all(getattr(m, name) is not None for name in m.__all__))
-              decoder = module("headroom_decoder")
-              need(m.expand_compacted is decoder.expand_compacted and m.is_compacted is decoder.is_compacted)
-              text = "[1]{id:int}\n7\n"
-              rows = m.expand_compacted(text) if m.is_compacted(text) else None
-              need(rows == [{"id": 7}])
-              return m
-
-          def defaults():
-              old, local = module("headroom_rust_compat"), module("headroom_local")
-              names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
-              exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
-              need(all(map(callable, exports)))
-              for target in (old, local):
-                  need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
-                  need(not hasattr(target, "factor_if_smaller"))
-              need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
-              return (old, local, *exports)
-
-          _, path, order = sys.argv
-          root = Path(path)
-          need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
-          need(sys.version_info[:2] == (3,12) and set(os.environ) == {"HOME","TMPDIR","PATH","LANG"})
-          need(str(Path.cwd()) == os.environ["HOME"] == os.environ["TMPDIR"])
-          need(root.resolve(strict=True) == root and root.is_dir() and order in ("suite","default","preview"))
-          need(not any(k.startswith("headroom") for k in sys.modules))
-          forbidden = {"headroom","headroom_rust_sdk","headroom_reference","headroom_codec",
-                       "openai","anthropic","google","boto3","litellm","verify_codec"}
-          denied = []
-          sys.addaudithook(guard)
-          sys.meta_path.insert(0, NoExternal())
-          start = (dict(os.environ), os.getcwd())
-          if order == "suite":
-              target = root / "verify_native.py"
-              sys.argv = [str(target)]
-              out, err = io.StringIO(), io.StringIO()
-              with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                  result = runpy.run_path(str(target), run_name="__main__")
-              need(not out.getvalue())
-              need(re.fullmatch(r"\.{14}\n-{70}\nRan 14 tests in [0-9.]+s\n\nOK\n", err.getvalue()))
-              names = sorted(unittest.defaultTestLoader.getTestCaseNames(result["NativeTests"]))
-              need(len(names) == len(set(names)) == 14)
-              need(hashlib.sha256("".join(n + "\n" for n in names).encode()).hexdigest() ==
-                   "4103d55cc75632c69d49a747c6fc005b73786ea19467b119dc5c8379b6573104")
-              need(result["sdk"] is optional())
-          else:
-              sys.path.insert(0, str(root))
-              paths = sys.path[:]
-              if order == "default":
-                  first = defaults()
-                  need(not {"headroom_native","headroom_decoder"}.intersection(sys.modules))
-                  sdk = optional()
-              else:
-                  sdk = optional()
-                  first = defaults()
-              need(optional() is sdk)
-              need(all(x is y for x,y in zip(first,defaults(),strict=True)))
-              need(sys.path == paths)
-          need(start == (dict(os.environ), os.getcwd()))
-          need(not denied and not forbidden.intersection(sys.modules))
-          for k, m in sys.modules.items():
-              if k.startswith("headroom"):
-                  need(Path(m.__file__).resolve(strict=True) == root / (k + ".py"))
-          print("sdk046:" + order)
-          FN_PROBE
-      - name: Require the 14 named tests and both import orders after verified teardown
-        timeout-minutes: 6
-        run: |
-          set -euo pipefail
-          umask 077
-          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
-          test "$(git hash-object .github/workflows/headroom-compat-ci.yml)" = \
-            "$(git rev-parse HEAD:.github/workflows/headroom-compat-ci.yml)" || exit 2
+          umask 022
+          setup=$(command -v rustup)
+          test -x "$setup"
           rc=0
-          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" \
-            /usr/bin/timeout -k 55s 245s /usr/bin/python3.12 -IBS - \
-            "$GITHUB_SHA" "$GITHUB_RUN_ID" 2>/dev/null <<'FN_CONTROLLER'
-          import hashlib, os, re, stat, sys, subprocess as sp
+          report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            CA_BUILD="$CA_BUILD" CA_HOST="$CA_HOST" \
+            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'CA_CONTROLLER'
+          import contextlib, hashlib, io, json, os, re, resource, shutil, sys
           from types import ModuleType
-          from pathlib import Path
 
-          W = Path("/home/runner/work/headroom/headroom")
-          WF = W/".github/workflows/headroom-compat-ci.yml"
-          PY = Path("/usr/bin/python3.12")
-          WORKING = "f0ccef54892f21edef1a14d214beeee989215e2f"
-          BASE = "f7b420d76f7b71aa11fcb123e846e708506c7110"
-          TREE = "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
-          PATCH = "d31195d33609abe27174a7aee123e733ab16f9efa6969edde288a78b0e0b4d86"
-          BEFORE = "0f75a0482f3103ae49aaaff1644b91f8ca960e685cda66e361af7b73cc58f981"
-          AFTER = "bcf7304be44206d1ed14ff06fc9b2964078155c8ff7d753d66b204757331f57f"
-          SAME = "621e27b007b7e3a73884708a0ac19762b80e44d350b032d2eb4e71a8444d9dfa"
-          NAMES = "4103d55cc75632c69d49a747c6fc005b73786ea19467b119dc5c8379b6573104"
-          CHANGES = {
-              "adapters/python-compat/README.md": "0c7d3cc05584d0aa873d89bb0b73391b66b507f4",
-              "adapters/python-compat/headroom_decoder.py": "48cb469affbd2eb667dc0309b214f2ea6674c249",
-              "adapters/python-compat/headroom_native.py": "35524b100501136f391e44bb33aa2f09a9fe6305",
-              "adapters/python-compat/verify_native.py": "8d99a35760bc8f5b3cdd7b4825e9456d05956a5c"
-          }
-          PINS = {
-              "FN_PATCH1": "2f456d859bb621506e2ed9c62ad68915ad23fa5cec413889f6e84bc6b05a9934",
-              "FN_PATCH2": "00e9d56e15198fff15cc8f2a25cd1634aca3a23f13003c92fa591083bff0e8d6",
-              "FN_PATCH3": "93592c2daecd451b0d0c7bf8099b2770aa30b88eb623c67dae6b8ca5e9ffca51",
-              "FN_PATCH4": "44abd1212a95a1e829b850745069c3fc48e2545a014b335949bb121ef9a9333c",
-              "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_PROBE": "12cfd26d20222e73a83d9fd0782ea65d92779e86782d022838c28ea9865b466e"
-          }
-          stage = "preflight"
-          owner = None
+          BUILD = "98ca42e92f7ba5d56537d53d1e5242e8c65f03da0c95578619278c9fd694acdc"
+          HOST = "65e3e30db8c90813831ab8bbecb1387bc60481abbb90cb1f225a05577d1c2217"
+          SOURCE = "7d6095007f83d782743ec91d0df45c690c571fc07e2ea64afbf7d7cc606843dc"
 
           def need(ok):
               if not ok:
                   raise ValueError()
 
-          def sha(data):
-              return hashlib.sha256(data).hexdigest()
+          def sha(text):
+              return hashlib.sha256(text.encode()).hexdigest()
 
-          def payloads():
-              need(WF.resolve(strict=True)==WF and WF.is_file() and WF.stat().st_size<480000)
-              lines = WF.read_bytes().split(b"\n")
-              data = {}
-              for block,pin in PINS.items():
-                  mark = ("          : <<'"+block+"'").encode("ascii")
-                  stop = ("          "+block).encode("ascii")
-                  need(lines.count(mark)==lines.count(stop)==1)
-                  start = lines.index(mark)+1
-                  rows = lines[start:lines.index(stop,start)]
-                  need(rows and all(not l or l.startswith(b" "*10) for l in rows))
-                  raw = b"".join(l[10:]+b"\n" for l in rows)
-                  need(hashlib.sha256(raw).hexdigest()==pin)
-                  data[block] = raw
-              return data
+          def module(name,body,pin,**inputs):
+              need(sha(body)==pin)
+              mod = ModuleType(name)
+              mod.__dict__.update(inputs)
+              exec(compile(body,name,"exec"),mod.__dict__)
+              return mod
 
-          def module(name,raw):
-              need(hashlib.sha256(raw).hexdigest()==PINS[name])
-              m = ModuleType(name)
-              exec(compile(raw,name,"exec"),m.__dict__)
-              return m
+          def originals(prior):
+              section = prior[prior.index("  phase-b:\n"):prior.index("\n  normal-ab:\n")]
+              need(sha(section)==SOURCE and len(section.encode())==150549)
+              pieces = {}
+              target = None
+              for line in section.split("\n"):
+                  if target is None:
+                      m = re.fullmatch(r"""          cat (>>?) "\$RUNNER_TEMP/phase-a/([a-z]+\.py)" <<'PY'""",line)
+                      if m:
+                          target = m[2]
+                          need((target in pieces)==(m[1]==">>"))
+                          pieces.setdefault(target,[])
+                  elif line=="          PY":
+                      target = None
+                  else:
+                      need(not line or line.startswith(" "*10))
+                      pieces[target].append(line[10:]+"\n")
+              need(target is None and len(pieces)==7)
+              return {k:"".join(v) for k,v in pieces.items()}
 
-          def gitobj(label,data):
-              return hashlib.sha1(label+b" "+str(len(data)).encode()+b"\0"+data).digest()
+          PROXY_EDITS = [
+            [
+              "def proxy(tmp,scratch,tools,official):",
+              "def proxy(tmp,scratch,tools,official,work,owner):"
+            ],
+            [
+              "        work = tmp/(\"metering.\"+os.urandom(4).hex())\n        work.mkdir(mode=0o700)",
+              "        need(work.parent==tmp and re.fullmatch(r\"metering[.][a-f0-9]{8}\",work.name))\n        owner.acquire(work)"
+            ],
+            [
+              "            lines = subprocess.run([binary,\"-Vv\"],env=env,cwd=src,stdin=subprocess.DEVNULL,\n                                   capture_output=True,timeout=10,check=True,text=True).stdout.splitlines()\n",
+              "            lines = owner.execute([binary,\"-Vv\"],env=env,cwd=src,timeout=10,collect=True).decode().splitlines()\n"
+            ],
+            [
+              "            subprocess.run([\"/usr/bin/timeout\",\"-k\",\"5s\",str(seconds)+\"s\",tools/\"cargo\",*args],\n                           cwd=src,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,\n                           stderr=subprocess.DEVNULL,timeout=seconds+10,check=True)\n",
+              "            owner.execute([\"/usr/bin/timeout\",\"-k\",\"5s\",str(seconds)+\"s\",tools/\"cargo\",*args],\n                          cwd=src,env=env,timeout=seconds+10)\n"
+            ]
+          ]
+          def helpers(prior,config):
+              blobs = originals(prior)
+              seals = config.modules|{"main.py":"98ddf1c073d828e354fae057e184ca66743e5463b9ae42cab17fd8cb20b01486"}
+              need(set(blobs)==set(seals) and all(sha(v)==seals[k] for k,v in blobs.items()))
+              px = blobs["proxy.py"]
+              for old,new in PROXY_EDITS:
+                  need(px.count(old)==1)
+                  px = px.replace(old,new)
+              need(len(px.encode())==7286)
+              config.loaded["proxy.py"] = module("proxy.py",px,"06a7a85bc7076e038d6c524277993d3f55ddf6893e59ce7358412bd16a5fd618")
+              # Host inventory functions only; no archive creation or runtime.
+              image = blobs["image.py"]
+              need(image.count("def cap(")==1)
+              subset = image[:image.index("def cap(")]
+              pin = "859b69b7fb367deac8793e48ea529ba5e90eba48a8f71f702d4ed49fe24d3c5b"
+              need(len(subset.encode())==12828)
+              config.loaded["image.py"] = module("inventory",subset,pin)
+              config.recheck = module("independent_inventory",subset,pin).__dict__
+              # The proof script is strictly a data input. It is not imported or run.
+              return blobs["probe.py"]
 
-          def invoke(*args,cwd=None,env=None,timeout=30,collect=False):
-              return roots.execute(args,R if cwd is None else cwd,PLAIN if env is None else env,timeout,collect)
+          def bind_probe(original,core):
+              old = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
+              need(original.count(old)==1 and re.fullmatch("[0-9a-f]{64}",core))
+              before,after = original.split(old)
+              bound = before+core+after
+              need(len(bound.encode())==len(original.encode())==5185 and bound.count(core)==1)
+              need(bound.replace(core,old)==original)
+              with (B.S/"probe.py").open("xb") as f:
+                  f.write(bound.encode())
+              need(B.sha(B.S/"probe.py")==sha(bound))
+              return sha(bound)
 
-          def checked(rev):
-              need(invoke("git","rev-parse","HEAD",cwd=W,collect=True)==(rev+"\n").encode())
-              data = invoke("git","ls-tree","-rz","HEAD",cwd=W,collect=True)
-              for row in data.removesuffix(b"\0").split(b"\0"):
-                  desc,path = row.split(b"\t",1)
-                  mode,kind,oid = desc.split()
-                  key = path.decode("ascii")
-                  p = W/key
-                  need(not Path(key).is_absolute() and ".." not in Path(key).parts and p.resolve(strict=True)==p)
-                  need(p.is_file() and kind==b"blob" and mode in (b"100644",b"100755"))
-                  need(gitobj(b"blob",p.read_bytes()).hex().encode()==oid)
-                  need(bool(p.stat().st_mode&0o100)==(mode==b"100755"))
-
-          def published():
-              # Distinct public object database; never patch or source the trial product.
-              db = S/"working.git"
-              need(not os.path.lexists(db) and not list(R.iterdir()))
-              invoke("/usr/bin/git","init","--quiet","--bare","--template=",db,cwd=S)
-              need(db.resolve(strict=True)==db and db.is_dir())
-              def git(*args,timeout=30):
-                  return invoke("/usr/bin/git","--git-dir="+str(db),"--work-tree="+str(R),
-                      "-c","http.followRedirects=false","-c","credential.helper=",
-                      "-c","protocol.allow=never","-c","protocol.https.allow=always",
-                      *args,cwd=R,timeout=timeout,collect=True)
-              git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
-                  "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
-              need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "a87e7273e1931b2955e9f4a4db38aed15b380253"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"ad5fb8986455cc2b560863e6739ee304fca1c10a\n")
-              git("read-tree",WORKING)
-              need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
-              git("checkout-index","--all")
-              need(not any(os.path.lexists(R/k) for k in (".git",".github","target")))
-
-          def source(patched):
-              roots.both()
-              need(R.resolve(strict=True)==R)
-              seen,proof,rest = {},[],[]
-              def scan(d):
-                  rows = []
-                  for p in d.iterdir():
-                      st = p.lstat()
-                      name = p.name.encode("ascii")
-                      rel = p.relative_to(R).as_posix()
-                      need(st.st_uid==os.getuid() and not st.st_mode&0o6022)
-                      if stat.S_ISDIR(st.st_mode):
-                          mode,key,oid = b"40000",name+b"/",scan(p)
-                          if rel=="crates":
-                              need(oid.hex()=="c814b2a09a6d4b9bb577c31887c484258714829d")
-                      else:
-                          need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size<=8<<20)
-                          raw = p.read_bytes()
-                          mode = b"100755" if st.st_mode&0o100 else b"100644"
-                          key,oid = name,gitobj(b"blob",raw)
-                          seen[rel] = (mode,oid.hex())
-                          record = (rel,f"{mode.decode()}\t{oid.hex()}\t{len(raw)}\t{rel}\n")
-                          if rel.startswith(("scripts/","adapters/python-compat/")):
-                              proof.append(record)
-                          if rel not in CHANGES:
-                              rest.append(record)
-                      rows.append((key,mode+b" "+name+b"\0"+oid))
-                  need(rows)
-                  return gitobj(b"tree",b"".join(v for _,v in sorted(rows)))
-              need(scan(R).hex()==(TREE if patched else BASE))
-              need((len(seen),len(proof),len(rest))==((307,62,303) if patched else (304,59,303)))
-              need(sha("".join(s for _,s in sorted(proof)).encode())==(AFTER if patched else BEFORE))
-              need(sha("".join(s for _,s in sorted(rest)).encode())==SAME)
-              return seen
-
-          def work(lease,transport,end):
-              global stage,roots,S,R,PLAIN
-              stage = "sources"
-              roots = lease
-              roots.both()
-              S = owner.S
-              R = S/"product"
-              need(transport is None and W.resolve(strict=True)==W==Path.cwd() and not list(owner.D.iterdir()))
-              need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
-              (S/"home").mkdir(mode=0o700)
-              R.mkdir(mode=0o700)
-              PLAIN = dict(HOME=str(S/"home"),PATH="/usr/bin:/bin",LANG="C.UTF-8",
-                           GIT_CONFIG_GLOBAL="/dev/null",GIT_CONFIG_NOSYSTEM="1",GIT_TERMINAL_PROMPT="0")
-              checked(commit)
-              stage = "published"
-              published()
-              stage = "patch"
-              old = source(False)
-              encoded = b"".join(data["FN_PATCH"+str(i)] for i in range(1,5))
-              lines = encoded.split(b"\n")
-              need(len(encoded)==36399 and lines.count(b"=ctx=")==2 and not lines[-1])
-              raw = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(raw)==36391 and sha(raw)==PATCH)
-              patch = S/"preview.patch"
-              with patch.open("xb") as f:
-                  f.write(raw)
-              for flags in (["--check"],[],["--reverse","--check"]):
-                  need(sha(patch.read_bytes())==PATCH)
-                  invoke("/usr/bin/git","apply","--no-index","--whitespace=error-all",*flags,patch)
-              updated = source(True)
-              need(updated.keys()==old.keys()|CHANGES.keys())
-              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
-              need(old["adapters/python-compat/README.md"]==(b"100644","77ba405fda229195f2bdbc056d668e3455aa1566"))
-              for order in ("suite","default","preview"):
-                  stage = order
-                  workdir = owner.D/order
-                  workdir.mkdir(mode=0o700)
-                  env = dict(HOME=str(workdir),TMPDIR=str(workdir),PATH="/usr/bin:/bin",LANG="C.UTF-8")
-                  answer = invoke(PY,"-IBS","-c",data["FN_PROBE"].decode(),R/"adapters/python-compat",
-                                  order,cwd=workdir,env=env,timeout=20,collect=True)
-                  need(answer==("sdk046:"+order+"\n").encode() and not list(workdir.iterdir()))
-                  need(source(True)==updated)
-              stage = "post"
-              checked(commit)
-              need(payloads()==data and sha(patch.read_bytes())==PATCH)
-              roots.both()
-              return ":".join(("ss3",commit,runid,WORKING,BASE,TREE,PATCH,AFTER,SAME,NAMES,"14","2","62"))
+          host = None
+          def perform(owner,end,protect):
+              global host
+              (B.S/"home").mkdir(mode=0o700)
+              need(shutil.disk_usage(B.T).free>=10<<30)
+              ci_files,workflow,prior = B.trial_source(owner)
+              B.stage = "bindings"
+              config = module("calibration_host",body,HOST,B=B,owner=owner,ci_files=ci_files,loaded={})
+              original = helpers(prior,config)
+              B.stage = "product"
+              B.GRAPH.mkdir(mode=0o700)
+              B.product(owner,copy=True)
+              B.prepare(owner,ci_files)
+              config.cli = B.package(owner)
+              files,manifest = B.witness(owner,ci_files[B.STAGER],config.cli)
+              B.product(owner,build=True)
+              fields = B.diag.split(":")
+              need(len(fields)==13 and fields[1]==config.cli and fields[4]==manifest and fields[5]=="92" and fields[7]=="88")
+              need(all(re.fullmatch("[0-9a-f]{64}",v) for i,v in enumerate(fields) if i not in (0,2,5,7)))
+              need(all(re.fullmatch("[1-9][0-9]{0,8}",fields[i]) for i in (0,2)))
+              config.example = B.sha(B.H/"headroom-proxy")
+              config.core = files["debug/libheadroom_core.rlib"]
+              need(config.example==fields[3] and config.core==fields[9])
+              B.stage = "probe-asset"
+              probe = bind_probe(original,config.core)
+              owner.check()
+              host = config
+              extra = host.calibrate(files,probe)
+              owner.check()
+              need(len(extra)==11 and all(re.fullmatch("[0-9a-f]{40}" if i<2 else "[0-9a-f]{64}",v) for i,v in enumerate(extra)))
+              identity = ":".join(("CA046","0",run,B.trial,workflow,B.PARENT,B.WORKING,B.TREE,B.LOCK,B.RUST,B.GRAPH_PIN,BUILD,HOST))
+              product = ":".join(("CA046","1",sha(identity),B.diag))
+              seed = ":".join(("CA046","2",sha(product),*extra,"273","660","423","1083","5185"))
+              return identity,product,seed
 
           try:
-              _,commit,runid = sys.argv
               need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-              need(sys.version_info[:3]==(3,12,3) and Path(sys.executable)==PY)
-              data = payloads()
-              owner = module("FN_OWNER",data["FN_OWNER"])
-              owner.cleanup_error = None
-              report = owner.guarded("calibrate",None,work)
-          except BaseException as error:
-              label = getattr(owner,"cleanup_error",None) or stage
-              if label not in ("preflight","sources","published","patch","suite","default","preview","post",
-                               "transport-cleanup","local-cleanup"):
-                  label = "invalid"
-              kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("SS3 stop:"+label+":"+kind)
+              need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12")
+              resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+              B = module("calibration_build",os.environ.pop("CA_BUILD"),BUILD)
+              body = os.environ.pop("CA_HOST")
+              need(sha(body)==HOST and B.P.cwd()==B.W)
+              _,B.rustup = sys.argv
+              B.trial,run = os.environ["GITHUB_SHA"],os.environ["GITHUB_RUN_ID"]
+              need(re.fullmatch("[a-f0-9]{40}",B.trial) and re.fullmatch("[1-9][0-9]{0,19}",run))
+              with contextlib.redirect_stdout(io.StringIO()) as log:
+                  result = B.guard(perform)
+              need(len(log.getvalue())<32768 and not os.path.lexists(B.X))
+              need(len(result)==3 and all(len(s)<1000 and re.fullmatch("CA046:"+str(i)+":[0-9a-f:]+",s) for i,s in enumerate(result)))
+          except BaseException:
+              stage = "bootstrap"
+              if "B" in globals():
+                  stage = B.stage if host is None or B.stage=="cleanup" else host.stage
+              if not re.fullmatch(r"[a-z-]{1,32}",stage):
+                  stage = "invalid"
+              print("CA046:stop:"+stage)
               sys.exit(2)
-          print(report)
-          FN_CONTROLLER
+          print(*result,sep="\n")
+          CA_CONTROLLER
           ) || rc=$?
-          if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^SS3\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
-              printf '%s\n' "$report"
-            else
-              echo 'SS3 guard failed'
-            fi
+          test "$(git rev-parse HEAD)" = b42fad5e1dec89893bc30220c2f5465caa983c73 || exit 2
+          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
+          for path in target "$RUNNER_TEMP"/{phase-a,dense-work,headroom-ci,strict-core,strict-inputs,strict-core.jsonl,strict-sse.jsonl}; do
+            test ! -e "$path" && test ! -L "$path" || { echo 'CA cleanup unverified'; exit 2; }
+          done
+          if [[ "$rc" == 2 && "$report" =~ ^CA046:stop:[a-z-]+$ ]]; then
+            printf '%s\n' "$report"
             exit 2
           fi
-          test -z "$(git status --porcelain --untracked-files=all)" || exit 2
-          for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
-            test ! -e "$dir" && test ! -L "$dir" || exit 2
+          test "$rc" == 0 || { echo 'CA unverified'; exit 2; }
+          mapfile -t lines <<< "$report"
+          test "${#lines[@]}" = 3 || exit 2
+          for index in 0 1 2; do
+            [[ "${lines[$index]}" =~ ^CA046:$index:[0-9a-f:]+$ ]] || exit 2
+            (( ${#lines[$index]} < 1000 )) || exit 2
           done
-          [[ "$report" =~ ^ss3:[a-f0-9:]+:14:2:62$ ]] || exit 2
           printf '%s\n' "$report"
