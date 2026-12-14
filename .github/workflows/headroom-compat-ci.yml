@@ -12,11 +12,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  gp1:
-    name: GP1 / Rust 1.100.1 / 13 projected-reference pairs with loopback only
+  gp2:
+    name: GP2 / Rust 1.100.1 / 13 projected-reference pairs with loopback only
     if: >-
-      github.event.before == 'c138b387ee94c12c3ffb57c285dd9d5732392815' &&
-      github.event.head_commit.message == 'ci: measure projected Gemini pairs 53779495 c138b387 fe2b614a'
+      github.event.before == '619996fc3124dd948715ec62c4c16d5d54d80264' &&
+      github.event.head_commit.message == 'ci: verify narrow Gemini closure 53779495 619996fc fe2b614a'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -62,17 +62,17 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=c138b387ee94c12c3ffb57c285dd9d5732392815
+          parent=619996fc3124dd948715ec62c4c16d5d54d80264
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = c89f5c37401e42653d22a99a2f62a7aafb39c21a
+          test "$(git rev-parse "$parent:$workflow")" = a115180952c6894dee47ece285c865c277cf6bbe
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: measure projected Gemini pairs 53779495 c138b387 fe2b614a'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify narrow Gemini closure 53779495 619996fc fe2b614a'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = cd592aba9135539f29586e78cdb900c51bcb84e4
+          test "$(git rev-parse "$parent^{tree}")" = 53ff283a7a5294d44f740b77ead2f224468e84c9
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 46b721d1c825e036870976ace80a8d12787ebf9bbcdef2006a47d9bcdf5b1816
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 9885811b1c28234345a755404680c3e38942c1f3ce663b3a8cb4df47b1238dc0
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
@@ -1299,6 +1299,42 @@ jobs:
                   return (name in ("/usr/bin/python3.12","/lib64/ld-linux-x86-64.so.2")
                       or name.startswith("/usr/lib/python3.12/")
                       or (P(name).parent==M and ".so." in P(name).name))
+              stage = "ctf-owner"
+              ctf,bfd = str(M/"libctf.so.0"),str(M/"libbfd-2.42-system.so")
+              ld = "/usr/bin/x86_64-linux-gnu-ld"
+              need(selected(ctf) and not selected(bfd) and not selected(ld))
+              for key,pkg in ((ld,"binutils-x86-64-linux-gnu"),(ctf,"libctf0"),(bfd,"libbinutils")):
+                  need(records[key][1]=="apt:"+pkg+":amd64=2.42-4ubuntu2.11")
+                  need(digest(members[key])==records[key][-1])
+
+              def needed(key):
+                  global stage
+                  stage = "elf-arch"
+                  p = members[key]
+                  with p.open("rb") as f:
+                      magic = f.read(20)
+                  if not magic.startswith(b"\x7fELF"):
+                      need(key not in (ld,ctf,bfd,"/usr/bin/python3.12","/usr/bin/headroom"))
+                      return []
+                  need(magic[4:6]==b"\x02\x01" and magic[18:]==b">\x00")
+                  stage = "elf-read"
+                  detail = invoke("/usr/bin/readelf","-Wd",p)
+                  if key in (ctf,bfd):
+                      stage = "ctf-soname"
+                      names = re.findall(r"\(SONAME\).*?\[([^]]+)\]",detail)
+                      need(names==[P(key).name] and detail.count("(SONAME)")==1)
+                  stage = "elf-count"
+                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",detail)
+                  need(len(libs)==detail.count("(NEEDED)"))
+                  need(all(P(lib).name==lib and lib not in (".","..") for lib in libs))
+                  return libs
+
+              # Prove the proposed edge on the authenticated host, not on a guessed file.
+              ld_deps,ctf_deps,bfd_deps = needed(ld),needed(ctf),needed(bfd)
+              stage = "ctf-edge"
+              need(ld_deps.count(P(ctf).name)==ctf_deps.count(P(bfd).name)==1)
+              need(all(str(M/lib) in members for lib in ld_deps+ctf_deps+bfd_deps))
+              stage = "inventory"
               plan = [(k,origin) for k,origin,*_ in rows if selected(k)]
               for k in list(records):
                   if not selected(k):
@@ -1320,17 +1356,24 @@ jobs:
                   add(name,source,origin,origin=="cli")
                   need(records[name][-1]==value)
                   plan.append((name,origin))
-              stage = "runtime-elf"
-              for key,p in members.items():
-                  with p.open("rb") as f:
-                      magic = f.read(20)
-                  if not magic.startswith(b"\x7fELF"):
-                      continue
-                  need(magic[4:6]==b"\x02\x01" and magic[18:]==b">\x00")
-                  detail = invoke("/usr/bin/readelf","-Wd",p)
-                  libs = re.findall(r"\(NEEDED\).*?\[([^]]+)\]",detail)
-                  need(len(libs)==detail.count("(NEEDED)"))
-                  need(all(P(lib).name==lib and str(M/lib) in members for lib in libs))
+              # Rebuild the exact failed GP1 projection first, including this run's CLI.
+              old = {k for k,_ in plan}
+              need(len(old)==len(plan) and old==set(members)==set(records) and ctf in old and bfd not in old)
+              edges = {k:needed(k) for k in sorted(old)}
+              stage = "ctf-consumer"
+              need(edges[ctf]==ctf_deps and all(P(ctf).name not in edges[k] for k in old-{ctf}))
+              stage = "ctf-gap"
+              gaps = [(k,str(M/lib)) for k in sorted(old) for lib in edges[k] if str(M/lib) not in old]
+              need(gaps==[(ctf,bfd)])
+              # Omit just the unused linker DSO. Never add BFD or ignore a missing edge.
+              del records[ctf],members[ctf]
+              plan = [(k,v) for k,v in plan if k!=ctf]
+              need(old-{ctf}==set(members)==set(records)=={k for k,_ in plan})
+              for key in members:
+                  libs = needed(key)
+                  stage = "runtime-elf"
+                  need(libs==edges[key] and all(P(lib).name==lib and str(M/lib) in members for lib in libs))
+              stage = "post-thin"
               return sorted(plan)
 
           def create(tmp,plan,selector):
@@ -1586,7 +1629,7 @@ jobs:
               "FN_PROJECTION": "fe2b614ab782a945d3b2532095b52003ab7a3d73a0869908e38aed3a2917f0c4",
               "FN_ENTRY": "0d18aecf0aac4b607a0653705e489e4817404d263cd47f79190dbaf37d050934",
               "FN_HOST": "79615e18222fb2e4a900b925a945d32ca9e5fc47307c31809d3bd1a0ab6a55e7",
-              "FN_THIN": "59a2a35be3c9207caeeacf937b375d017857957f2e3f2aaea11397d272f129f6"
+              "FN_THIN": "68a297fb0c10a690b0a828f15b48a57ed21c8ccbca173e13b4be9c1ba5c01094"
           }
           stage = "preflight"
           driver = owner = None
@@ -1675,19 +1718,21 @@ jobs:
               if label not in ("preflight","sources","setup","published","rustup","compiler","locked-graph",
                                "normal-build","receipt","image","identity","inventory","runtime-elf","budget","tar",
                                "create","restrictions","start","state","post","transport-cleanup","local-cleanup",
+                               "ctf-owner","ctf-soname","ctf-edge","ctf-consumer","ctf-gap","post-thin",
+                               "elf-arch","elf-read","elf-count",
                                "python-packages","linker","rust-sysroot","elf","output","import"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("GP1 stop:"+label+":"+kind)
+              print("GP2 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^GP1\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^GP2\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'GP1 guard failed'
+              echo 'GP2 guard failed'
             fi
             exit 2
           fi
