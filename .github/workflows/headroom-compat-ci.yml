@@ -1,4 +1,4 @@
-name: Headroom search and report regression
+name: Headroom cloud rollout and batch regression
 
 on:
   push:
@@ -12,16 +12,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ss1:
-    name: SS1 / Rust ${{ matrix.rust }} / 825 tests and offline report and wrapper checks
+  ss2:
+    name: SS2 / Rust ${{ matrix.rust }} / 835 tests and offline report and wrapper checks
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         rust: ["1.89.0", "1.100.1"]
     if: >-
-      github.event.before == '892f8825b699e12f004ef1d4c5bf860e141b1865' &&
-      github.event.head_commit.message == 'ci: verify search and reports ad5fb898 3e12c670 892f8825 2314915e'
+      github.event.before == 'f8cf981769509af31ec2545078c0a7a36a430e3f' &&
+      github.event.head_commit.message == 'ci: verify cloud rollout and batch f7b420d7 a87e7273 f8cf9817 1d942c0b'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -67,468 +67,1291 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=892f8825b699e12f004ef1d4c5bf860e141b1865
+          parent=f8cf981769509af31ec2545078c0a7a36a430e3f
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 44036b7ecd37d339393a3985a5c48984eb4febdc
+          test "$(git rev-parse "$parent:$workflow")" = 755845776166074de6a59a0164f48cf1be24682d
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify search and reports ad5fb898 3e12c670 892f8825 2314915e'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify cloud rollout and batch f7b420d7 a87e7273 f8cf9817 1d942c0b'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 5d4900bf96d9bde4551afd6d933d740dd449f548
+          test "$(git rev-parse "$parent^{tree}")" = f84da47e4b9f7ad246699f321fc7a26580809722
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 3745e02fb157b317d844a7045a45b0f5fd30bd0c5b98c4a3856dcefbb00b34e6
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = d5ea6a467683512aca0023db82256c2e2223d410d1f3fc53181426e95811882c
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
-      - name: Reviewed product diff 1 of 2 (ctx marks one blank context space)
+      - name: Reviewed product diff 1 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH1'
-          diff --git a/crates/headroom-core/src/transforms/search_compressor.rs b/crates/headroom-core/src/transforms/search_compressor.rs
-          index 79919c7f6340b5c87b780d8600423e75a2982204..c1df11589d13fe9400bb9886dc18c639513a13be 100644
-          --- a/crates/headroom-core/src/transforms/search_compressor.rs
-          +++ b/crates/headroom-core/src/transforms/search_compressor.rs
-          @@ -122,13 +122,16 @@ impl SearchCompressor {
-               /// `context` supplies BM25 relevance terms and `bias` scales them.
-               /// Returns the input unchanged when every match is kept.
-               pub fn compress(&self, content: &str, context: &str, bias: f64) -> SearchCompressionResult {
-          -        let lines: Vec<&str> = content.lines().collect();
-          -
-                   // Parse and group matches by file, preserving first-appearance order.
-                   let mut files: Vec<String> = Vec::new();
-                   let mut matches: Vec<ParsedMatch> = Vec::new();
-                   let mut per_file: Vec<Vec<usize>> = Vec::new();
-          -        for line in &lines {
-          +        for segment in content.split_inclusive('\n') {
-          +            // Score and group the same body as str::lines(), but keep the CR
-          +            // on verbatim rows: join_lines supplies only the LF. A lone final
-          +            // CR is part of the body, not a CRLF terminator.
-          +            let raw = segment.strip_suffix('\n').unwrap_or(segment);
-          +            let line = segment.strip_suffix("\r\n").unwrap_or(raw);
-                       if let Some(c) = match_line_re().captures(line) {
-                           let file = c[1].to_string();
-                           let index = match files.iter().position(|f| f == &file) {
-          @@ -143,7 +146,7 @@ impl SearchCompressor {
-                           matches.push(ParsedMatch {
-                               line_no: c[2].parse().unwrap_or(0),
-                               content: c[3].to_string(),
-          -                    raw: line.to_string(),
-          +                    raw: raw.to_string(),
-                           });
-                       }
-                       // Context lines (file-line-content), "--" separators and "N-M"
-          @@ -459,6 +462,66 @@ mod tests {
-                   assert!(result.compressed.contains("(5 of 8 matches shown)"));
+          diff --git a/crates/headroom-cli/src/native_proxy.rs b/crates/headroom-cli/src/native_proxy.rs
+          index 0dc5469a665e7053f028336d2788e6ffbd90f8e8..e797736c9296847317902837a6ef8590165196ae 100644
+          --- a/crates/headroom-cli/src/native_proxy.rs
+          +++ b/crates/headroom-cli/src/native_proxy.rs
+          @@ -34,6 +34,15 @@ pub struct Options {
+               /// False vetoes native Bedrock; an effective enablement fails before binding.
+               #[arg(long, env = "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE", action = clap::ArgAction::Set)]
+               enable_bedrock_native: Option<bool>,
+          +    /// Require binary EventStream framing and both CRCs on Bedrock streaming POSTs.
+          +    /// Omit for the original relay. Explicit false is rejected. No native signing.
+          +    #[arg(
+          +        long,
+          +        env = "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC",
+          +        hide_env_values = true,
+          +        action = clap::ArgAction::Set
+          +    )]
+          +    bedrock_validate_eventstream_crc: Option<bool>,
+               /// Bind a loopback IPv4 or IPv6 socket.
+               #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
+               listen: SocketAddr,
+          @@ -84,9 +93,10 @@ pub struct Options {
+               #[arg(long, env = "HEADROOM_PROXY_ENABLE_VERTEX_NATIVE", default_value_t = false, action = clap::ArgAction::Set)]
+               enable_vertex_native: bool,
+               /// Dedicated Vertex Claude listener: one project, exact regional origin, caller Bearer.
+          -    #[arg(long, requires = "vertex_region")]
+          +    #[arg(long)]
+               vertex_caller_project: Option<String>,
+               /// Location for the dedicated Vertex listener, e.g. us-central1.
+          +    /// Overrides HEADROOM_PROXY_VERTEX_REGION for an explicit caller project.
+               #[arg(long, requires = "vertex_caller_project")]
+               vertex_region: Option<String>,
+               /// Require a literal HTTP loopback endpoint and fixture-only.* synthetic tokens.
+          @@ -207,10 +217,31 @@ impl Options {
+                   )
                }
           =ctx=
-          +    #[test]
-          +    fn retained_rows_preserve_individual_line_endings() {
-          +        let compressor = SearchCompressor::default();
-          +        for (odd, even, final_ending) in [
-          +            ("\r\n", "\r\n", "\r\n"),
-          +            ("\n", "\n", "\n"),
-          +            ("\r\n", "\n", ""),
-          +            ("\n", "\r\n", "\r\n"),
-          +        ] {
-          +            let mut content = String::new();
-          +            let mut expected = String::new();
-          +            for i in 1..=12 {
-          +                let ending = if i == 12 { final_ending } else if i % 2 == 1 { odd } else { even };
-          +                let row = format!("src/a.rs:{i}:一致 {i}  \t{ending}");
-          +                content.push_str(&row);
-          +                if i <= 4 || i == 12 {
-          +                    expected.push_str(&row);
-          +                }
-          +            }
-          +            let result = compressor.compress(&content, "", 1.0);
-          +            let hash = ccr::ccr_hash(&content);
-          +            if final_ending.is_empty() {
-          +                expected.push('\n');
-          +            }
-          +            expected.push_str("(5 of 12 matches shown)");
-          +            if !final_ending.is_empty() {
-          +                expected.push('\n');
-          +            }
-          +            expected.push_str(&format!("\n[5 of 12 matches shown. Retrieve original: hash={hash}]"));
-          +            assert_eq!(result.compressed, expected);
-          +            assert_eq!(result.original, content);
-          +            assert_eq!(result.cache_key, Some(hash));
-          +            assert_eq!(result.original_match_count, 12);
-          +            assert_eq!(result.compressed_match_count, 5);
-          +            assert_eq!(result.files_affected, 1);
-          +            assert_eq!(result.compression_ratio, 5.0 / 12.0);
+          +    // Reading the region must never opt an ordinary listener into Vertex.
+          +    // An explicit CLI value wins even if the ambient value is invalid.
+          +    fn resolve_vertex_region(
+          +        &mut self,
+          +        from_env: impl FnOnce() -> Option<std::ffi::OsString>,
+          +    ) -> anyhow::Result<()> {
+          +        if self.vertex_caller_project.is_some() && self.vertex_region.is_none() {
+          +            let region = from_env()
+          +                .and_then(|value| value.into_string().ok())
+          +                .filter(|value| !value.is_empty())
+          +                .ok_or_else(|| {
+          +                    anyhow::anyhow!(
+          +                        "Vertex requires --vertex-region or HEADROOM_PROXY_VERTEX_REGION"
+          +                    )
+          +                })?;
+          +            self.vertex_region = Some(region);
           +        }
+          +        Ok(())
           +    }
           +
-          +    #[test]
-          +    fn crlf_does_not_change_keyword_selection_or_grouped_output() {
-          +        let compressor = SearchCompressor::new(SearchCompressorConfig {
-          +            group_by_file: true,
-          +            context_keywords: vec!["\r".into()],
-          +            ..Default::default()
-          +        });
-          +        let lf = grep_output(&[("src/a.rs", 12)]);
-          +        let mixed = lf.replace("number 6\n", "number 6\r\n");
-          +        let before = compressor.compress(&lf, "", 1.0);
-          +        let after = compressor.compress(&mixed, "", 1.0);
-          +        assert_ne!(lf, mixed);
-          +        assert!(!after.compressed.contains("  6:"));
+               pub async fn run(mut self) -> anyhow::Result<()> {
+                   if self.enable_vertex_native {
+                       anyhow::bail!("Vertex ADC is unsupported; use --vertex-caller-project and --vertex-region for caller authorization");
+                   }
+          +        self.resolve_vertex_region(|| std::env::var_os("HEADROOM_PROXY_VERTEX_REGION"))?;
+                   let rollout = self.rollout()?;
+                   if self.unsafe_allow_unstable_features {
+                       eprintln!(
+          @@ -238,6 +269,11 @@ impl Options {
+                           Toggle::Enabled
+                       ))
+                       .with_auth_mode_policy(matches!(self.auth_mode_policy_enforcement, Toggle::Enabled));
+          +        match self.bedrock_validate_eventstream_crc {
+          +            Some(true) => profile = profile.with_bedrock_crc_validation(),
+          +            Some(false) => anyhow::bail!("Bedrock CRC validation must be true when specified"),
+          +            None => {}
+          +        }
+                   if let Some(raw) = self.proxy_token.take() {
+                       let token = raw
+                           .to_str()
+          @@ -355,6 +391,29 @@ mod tests {
+                   assert!(!policy.responses_enabled());
+               }
+          =ctx=
+          +    #[tokio::test]
+          +    async fn bedrock_crc_is_explicit_and_cannot_disable_verification() {
+          +        let parse = |value: &str| {
+          +            Options::try_parse_from([
+          +                "headroom-proxy",
+          +                "--upstream",
+          +                "http://127.0.0.1:8888",
+          +                "--bedrock-validate-eventstream-crc",
+          +                value,
+          +            ])
+          +        };
           +        assert_eq!(
-          +            after.compressed,
-          +            before.compressed.replace(&ccr::ccr_hash(&lf), &ccr::ccr_hash(&mixed))
+          +            parse("true").unwrap().bedrock_validate_eventstream_crc,
+          +            Some(true)
           +        );
-          +        assert_eq!(after.cache_key, Some(ccr::ccr_hash(&mixed)));
-          +        assert_eq!(after.original, mixed);
+          +        assert!(parse("ignored").is_err());
+          +        let error = tokio::time::timeout(Duration::from_secs(2), parse("false").unwrap().run())
+          +            .await
+          +            .expect("explicit false must fail before serving")
+          +            .unwrap_err();
+          +        assert!(error.to_string().contains("CRC validation must be true"));
           +    }
           +
                #[test]
-               fn deterministic_for_identical_calls() {
-                   let content = grep_output(&[("src/a.rs", 25), ("src/b.rs", 25)]);
-          diff --git a/crates/headroom-proxy/src/compress_request.rs b/crates/headroom-proxy/src/compress_request.rs
-          index e2f3faa219be5f3e11afd1436ed57204dba68ba5..38d5b3e0a577865345afef7f43e65d76b9ae329e 100644
-          --- a/crates/headroom-proxy/src/compress_request.rs
-          +++ b/crates/headroom-proxy/src/compress_request.rs
-          @@ -544,20 +544,22 @@ fn compress_tool_output(
-                   ContentType::JsonArray => compress_json_array(&original, query, store, summary)?,
-                   ContentType::SearchResults => {
-                       let r = SearchCompressor::default().compress(&original, query, 1.0);
-          -            if r.compressed.len() >= original.len() {
-          +            // A search preview can omit matches without emitting a marker.
-          +            // Only send a shorter result if the original is retrievable.
-          +            let Some(key) = r.cache_key.as_deref() else {
-                           return Ok(false);
-          -            }
-          -            if let Some(key) = r.cache_key.as_deref() {
-          -                if !stash(
-          +            };
-          +            if r.compressed.len() >= original.len()
-          +                || !stash(
-                               store,
-                               key,
-                               &original,
-                               &r.compressed,
-                               "search_compressor",
-                               summary,
-          -                ) {
-          -                    return Ok(false);
-          -                }
-          +                )
-          +            {
-          +                return Ok(false);
+               fn metadata_only_requires_the_master_switch_and_rejects_live_zone() {
+                   let parse = |extra: &[&str]| {
+          @@ -392,6 +451,44 @@ mod tests {
+                   assert!(parse(&["--compression", "--compression-max-body-bytes", "0B"]).is_err());
+               }
+          =ctx=
+          +    #[test]
+          +    fn vertex_region_is_scoped_to_an_explicit_project_and_cli_wins() {
+          +        let parse = |extra: &[&str]| {
+          +            Options::try_parse_from(
+          +                ["headroom-proxy", "--upstream", "http://127.0.0.1:8888"]
+          +                    .into_iter()
+          +                    .chain(extra.iter().copied()),
+          +            )
+          +        };
+          +        let mut ordinary = parse(&[]).unwrap();
+          +        ordinary
+          +            .resolve_vertex_region(|| panic!("ambient read"))
+          +            .unwrap();
+          +        assert!(ordinary.vertex_region.is_none());
+          +        assert!(parse(&["--vertex-region", "us-central1"]).is_err());
+          +
+          +        let mut caller = parse(&["--vertex-caller-project", "demo-project"]).unwrap();
+          +        assert!(caller.resolve_vertex_region(|| None).is_err());
+          +        assert!(caller.resolve_vertex_region(|| Some("".into())).is_err());
+          +        assert!(caller.vertex_region.is_none());
+          +        caller
+          +            .resolve_vertex_region(|| Some("us-central1".into()))
+          +            .unwrap();
+          +        assert_eq!(caller.vertex_region.as_deref(), Some("us-central1"));
+          +
+          +        let mut explicit = parse(&[
+          +            "--vertex-caller-project",
+          +            "demo-project",
+          +            "--vertex-region",
+          +            "europe-west2",
+          +        ])
+          +        .unwrap();
+          +        explicit
+          +            .resolve_vertex_region(|| panic!("ambient value must not override CLI"))
+          +            .unwrap();
+          +        assert_eq!(explicit.vertex_region.as_deref(), Some("europe-west2"));
+          +    }
+          +
+               #[test]
+               fn sizes_and_deadlines_are_bounded_and_explicit() {
+                   assert_eq!(body_limit("100MB").unwrap(), 100_000_000);
+          diff --git a/crates/headroom-proxy/src/bedrock/eventstream.rs b/crates/headroom-proxy/src/bedrock/eventstream.rs
+          index 6d0da29473561758fe3928de32369dafae8f7ada..6b5495f29db398929f8bb1002af74a7a0dc547a9 100644
+          --- a/crates/headroom-proxy/src/bedrock/eventstream.rs
+          +++ b/crates/headroom-proxy/src/bedrock/eventstream.rs
+          @@ -126,6 +126,17 @@ impl EventStreamParser {
+               /// Validate the prelude before waiting for the whole message. A CRC
+               /// or length error is terminal; discard this parser on such an error.
+               pub fn next_message(&mut self) -> Result<Option<EventStreamMessage>, ParseError> {
+          +        let Some((message, middle)) = self.next_frame()? else {
+          +            return Ok(None);
+          +        };
+          +        let headers = parse_headers(message.slice(12..middle))?;
+          +        let payload = message.slice(middle..message.len() - 4);
+          +        Ok(Some(EventStreamMessage { headers, payload }))
+          +    }
+          +
+          +    /// Return the original wire frame and payload offset after checking
+          +    /// lengths and configured CRCs. Typed decoding is left to next_message.
+          +    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, usize)>, ParseError> {
+                   if self.buf.len() < 12 {
+                       return Ok(None);
+                   }
+          @@ -170,11 +181,8 @@ impl EventStreamParser {
+                           return Err(ParseError::MessageCrcMismatch { expected, got });
                        }
-                       summary.strategies.push("search_compressor".into());
-                       r.compressed
-          @@ -1684,6 +1686,123 @@ mod tests {
+                   }
+          -        let message = self.buf.split_to(len).freeze();
+          -        let middle = 12 + headers_length as usize;
+          -        let headers = parse_headers(message.slice(12..middle))?;
+          -        let payload = message.slice(middle..end);
+          -        Ok(Some(EventStreamMessage { headers, payload }))
+          +        let frame = self.buf.split_to(len).freeze();
+          +        Ok(Some((frame, 12 + headers_length as usize)))
+               }
+           }
+          =ctx=
+          diff --git a/crates/headroom-proxy/src/fixed_compression.rs b/crates/headroom-proxy/src/fixed_compression.rs
+          index f058b2ed59dfce298845c0ad70eea399907fa643..cd2773f3f7661787e76201286a785cfc5b8171b7 100644
+          --- a/crates/headroom-proxy/src/fixed_compression.rs
+          +++ b/crates/headroom-proxy/src/fixed_compression.rs
+          @@ -294,10 +294,8 @@ impl Policy {
+                           }
+                       }
+                   };
+          -        let transformed = live_tail
+          -            && self.local_tables
+          -            && original.len() <= 196_608
+          -            && fixed_tables::apply(lane, &mut body);
+          +        let local_table = live_tail && self.local_tables && original.len() <= 196_608;
+          +        let transformed = local_table && fixed_tables::apply(lane, &mut body);
+                   let model = body
+                       .get("model")
+                       .and_then(Value::as_str)
+          @@ -307,6 +305,11 @@ impl Policy {
+                           Ok(wire) if wire.len() <= self.ceiling => Bytes::from(wire),
+                           _ => return (original, None, false),
+                       }
+          +        } else if local_table && lane == Lane::Anthropic {
+          +            fixed_tables::paired_table(&original, &body)
+          +                .filter(|wire| wire.len() <= self.ceiling)
+          +                .map(Bytes::from)
+          +                .unwrap_or(original)
+                   } else {
+                       original
+                   };
+          @@ -516,6 +519,110 @@ mod tests {
                    }
                }
           =ctx=
-          +    fn search_output(rows: usize) -> String {
-          +        let context = "chapter title and description ".repeat(8);
-          +        (1..=rows)
-          +            .map(|i| format!("docs/index.md:{i}:Chapter {i} {context}"))
-          +            .collect::<Vec<_>>()
-          +            .join("\n")
+          +    fn paired_table_fixture() -> Value {
+          +        let rows: Vec<Value> = (0..10)
+          +            .map(|i| json!({"id":i,"kind":"row","value":format!("repeat-{}", i % 5),"status":"ok"}))
+          +            .collect();
+          +        json!({"model":"claude-3-5-sonnet-20241022","max_tokens":128,"messages":[
+          +            {"role":"user","content":"first prompt"},
+          +            {"role":"assistant","content":"previous answer"},
+          +            {"role":"user","content":"show rows"},
+          +            {"role":"assistant","content":[
+          +                {"type":"tool_use","name":"get_rows","id":"t1","input":{"key":"value"}}
+          +            ]},
+          +            {"role":"user","content":[
+          +                {"type":"tool_result","tool_use_id":"t1","content":serde_json::to_string(&rows).unwrap()}
+          +            ]}
+          +        ]})
           +    }
           +
           +    #[test]
-          +    fn search_preview_without_a_marker_preserves_every_match() {
-          +        let cfg = RequestCompressConfig {
-          +            protect_all_tool_results: false,
-          +            protect_tool_results: Vec::new(),
-          +            ..Default::default()
-          +        };
-          +        let store = CompressionStore::open_memory().unwrap();
-          +        for rows in [6, 9] {
-          +            let original = search_output(rows);
-          +            assert!(original.len() >= cfg.min_chars_for_block_compression);
-          +            let tokens = EstimatingTokenCounter::default().count_text(&original);
-          +            assert!(tokens >= cfg.min_tokens_to_compress);
-          +            assert_eq!(detect_for_compression(&original), Some(ContentType::SearchResults));
-          +            let preview = SearchCompressor::default().compress(&original, "final", 1.0);
-          +            assert!(preview.compressed.len() < original.len());
-          +            assert!(preview.compressed_match_count < preview.original_match_count);
-          +            assert!(preview.cache_key.is_none());
+          +    fn local_tables_change_only_the_unmarked_paired_result_string() {
+          +        let body = paired_table_fixture();
+          +        let text = body["messages"][4]["content"][0]["content"].as_str().unwrap();
+          +        let encoded = serde_json::to_string(text).unwrap();
+          +        let compact = serde_json::to_string(&fixed_tables::table(text).unwrap()).unwrap();
+          +        let raw = serde_json::to_string_pretty(&body)
+          +            .unwrap()
+          +            .replace("first prompt", r"first\u0020prompt")
+          +            .replace(r#""value""#, r#""valu\u0065""#)
+          +            .replace('\n', "\r\n");
+          +        let expected = raw.replacen(&encoded, &compact, 1);
+          +        assert!(expected.len() < raw.len());
+          +        let h = sample();
+          +        let mut p = policy(false);
+          +        assert_eq!(
+          +            apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
+          +            raw.as_bytes()
+          +        );
+          +        for auto_frozen in [true, false] {
+          +            p.configure_local(true, auto_frozen, "off");
+          +            let wire = apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0;
+          +            assert_eq!(wire.as_ref(), expected.as_bytes());
+          +            assert_eq!(apply(&p, Lane::Anthropic, &h, &wire).0, wire);
+          +            p.configure_local(false, auto_frozen, "off");
+          +            assert_eq!(
+          +                apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
+          +                raw.as_bytes()
+          +            );
+          +        }
+          +    }
           +
-          +            let body = compressible_anthropic_tool_body(&original);
-          +            for storage in [None, Some(&store)] {
-          +                let result =
-          +                    compress_request_body(&body, WireFormat::Anthropic, &cfg, storage).unwrap();
-          +                assert!(matches!(result, CompressOutcome::Unchanged { .. }));
-          +                let mut text = original.clone();
-          +                let mut summary = CompressionSummary::default();
-          +                assert!(!compress_text_in_place(&mut text, "final", &cfg, storage, &mut summary)
-          +                    .unwrap());
-          +                assert_eq!(text, original);
-          +                assert!(summary.ccr_hashes.is_empty());
-          +                assert!(summary.strategies.is_empty());
+          +    #[test]
+          +    fn paired_tables_decline_protected_ambiguous_and_unmatched_turns() {
+          +        let base = paired_table_fixture();
+          +        let h = sample();
+          +        let mut p = policy(false);
+          +        for auto_frozen in [true, false] {
+          +            p.configure_local(true, auto_frozen, "off");
+          +            let unchanged = |wire: &str| {
+          +                assert_eq!(
+          +                    apply(&p, Lane::Anthropic, &h, wire.as_bytes()).0.as_ref(),
+          +                    wire.as_bytes()
+          +                );
+          +            };
+          +            for (path, value) in [
+          +                ("/messages/0/role", json!("assistant")),
+          +                ("/messages/0/content", json!([{"type":"text","text":"prefix","cache_control":{}}])),
+          +                ("/messages/3/content/0/name", json!("local_HEADROOM_RETRIEVE")),
+          +                ("/messages/3/content/0/id", json!("other")),
+          +                ("/messages/3/content/0/input", json!(null)),
+          +                ("/messages/4/content/0/tool_use_id", json!("")),
+          +                ("/messages/4/content/0/content", json!("short")),
+          +                ("/messages/0/content", base["messages"][4]["content"][0]["content"].clone()),
+          +            ] {
+          +                let mut body = base.clone();
+          +                *body.pointer_mut(path).unwrap() = value;
+          +                unchanged(&body.to_string());
+          +            }
+          +            for path in ["", "/messages/0", "/messages/3/content/0", "/messages/4/content/0"] {
+          +                let mut body = base.clone();
+          +                body.pointer_mut(path).unwrap()["cache_control"] = Value::Null;
+          +                unchanged(&body.to_string());
+          +            }
+          +            for i in [3, 4] {
+          +                let mut body = base.clone();
+          +                let blocks = body["messages"][i]["content"].as_array_mut().unwrap();
+          +                blocks.push(blocks[0].clone());
+          +                unchanged(&body.to_string());
+          +            }
+          +            let raw = base.to_string();
+          +            unchanged(&raw.replace("get_rows", "get_rows\",\"name\":\"get_rows"));
+          +            unchanged(&raw.replace("repeat-", r"r\u0065peat-"));
+          +            let other = &base["messages"][4]["content"][0]["content"];
+          +            let shadow = raw
+          +                .replace("repeat-", r"r\u0065peat-")
+          +                .replace(r#""first prompt""#, &other.to_string());
+          +            unchanged(&shadow);
+          +            for key in ["content-digest", "x-headroom-bypass"] {
+          +                let mut protected = h.clone();
+          +                protected.insert(key, HeaderValue::from_static("true"));
+          +                let wire = apply(&p, Lane::Anthropic, &protected, raw.as_bytes()).0;
+          +                assert_eq!(wire.as_ref(), raw.as_bytes());
           +            }
           +        }
-          +        assert!(store.is_empty().unwrap());
           +    }
           +
-          +    #[test]
-          +    fn search_marker_requires_a_stored_original() {
-          +        let cfg = RequestCompressConfig {
-          +            protect_all_tool_results: false,
-          +            protect_tool_results: Vec::new(),
-          +            ..Default::default()
-          +        };
-          +        let original = search_output(10);
-          +        let body = compressible_anthropic_tool_body(&original);
-          +        let result = compress_request_body(&body, WireFormat::Anthropic, &cfg, None).unwrap();
-          +        assert!(matches!(result, CompressOutcome::Unchanged { .. }));
-          +
-          +        let store = CompressionStore::open_memory().unwrap();
-          +        let result =
-          +            compress_request_body(&body, WireFormat::Anthropic, &cfg, Some(&store)).unwrap();
-          +        let CompressOutcome::Compressed { body, summary } = result else {
-          +            panic!("expected recoverable search compression");
-          +        };
-          +        let text = body["messages"][2]["content"][0]["content"].as_str().unwrap();
-          +        assert!(text.len() < original.len());
-          +        let key = headroom_core::ccr::extract_ccr_hash(text).unwrap();
-          +        assert_eq!(key, headroom_core::ccr::ccr_hash(&original));
-          +        assert_eq!(summary.ccr_hashes, vec![key.clone()]);
-          +        assert_eq!(summary.strategies, vec!["search_compressor".to_string()]);
-          +        assert_eq!(store.retrieve(&key).unwrap().original_content, original);
-          +    }
-          +
-          +    #[test]
-          +    fn search_mixed_endings_round_trip_on_both_wire_formats() {
-          +        let cfg = RequestCompressConfig {
-          +            protect_all_tool_results: false,
-          +            protect_tool_results: Vec::new(),
-          +            ..Default::default()
-          +        };
-          +        let mut original = String::new();
-          +        for (i, row) in search_output(12).lines().enumerate() {
-          +            original.push_str(row);
-          +            original.push_str(if i % 2 == 0 { "章末 \t\r\n" } else { "章末 \t\n" });
-          +        }
-          +        let anthropic = compressible_anthropic_tool_body(&original);
-          +        let mut openai = anthropic.clone();
-          +        openai["messages"][1] = json!({"role":"assistant","tool_calls":[
-          +            {"id":"tu_1","type":"function","function":{"name":"custom_tool","arguments":"{}"}}
-          +        ]});
-          +        openai["messages"][2] =
-          +            json!({"role":"tool","tool_call_id":"tu_1","content":original});
-          +        for (format, input) in [
-          +            (WireFormat::Anthropic, anthropic),
-          +            (WireFormat::OpenAi, openai),
-          +        ] {
-          +            let store = CompressionStore::open_memory().unwrap();
-          +            let result = compress_request_body(&input, format, &cfg, Some(&store)).unwrap();
-          +            let CompressOutcome::Compressed { body, summary } = result else {
-          +                panic!("expected search compression");
-          +            };
-          +            let content = &body["messages"][2]["content"];
-          +            let preview = match format {
-          +                WireFormat::Anthropic => content[0]["content"].as_str().unwrap(),
-          +                WireFormat::OpenAi => content.as_str().unwrap(),
-          +            };
-          +            let rows: Vec<_> = original.split_inclusive('\n').collect();
-          +            let kept = [rows[0], rows[1], rows[2], rows[3], rows[11]].concat();
-          +            assert!(preview.starts_with(&kept));
-          +            let key = headroom_core::ccr::ccr_hash(&original);
-          +            assert_eq!(headroom_core::ccr::extract_ccr_hash(preview), Some(key.clone()));
-          +            assert_eq!(summary.ccr_hashes, [key.clone()]);
-          +            assert!(summary.tokens_saved() > 0);
-          +            let saved = store.retrieve(&key).unwrap();
-          +            assert_eq!(saved.original_content.as_bytes(), original.as_bytes());
-          +            assert_eq!(saved.compressed_content, preview);
-          +        }
-          +    }
-          +
-               fn assert_marked_outputs_fail_open(store: Option<&CompressionStore>) {
-                   let rows = json!([1, 2, 3, 4, 5, "Abc123+/".repeat(200)]);
-                   let log = (0..300)
+               #[test]
+               fn signed_bypassed_ambiguous_and_compressed_bodies_stay_exact() {
+                   let p = policy(true);
           FN_PATCH1
-      - name: Reviewed product diff 2 of 2 (ctx marks one blank context space)
+      - name: Reviewed product diff 2 of 4 (ctx marks one blank context space)
         run: |
           set -euo pipefail
           : <<'FN_PATCH2'
-          diff --git a/adapters/python-compat/headroom_metric_history.py b/adapters/python-compat/headroom_metric_history.py
-          index 5fc83fdd46cf5f18ec86caf4c1c3a00520bcab18..724709ed06242f223b867bf63c49291a69102204 100644
-          --- a/adapters/python-compat/headroom_metric_history.py
-          +++ b/adapters/python-compat/headroom_metric_history.py
-          @@ -2,6 +2,7 @@
+          diff --git a/crates/headroom-proxy/src/fixed_eventstream.rs b/crates/headroom-proxy/src/fixed_eventstream.rs
+          new file mode 100644
+          index 0000000000000000000000000000000000000000..6eec5f274b7b0410fdd6c8ac21eef5f83f1e3887
+          --- /dev/null
+          +++ b/crates/headroom-proxy/src/fixed_eventstream.rs
+          @@ -0,0 +1,176 @@
+          +//! Optional EventStream validation for the existing fixed HTTP relay.
+          +//! No provider selection, credential handling, signing, or frame rewriting.
+          +use super::{error_response, HeaderMap, Method, Response, StatusCode};
+          +use crate::bedrock::EventStreamParser;
+          +use axum::body::Body;
+          +use bytes::Bytes;
+          +use futures_util::{stream, Stream, StreamExt};
+          +use std::io;
+          +
+          +pub(super) fn selected(method: &Method, path: &str) -> bool {
+          +    let Some((model, action)) = path.strip_prefix("/model/").and_then(|p| p.rsplit_once('/'))
+          +    else {
+          +        return false;
+          +    };
+          +    *method == Method::POST
+          +        && !model.is_empty()
+          +        && matches!(action, "invoke-with-response-stream" | "converse-stream")
+          +}
+          +
+          +fn binary(headers: &HeaderMap) -> bool {
+          +    let values = headers.get_all("content-type");
+          +    let mut types = values.iter();
+          +    let media = types
+          +        .next()
+          +        .and_then(|v| v.to_str().ok())
+          +        .and_then(|v| v.split(';').next());
+          +    let values = headers.get_all("content-encoding");
+          +    let mut encodings = values.iter();
+          +    media.is_some_and(|v| {
+          +        v.trim()
+          +            .eq_ignore_ascii_case("application/vnd.amazon.eventstream")
+          +    }) && types.next().is_none()
+          +        && encodings
+          +            .next()
+          +            .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
+          +        && encodings.next().is_none()
+          +        && !headers.contains_key("content-range")
+          +}
+          +
+          +fn invalid() -> io::Error {
+          +    io::Error::new(io::ErrorKind::InvalidData, "invalid Bedrock EventStream")
+          +}
+          +
+          +// Forward complete original frames, not reconstructed headers or payloads.
+          +// Drain before reading again. Copy at most a bounded frame into the parser
+          +// even if one transport chunk contains many concatenated events.
+          +fn checked<S, E>(source: S, body_limit: usize) -> impl Stream<Item = io::Result<Bytes>>
+          +where
+          +    S: Stream<Item = Result<Bytes, E>>,
+          +{
+          +    let cap = body_limit.min(32 * 1024 * 1024);
+          +    let parser = EventStreamParser::new().with_max_message_bytes(cap);
+          +    stream::try_unfold(
+          +        (Box::pin(source), parser, Bytes::new()),
+          +        move |(mut source, mut parser, mut pending)| async move {
+          +            loop {
+          +                if let Some((frame, _)) = parser.next_frame().map_err(|_| invalid())? {
+          +                    return Ok(Some((frame, (source, parser, pending))));
+          +                }
+          +                if pending.is_empty() {
+          +                    match source.next().await {
+          +                        Some(Ok(chunk)) => pending = chunk,
+          +                        Some(Err(_)) => return Err(invalid()),
+          +                        None if parser.buffered_len() == 0 => return Ok(None),
+          +                        None => return Err(invalid()),
+          +                    }
+          +                }
+          +                if pending.is_empty() {
+          +                    continue;
+          +                }
+          +                let count = pending.len().min(16 * 1024).min(cap - parser.buffered_len());
+          +                if count == 0 {
+          +                    return Err(invalid());
+          +                }
+          +                parser.push(&pending.split_to(count));
+          +            }
+          +        },
+          +    )
+          +}
+          +
+          +pub(super) async fn relay(upstream: reqwest::Response, limit: usize) -> Response {
+          +    let status = upstream.status();
+          +    let headers = upstream.headers().clone();
+          +    let reject = || error_response(StatusCode::BAD_GATEWAY, "invalid Bedrock EventStream");
+          +    if status != StatusCode::OK || !binary(&headers) {
+          +        return reject();
+          +    }
+          +
+          +    // Reject an empty or invalid first frame before committing HTTP headers.
+          +    // After that, a late CRC, transport, or truncation error aborts the body.
+          +    let mut frames = Box::pin(checked(upstream.bytes_stream(), limit));
+          +    let Some(Ok(first)) = frames.next().await else {
+          +        return reject();
+          +    };
+          +    let mut out = Response::new(Body::from_stream(stream::iter([Ok(first)]).chain(frames)));
+          +    *out.status_mut() = status;
+          +    super::super::copy_response_headers(&mut out, &headers);
+          +    out
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    use crate::bedrock::eventstream::build_chunk_message;
+          +
+          +    #[test]
+          +    fn only_binary_bedrock_streaming_posts_are_selected() {
+          +        for suffix in ["invoke-with-response-stream", "converse-stream"] {
+          +            let path = format!("/model/demo%2Fregion/{suffix}");
+          +            assert!(selected(&Method::POST, &path));
+          +            assert!(!selected(&Method::GET, &path));
+          +        }
+          +        for path in ["/model/demo/invoke", "/model/demo/converse", "/v1/responses"] {
+          +            assert!(!selected(&Method::POST, path));
+          +        }
+          +        let mut h = HeaderMap::new();
+          +        assert!(!binary(&h));
+          +        h.insert("content-type", "text/event-stream".parse().unwrap());
+          +        assert!(!binary(&h));
+          +        h.insert(
+          +            "content-type",
+          +            "Application/Vnd.Amazon.Eventstream; v=1".parse().unwrap(),
+          +        );
+          +        assert!(binary(&h));
+          +        h.insert("content-encoding", "gzip".parse().unwrap());
+          +        assert!(!binary(&h));
+          +        h.insert("content-encoding", "identity".parse().unwrap());
+          +        assert!(binary(&h));
+          +        h.append(
+          +            "content-type",
+          +            "application/vnd.amazon.eventstream".parse().unwrap(),
+          +        );
+          +        assert!(!binary(&h));
+          +    }
+          +
+          +    #[tokio::test]
+          +    async fn complete_binary_frames_survive_fragmentation_and_coalescing() {
+          +        let first = build_chunk_message("one");
+          +        let second = build_chunk_message("two");
+          +        let wire = [first.as_ref(), second.as_ref()].concat();
+          +        for cut in 0..=wire.len() {
+          +            let source = stream::iter([
+          +                Ok::<_, ()>(Bytes::copy_from_slice(&wire[..cut])),
+          +                Ok(Bytes::copy_from_slice(&wire[cut..])),
+          +            ]);
+          +            let mut stream = Box::pin(checked(source, first.len()));
+          +            assert_eq!(stream.next().await.unwrap().unwrap(), first);
+          +            assert_eq!(stream.next().await.unwrap().unwrap(), second);
+          +            assert!(stream.next().await.is_none());
+          +        }
+          +    }
+          +
+          +    #[tokio::test]
+          +    async fn incomplete_or_corrupt_binary_frames_are_never_emitted() {
+          +        let good = build_chunk_message("intact");
+          +        for index in [0, 8, 12, good.len() - 1, good.len()] {
+          +            let mut broken = good.to_vec();
+          +            if index == broken.len() {
+          +                broken.pop();
+          +            } else {
+          +                broken[index] ^= 1;
+          +            }
+          +            let wire = [good.as_ref(), &broken].concat();
+          +            let source = stream::iter([Ok::<_, ()>(Bytes::from(wire))]);
+          +            let mut frames = Box::pin(checked(source, good.len() * 2));
+          +            assert_eq!(frames.next().await.unwrap().unwrap(), good);
+          +            assert!(frames.next().await.unwrap().is_err());
+          +        }
+          +        let source = stream::iter([Ok::<_, ()>(good.clone())]);
+          +        let mut frames = Box::pin(checked(source, good.len() - 1));
+          +        assert!(frames.next().await.unwrap().is_err());
+          +        let source = stream::iter([Ok(good.slice(..10)), Err(())]);
+          +        let mut frames = Box::pin(checked(source, good.len()));
+          +        assert!(frames.next().await.unwrap().is_err());
+          +    }
+          +}
+          diff --git a/crates/headroom-proxy/src/fixed_origin.rs b/crates/headroom-proxy/src/fixed_origin.rs
+          index f2ae8f9874a91b134478e2030937a662df81ea7b..09dcbedd26bc5ba65414419e09680e53ab199900 100644
+          --- a/crates/headroom-proxy/src/fixed_origin.rs
+          +++ b/crates/headroom-proxy/src/fixed_origin.rs
+          @@ -5,6 +5,8 @@
+           mod fixed_compression;
+           pub use fixed_compression::Interceptor;
+           use fixed_compression::{fixed_tool_text::Archive, Policy};
+          +#[path = "fixed_eventstream.rs"]
+          +mod fixed_eventstream;
+           #[path = "fixed_observability.rs"]
+           mod fixed_observability;
+           #[path = "fixed_rollout.rs"]
+          @@ -54,6 +56,7 @@ pub struct FixedProfile {
+               tables: bool,
+               tools: Option<std::path::PathBuf>,
+               vertex: Option<VertexCaller>,
+          +    validate_bedrock_crc: bool,
+               preserve_host: bool,
+               enforce_auth_mode_policy: bool,
+               cache_control_auto_frozen: bool,
+          @@ -69,6 +72,7 @@ impl FixedProfile {
+                       tables: false,
+                       tools: None,
+                       vertex: None,
+          +            validate_bedrock_crc: false,
+                       preserve_host: false,
+                       enforce_auth_mode_policy: true,
+                       cache_control_auto_frozen: true,
+          @@ -126,6 +130,13 @@ impl FixedProfile {
+                   self
+               }
           =ctx=
-           Usage: pass the RequestMetrics records from headroom_analysis.describe_result
-           to MetricHistory, then call get_metrics(), get_summary() or report_data().
-          +report_preview() adds the unpriced report period and recommendations.
-           No SDK import, file access, prices, model calls or implicit collection.
-           Adapted from headroom/{client,storage/sqlite,reporting/generator}.py,
-           af9f752c, © 2025 Headroom Contributors, Apache-2.0.
-          @@ -197,3 +198,65 @@
-                   bars.sort(key=lambda b: b["tokens"], reverse=True)
-                   requests.sort(key=lambda entry: entry["tokens_saved"], reverse=True)
-                   return dict(stats=stats, waste_histogram=bars, top_requests=requests[:10])
+          +    /// Verify raw Bedrock streaming responses before forwarding each frame.
+          +    /// Does not activate native signing or alter the destination.
+          +    pub fn with_bedrock_crc_validation(mut self) -> Self {
+          +        self.validate_bedrock_crc = true;
+          +        self
+          +    }
           +
-          +    def report_preview(self, start_time: datetime | None = None, end_time: datetime | None = None) -> dict[str, Any]:
-          +        """Return v0.46 report inputs without a clock, price lookup, HTML or storage."""
-          +        view = self.report_data(start_time, end_time)
-          +        # Window filtering uses UTC; the report labels the supplied calendar dates.
-          +        if start_time is not None and end_time is not None:
-          +            period = f"{start_time.date()} to {end_time.date()}"
-          +        elif start_time is not None:
-          +            period = f"Since {start_time.date()}"
-          +        elif end_time is not None:
-          +            period = f"Until {end_time.date()}"
-          +        else:
-          +            period = "All time"
-          +        view["period"] = period
-          +        view["stats"]["estimated_savings"] = "unavailable"
-          +        view["recommendations"] = _recommendations(view["stats"], view["waste_histogram"])
-          +        return view
-          +
-          +
-          +def _recommendations(stats, histogram):
-          +    """Keep the order and strict thresholds of the unpriced v0.46 report."""
-          +    totals = {bar["label"]: bar["tokens"] for bar in histogram}
-          +    advice = []
-          +    if stats["avg_cache_alignment"] < 50:
-          +        advice.append(dict(
-          +            title="Improve Cache Alignment",
-          +            description="Your cache alignment score is low. Consider moving dynamic content "
-          +                        "(dates, timestamps, session IDs) out of system prompts into user messages.",
-          +        ))
-          +    if totals["Tool JSON Bloat"] > 10_000:
-          +        advice.append(dict(
-          +            title="Enable Tool Output Compression",
-          +            description=f"Detected {totals['Tool JSON Bloat']:,} tokens of tool JSON bloat. "
-          +                        "Switch to 'optimize' mode and configure tool profiles to compress large tool outputs.",
-          +        ))
-          +    if totals["History Bloat"] > 50_000:
-          +        advice.append(dict(
-          +            title="Review Rolling Window Settings",
-          +            description=f"Detected {totals['History Bloat']:,} tokens of history bloat. "
-          +                        "Consider reducing keep_last_turns or increasing output_buffer_tokens.",
-          +        ))
-          +    audit, optimize = stats["audit_count"], stats["optimize_count"]
-          +    if audit > 2 * optimize:
-          +        advice.append(dict(
-          +            title="Switch to Optimize Mode",
-          +            description=f"{audit} requests in audit mode vs {optimize} in optimize. "
-          +                        "Consider switching default_mode to 'optimize' to realize token savings.",
-          +        ))
-          +    saved = stats["total_tokens_saved"]
-          +    if saved > 0:
-          +        advice.append(dict(
-          +            title="Continue Monitoring",
-          +            description=f"You've saved {saved:,} tokens so far. "
-          +                        f"Estimated cost savings: {stats['estimated_savings']}. Keep up the good work!",
-          +        ))
-          +    else:
-          +        advice.append(dict(
-          +            title="Get Started",
-          +            description="No optimizations applied yet. Try setting headroom_mode='optimize' "
-          +                        "on your next request to start seeing token savings.",
-          +        ))
-          +    return advice
-          diff --git a/adapters/python-compat/verify_metric_history.py b/adapters/python-compat/verify_metric_history.py
-          index cd868e24593bb71c2b4342d30ca33fbccf5d15ec..844ca5ff457d4989ccc0c7360d094aad57082cd6 100644
-          --- a/adapters/python-compat/verify_metric_history.py
-          +++ b/adapters/python-compat/verify_metric_history.py
-          @@ -41,7 +41,44 @@
-               return records
+               /// Dedicated caller-bearer scope; no generic relay or ADC. Only
+               /// synthetic loopback fixtures can opt in to reversible tables.
+               pub fn with_vertex_caller(mut self, config: VertexCaller) -> Self {
+          @@ -143,6 +154,7 @@ struct Target {
+               interceptor: Option<Policy>,
+               tool_archive: Option<Archive>,
+               vertex: Option<fixed_vertex::Scope>,
+          +    validate_bedrock_crc: bool,
+               preserve_host: bool,
+               enforce_auth_mode_policy: bool,
+               listen: SocketAddr,
+          @@ -230,6 +242,7 @@ impl FixedOrigin {
+                       tables,
+                       tools,
+                       vertex,
+          +            validate_bedrock_crc,
+                       preserve_host,
+                       enforce_auth_mode_policy,
+                       cache_control_auto_frozen,
+          @@ -249,6 +262,9 @@ impl FixedOrigin {
+                       .map(|config| fixed_vertex::Scope::new(config, &self.upstream, self.max_body_bytes))
+                       .transpose()?;
+                   if let Some(scope) = &vertex {
+          +            if validate_bedrock_crc {
+          +                return Err(invalid("Bedrock CRC validation is incompatible with Vertex"));
+          +            }
+                       let local_tables = tables
+                           && interceptor.is_some()
+                           && scope.is_fixture()
+          @@ -381,6 +397,7 @@ impl FixedOrigin {
+                       interceptor,
+                       tool_archive: tools.map(Archive::create).transpose()?,
+                       vertex,
+          +            validate_bedrock_crc,
+                       preserve_host,
+                       enforce_auth_mode_policy,
+                       metrics_require_loopback: self.metrics_require_loopback,
+          @@ -675,6 +692,7 @@ async fn forward(
+                   return error_response(StatusCode::BAD_REQUEST, "upstream path cannot be preserved");
+               }
+               let responses = path == "/v1/responses";
+          +    let check_crc = t.validate_bedrock_crc && fixed_eventstream::selected(req.method(), path);
+               let selected = t.interceptor.as_ref().and_then(|policy| {
+                   Policy::select(req.method(), path, req.headers()).map(|lane| {
+                       let mode = req
+          @@ -791,6 +809,9 @@ async fn forward(
+                   .send()
+                   .await;
+               let mut response = match response {
+          +        Ok(r) if check_crc && r.status().is_success() => {
+          +            fixed_eventstream::relay(r, t.max_body).await
+          +        }
+                   Ok(r) if responses && !t.enable_responses_streaming => {
+                       let status = r.status();
+                       let headers = r.headers().clone();
+          diff --git a/crates/headroom-proxy/src/fixed_rollout.rs b/crates/headroom-proxy/src/fixed_rollout.rs
+          index 7b344d78e61ad74038b96455d0c6b6e441283641..4a69610487426f9eaa013c65c4f2aaf69a5d3efd 100644
+          --- a/crates/headroom-proxy/src/fixed_rollout.rs
+          +++ b/crates/headroom-proxy/src/fixed_rollout.rs
+          @@ -123,7 +123,9 @@ impl Rollout {
+                   Self {
+                       channel: RolloutChannel::Stable,
+                       requested: RolloutFeatures {
+          -                responses: requested || enabled,
+          +                // Library callers may inherit the stable default without
+          +                // explicitly requesting streaming. Preserve that distinction.
+          +                responses: requested,
+                           ..Default::default()
+                       },
+                       disabled: RolloutFeatures {
+          @@ -159,6 +161,8 @@ impl Rollout {
+                   {
+                       let (enabled, decision) = if disabled {
+                           (false, "disabled")
+          +            } else if !requested && feature["default_enabled_in"] == "stable" {
+          +                (true, "default")
+                       } else if !requested {
+                           (false, "not_requested")
+                       } else if available {
+          @@ -258,6 +262,32 @@ mod tests {
+                   }
+               }
           =ctx=
-          =ctx=
-          +def _threshold_rows(extra):
-          +    # Reach all four strict recommendation boundaries together, then cross them.
-          +    score = 50 - extra
-          +    rows = [RequestMetrics("tool", _START, "demo", False, "optimize", 60_000 + 2 * extra, 0,
-          +                           cache_alignment_score=score, waste_signals={"json_bloat": 10_000 + extra,
-          +                                                                      "reread": 12, "reread_compressed": 8})]
-          +    return rows + [RequestMetrics(str(i), _START, "demo", False, "audit", 0, 0,
-          +                                  cache_alignment_score=score) for i in range(2 + extra)]
+          +    #[test]
+          +    fn library_default_keeps_the_stream_on_without_inventing_a_request() {
+          +        for (requested, enabled, decision) in [
+          +            (false, true, "default"),
+          +            (true, true, "explicit"),
+          +            (false, false, "disabled"),
+          +            (true, false, "disabled"),
+          +        ] {
+          +            let rollout = Rollout::for_streaming(requested, enabled);
+          +            let snapshot = rollout.snapshot();
+          +            let feature = &snapshot["features"][2];
+          +            assert_eq!(feature["requested"], requested);
+          +            assert_eq!(feature["disabled"], !enabled);
+          +            assert_eq!(feature["enabled"], rollout.responses_enabled());
+          +            assert_eq!(rollout.responses_enabled(), enabled);
+          +            assert_eq!(feature["decision"], decision);
+          +            if !requested && enabled {
+          +                // Stable v0.46 registry with no requests or vetoes.
+          +                assert_eq!(
+          +                    snapshot["snapshot_digest"],
+          +                    "sha256:96a0f640534ee4b1e19cc537db711ed27cede4464a9764f91c0fcf5105ea9345"
+          +                );
+          +            }
+          +        }
+          +    }
           +
-          +
-           class HistoryTests(unittest.TestCase):
-          +    def test_report_preview(self):
-          +        for records, titles in (
-          +            ([], ["Improve Cache Alignment", "Get Started"]),
-          +            (_records()[:1], ["Improve Cache Alignment", "Get Started"]),
-          +            (_threshold_rows(0), ["Continue Monitoring"]),
-          +            (_threshold_rows(1), ["Improve Cache Alignment", "Enable Tool Output Compression",
-          +                                  "Review Rolling Window Settings", "Switch to Optimize Mode", "Continue Monitoring"]),
-          +        ):
-          +            history = MetricHistory(records)
-          +            view = history.report_preview()
-          +            self.assertEqual([r["title"] for r in view["recommendations"]], titles)
-          +            self.assertEqual(view["stats"]["estimated_savings"], "unavailable")
-          +            self.assertEqual(view["period"], "All time")
-          +            view["recommendations"].clear()
-          +            self.assertEqual(len(history.report_preview()["recommendations"]), len(titles))
-          +            self.assertNotIn("estimated_savings", history.report_data()["stats"])
-          +            self.assertNotIn("estimated_savings", history.get_summary())
-          +        # Calendar labels stay local even when the UTC interval crosses midnight.
-          +        history = MetricHistory(_records())
-          +        start = datetime(2026, 1, 1, tzinfo=_JST)
-          +        end = _START.replace(tzinfo=timezone.utc)
-          +        self.assertEqual(history.report_preview(start)["period"], "Since 2026-01-01")
-          +        self.assertEqual(history.report_preview(end_time=end)["period"], "Until 2026-01-01")
-          +        view = history.report_preview(start, end)
-          +        self.assertEqual(view["period"], "2026-01-01 to 2026-01-01")
-          +        self.assertEqual(view["stats"]["total_requests"], 2)
-          +
-               def test_summary_is_not_page_limited_or_clamped(self):
-                   history = MetricHistory(_records())
-                   self.assertEqual(len(history.get_metrics()), 100)
-          @@ -148,6 +185,32 @@
+               #[test]
+               fn legacy_veto_and_disabled_set_win_without_losing_requested_intent() {
+                   let features = "CANARY-Probe;native-bedrock, OpenAI-Responses-Streaming"
+          diff --git a/crates/headroom-proxy/src/fixed_tables.rs b/crates/headroom-proxy/src/fixed_tables.rs
+          index ead033e399866e0675d2118e16f7dc43a96800e7..8079b5d6087a089caf8385588549f63a27d9bfb2 100644
+          --- a/crates/headroom-proxy/src/fixed_tables.rs
+          +++ b/crates/headroom-proxy/src/fixed_tables.rs
+          @@ -153,6 +153,71 @@ pub(super) fn apply(lane: Lane, body: &mut Value) -> bool {
+               true
+           }
           =ctx=
-          =ctx=
-           class PairedHistoryTests(unittest.TestCase):
-          +    def test_unpriced_report_inputs(self):
-          +        import headroom as sdk
-          +        from headroom.reporting.generator import (
-          +            _build_waste_histogram, _generate_recommendations, _get_top_waste_requests,
-          +        )
-          +        from headroom.storage import SQLiteStorage
+          +/// Handle an unmarked Anthropic tool pair after ordinary text turns.
+          +/// Keep this separate from slot(): other profiles use that validator too.
+          +/// The caller has already admitted the original, duplicate-free JSON body.
+          +pub(super) fn paired_table(raw: &[u8], body: &Value) -> Option<Vec<u8>> {
+          +    let messages = body.get("messages")?.as_array()?;
+          +    let [prefix @ .., invocation, output] = messages.as_slice() else {
+          +        return None;
+          +    };
+          +    if prefix.len() > 31
+          +        || (!prefix.is_empty() && prefix.len().is_multiple_of(2))
+          +        || !prefix.iter().enumerate().all(|(index, message)| {
+          +            let role = if index % 2 == 0 { "user" } else { "assistant" };
+          +            keys(message, &["role", "content"])
+          +                && message["role"] == role
+          +                && message["content"].is_string()
+          +        })
+          +        || !keys(invocation, &["role", "content"])
+          +        || invocation["role"] != "assistant"
+          +    {
+          +        return None;
+          +    }
+          +    let [call] = invocation.get("content")?.as_array()?.as_slice() else {
+          +        return None;
+          +    };
+          +    if !keys(call, &["type", "id", "name", "input"])
+          +        || call["type"] != "tool_use"
+          +        || !id(&call["name"])
+          +        || call["name"]
+          +            .as_str()?
+          +            .to_ascii_lowercase()
+          +            .ends_with("headroom_retrieve")
+          +        || !call["input"].is_object()
+          +        || call["id"] != output["content"][0]["tool_use_id"]
+          +    {
+          +        return None;
+          +    }
           +
-          +        for rows in ([], _records(), _threshold_rows(0), _threshold_rows(1)):
-          +            history = MetricHistory(rows)
-          +            with SQLiteStorage(":memory:") as store:
-          +                for row in rows:
-          +                    store.save(sdk.RequestMetrics(**asdict(row)))
-          +                for lo, hi, period in ((None, None, "All time"), (_START, None, "Since 2026-01-01"),
-          +                                       (None, _START, "Until 2026-01-01"),
-          +                                       (_START + timedelta(days=1), _START, "2026-01-02 to 2026-01-01")):
-          +                    stats = store.get_summary_stats(lo, hi)
-          +                    before, after = stats["total_tokens_before"], stats["total_tokens_after"]
-          +                    stats["tpm_multiplier"] = before / max(after, 1) if before else 1.0
-          +                    stats["estimated_savings"] = "unavailable"
-          +                    bars = _build_waste_histogram(store, lo, hi)
-          +                    top = _get_top_waste_requests(store, lo, hi)
-          +                    self.assertEqual(history.report_preview(lo, hi), dict(
-          +                        period=period, stats=stats, waste_histogram=bars, top_requests=top,
-          +                        recommendations=_generate_recommendations(stats, bars, top),
-          +                    ))
+          +    // Validate the single result with the same envelope, id and marker
+          +    // checks as the single-message path. Never normalize the original.
+          +    let mut probe = body.clone();
+          +    let last = messages.len() - 1;
+          +    probe["messages"].as_array_mut()?.drain(..last);
+          +    let text = slot(Lane::Anthropic, &mut probe)?.as_str()?;
+          +    let encoded = serde_json::to_string(text).ok()?;
+          +    let (start, end) = std::str::from_utf8(raw).ok()?.split_once(&encoded)?;
+          +    if end.contains(&encoded) {
+          +        return None;
+          +    }
+          +    let preview = table(text)?;
+          +    let replacement = serde_json::to_string(&preview).ok()?;
+          +    if replacement.len() >= encoded.len() {
+          +        return None;
+          +    }
+          +    let wire = [start, &replacement, end].concat();
+          +    // A literal elsewhere in the request must never be mistaken for the
+          +    // result, including when the result uses alternate JSON escapes.
+          +    let mut check: Value = serde_json::from_str(&wire).ok()?;
+          +    let field = check.pointer_mut(&format!("/messages/{last}/content/0/content"))?;
+          +    if field.as_str()? != preview.as_str() {
+          +        return None;
+          +    }
+          +    *field = Value::String(text.to_owned());
+          +    (check == *body).then(|| wire.into_bytes())
+          +}
           +
-               def test_public_create_usage_failure_and_stream_close(self):
-                   from headroom.tokenizers.estimator import EstimatingTokenCounter
-          =ctx=
-          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
-          index 4d7345e6436ff9c920e394e452086034afba02b8..77ba405fda229195f2bdbc056d668e3455aa1566 100644
-          --- a/adapters/python-compat/README.md
-          +++ b/adapters/python-compat/README.md
-          @@ -708,6 +708,14 @@
-           page contains at most 100 rows. Summaries retain signed token changes.
-           For numerical report inputs without the SDK, call
-           `headroom_metric_history.MetricHistory(records).report_data()`.
-          +Use `MetricHistory(records).report_preview(start_time, end_time)` for the
-          +same snapshot with a date range and ordered v0.46.0 recommendations. Both
-          +times are optional. The label uses the supplied dates; filtering uses UTC.
-          +Fixed-offset bounds are a local extension: the upstream SQLite report
-          +helpers compare against naive UTC rows and can reject aware bounds.
-          +Monetary savings are always `"unavailable"`, not a quote or a charge.
-          +This is only the unpriced data for `generate_report`, not an SDK store,
-          +HTML renderer or file writer. Treat labels and IDs as untrusted plain text.
-          =ctx=
-           The focused `verify_metric_history.py --reference` checks the snapshot
-           against v0.46.0 SQLite and a synthetic transport. The full reference
+           #[cfg(test)]
+           mod tests {
+               use super::*;
           FN_PATCH2
+      - name: Reviewed product diff 3 of 4 (ctx marks one blank context space)
+        run: |
+          set -euo pipefail
+          : <<'FN_PATCH3'
+          diff --git a/crates/headroom-proxy/src/gemini_batch/wire_046.rs b/crates/headroom-proxy/src/gemini_batch/wire_046.rs
+          index 8f497936ba31bcf9f008d9125d52320634a18808..a76d0bfd6611313a69234eea0b5cf5080b2810eb 100644
+          --- a/crates/headroom-proxy/src/gemini_batch/wire_046.rs
+          +++ b/crates/headroom-proxy/src/gemini_batch/wire_046.rs
+          @@ -115,11 +115,7 @@ impl Binding {
+                   })
+               }
+          =ctx=
+          -    // Mirrors the release's _gemini_contents_to_messages and inverse for
+          -    // plain text only. Non-text parts (including signatures) never get
+          -    // dropped. A short plain sibling may receive the default role only,
+          -    // and is never authorized for retrieval.
+          -    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
+          +    fn user_text(request: &Value) -> Option<String> {
+                   if !request
+                       .as_object()?
+                       .keys()
+          @@ -146,16 +142,10 @@ impl Binding {
+                   if source.trim().is_empty() || source.len() > 128 * 1024 || contains_ccr_marker(&source) {
+                       return None;
+                   }
+          -        if !source.trim_start().starts_with('[') {
+          -            if source.len() > 256
+          -                || turn["parts"].as_array()?.len() != 1
+          -                || request.get("systemInstruction").is_some()
+          -            {
+          -                return None;
+          -            }
+          -            request["contents"][0]["role"] = json!("user");
+          -            return Some(false);
+          -        }
+          +        Some(source)
+          +    }
+          +
+          +    fn normalize_system(request: &mut Value) -> Option<()> {
+                   if let Some(system) = request.get_mut("systemInstruction") {
+                       let joined = text(system)?;
+                       if system.get("role").is_some_and(|v| v != "system")
+          @@ -171,6 +161,41 @@ impl Binding {
+                       }
+                       *system = json!({"parts":[{"text":joined}]});
+                   }
+          +        Some(())
+          +    }
+          +
+          +    // The format profile never compresses, stores or authorizes retrieval.
+          +    // Keep this separate from the eligibility checks on the array profiles.
+          +    pub(crate) fn format_text(request: &Value) -> Option<Value> {
+          +        let source = Self::user_text(request)?;
+          +        if let Some(system) = request.get("systemInstruction") {
+          +            if system["parts"].as_array()?.len() > 512 {
+          +                return None;
+          +            }
+          +        }
+          +        let mut normalized = request.clone();
+          +        Self::normalize_system(&mut normalized)?;
+          +        normalized["contents"] = json!([{"role":"user","parts":[{"text":source}]}]);
+          +        Some(normalized)
+          +    }
+          +
+          +    // Mirrors the release's _gemini_contents_to_messages and inverse for
+          +    // plain text only. Non-text parts (including signatures) never get
+          +    // dropped. A short plain sibling may receive the default role only,
+          +    // and is never authorized for retrieval.
+          +    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
+          +        let source = Self::user_text(request)?;
+          +        if !source.trim_start().starts_with('[') {
+          +            if source.len() > 256
+          +                || request["contents"][0]["parts"].as_array()?.len() != 1
+          +                || request.get("systemInstruction").is_some()
+          +            {
+          +                return None;
+          +            }
+          +            request["contents"][0]["role"] = json!("user");
+          +            return Some(false);
+          +        }
+          +        Self::normalize_system(request)?;
+                   // The release's batch example omits role, which defaults to user.
+                   request["contents"][0]["role"] = json!("user");
+                   request["contents"][0]["parts"] = json!([{"text":source}]);
+          diff --git a/crates/headroom-proxy/src/gemini_batch_runtime.rs b/crates/headroom-proxy/src/gemini_batch_runtime.rs
+          index 12ce2445e4e1592358822513c99d803b20f77082..e6a13251bfb2d5dab063c5ad9a5171e3601ed72a 100644
+          --- a/crates/headroom-proxy/src/gemini_batch_runtime.rs
+          +++ b/crates/headroom-proxy/src/gemini_batch_runtime.rs
+          @@ -36,7 +36,17 @@ type Headers = Vec<(String, String)>;
+           #[derive(Clone, Default)]
+           pub(in crate::server) struct BatchRuntime {
+               pool: Option<Arc<Pool>>,
+          -    wire_only: bool,
+          +    fallback: Fallback,
+          +}
+          +
+          +// Formatting never creates a continuation pool or a cache entry. A
+          +// rejected explicit profile must not fall through to regular optimization.
+          +#[derive(Clone, Copy, Default, PartialEq, Eq)]
+          +pub(super) enum Fallback {
+          +    #[default]
+          +    Optimize,
+          +    Preserve,
+          +    Format,
+           }
+          =ctx=
+           #[derive(Clone, Copy, PartialEq, Eq)]
+          @@ -186,23 +196,43 @@ impl BatchRuntime {
+                       Ok("" | "0") => WireProfile::Off,
+                       Ok("1") => WireProfile::Single,
+                       Ok("extended") => WireProfile::Extended,
+          +            Ok("format") if !state.config.lossless && state.config.frozen_message_count == 0 => {
+          +                return Self {
+          +                    pool: None,
+          +                    fallback: Fallback::Format,
+          +                }
+          +            }
+                       _ => {
+                           return Self {
+                               pool: None,
+          -                    wire_only: true,
+          +                    fallback: Fallback::Preserve,
+                           }
+                       }
+                   };
+                   Self {
+                       pool: Self::enable(state, wire),
+          -            wire_only: wire.explicit(),
+          +            fallback: if wire.explicit() {
+          +                Fallback::Preserve
+          +            } else {
+          +                Fallback::Optimize
+          +            },
+                   }
+               }
+          =ctx=
+          -    pub(super) fn requires_wire(req: &Request) -> bool {
+          -        req.extensions()
+          +    pub(super) fn fallback(req: &Request, path_query: &str, route: Route<'_>) -> Fallback {
+          +        if route.op != Operation::Batch {
+          +            return Fallback::Optimize;
+          +        }
+          +        let mode = req
+          +            .extensions()
+                       .get::<Self>()
+          -            .is_some_and(|runtime| runtime.wire_only)
+          +            .map(|s| s.fallback)
+          +            .unwrap_or_default();
+          +        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+          +        if mode == Fallback::Format && !Self::plain(path, req.headers()) {
+          +            return Fallback::Preserve;
+          +        }
+          +        mode
+               }
+          =ctx=
+               fn enable(state: &ProxyState, wire: WireProfile) -> Option<Arc<Pool>> {
+          @@ -240,15 +270,7 @@ impl BatchRuntime {
+                   Some(Arc::new(pool))
+               }
+          =ctx=
+          -    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
+          -        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
+          -        if route.provider != Provider::Gemini
+          -            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
+          -        {
+          -            return None;
+          -        }
+          -        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+          -        let headers = req.headers();
+          +    fn plain(path: &str, headers: &HeaderMap) -> bool {
+                   if path.contains('?')
+                       || !can_parse(headers)
+                       || headers.get_all("content-type").iter().count() > 1
+          @@ -274,6 +296,21 @@ impl BatchRuntime {
+                       .iter()
+                       .any(|k| headers.contains_key(*k))
+                   {
+          +            return false;
+          +        }
+          +        true
+          +    }
+          +
+          +    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
+          +        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
+          +        if route.provider != Provider::Gemini
+          +            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
+          +        {
+          +            return None;
+          +        }
+          +        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+          +        let headers = req.headers();
+          +        if !Self::plain(path, headers) {
+                       return None;
+                   }
+                   let project_prefix = req.uri().path().strip_suffix(path)?;
+          @@ -311,6 +348,44 @@ impl BatchRuntime {
+               }
+           }
+          =ctx=
+          +// Mirrors the af9f752 text-only message round trip, independently of
+          +// SmartCrusher. Validate the whole envelope before emitting any change.
+          +// No synthetic tool, storage key, savings claim, or extra upstream call.
+          +pub(super) fn format_inline(mut body: Value, len: usize) -> Option<Bytes> {
+          +    if len > CREATE_LIMIT || body.as_object()?.len() != 1 || body["batch"].as_object()?.len() != 1 {
+          +        return None;
+          +    }
+          +    requests(&body)?;
+          +    let rows = body
+          +        .get_mut("batch")?
+          +        .get_mut("input_config")?
+          +        .get_mut("requests")?
+          +        .get_mut("requests")?
+          +        .as_array_mut()?;
+          +    let mut changed = false;
+          +    for row in rows {
+          +        let id = key(row)?;
+          +        if row.as_object()?.len() != 2
+          +            || !Wire046::valid_annotations(&row["metadata"])
+          +            || id.len() > 256
+          +            || id.trim() != id
+          +            || id.chars().any(char::is_control)
+          +        {
+          +            return None;
+          +        }
+          +        let request = row.get("request")?;
+          +        let normalized = Wire046::format_text(request)?;
+          +        changed |= *request != normalized;
+          +        // Match batch.py's row field order when rewriting a batch.
+          +        *row = json!({"request":normalized,"metadata":row["metadata"]});
+          +    }
+          +    if !changed {
+          +        return None;
+          +    }
+          +    let bytes = serde_json::to_vec(&body).ok()?;
+          +    (bytes.len() <= CREATE_LIMIT).then(|| Bytes::from(bytes))
+          +}
+          +
+           // Authenticate against exactly the header channel used on both requests.
+           // No truncation/sanitization of project names before hashing. Length framing
+           // avoids identity collisions; a per-listener salt keeps digests unlinkable.
+          diff --git a/crates/headroom-proxy/src/gemini_compat.rs b/crates/headroom-proxy/src/gemini_compat.rs
+          index 5a3582e958ade489a04ec44bc78a008e62415ad0..75afb9745a9147eb28fedfe54b3d6262dac8bce4 100644
+          --- a/crates/headroom-proxy/src/gemini_compat.rs
+          +++ b/crates/headroom-proxy/src/gemini_compat.rs
+          @@ -478,6 +478,7 @@ struct Preparation {
+               model: Option<String>,
+               daily: bool,
+               replacement: Option<(Bytes, CompressionSummary)>,
+          +    formatted: Option<Bytes>,
+               batch: Option<batch_runtime::Transaction>,
+               inline_batch: bool,
+           }
+          @@ -534,7 +535,7 @@ async fn prepare(
+               headers: &HeaderMap,
+               body: &Bytes,
+               candidate: Option<batch_runtime::Candidate>,
+          -    strict_batch: bool,
+          +    fallback: batch_runtime::Fallback,
+           ) -> Result<Preparation, PrepareError> {
+               let cloud = route.provider == Provider::CloudCode;
+               if route.op == Operation::Passthrough {
+          @@ -610,15 +611,21 @@ async fn prepare(
+                   let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
+                   // Rejected opt-in wire fixtures must remain byte-identical, even
+                   // when they would otherwise qualify for ordinary lossless rewriting.
+          -        let replacement = if skip || strict_batch {
+          +        let replacement = if !skip && fallback == batch_runtime::Fallback::Optimize {
+          +            optimize(&state, &mut value, &model, op, cloud, body.len())
+          +        } else {
+                       None
+          +        };
+          +        let formatted = if !skip && inline_batch && fallback == batch_runtime::Fallback::Format {
+          +            batch_runtime::format_inline(value, body.len())
+                   } else {
+          -            optimize(&state, &mut value, &model, op, cloud, body.len())
+          +            None
+                   };
+                   Ok(Preparation {
+                       model: Some(model),
+                       daily,
+                       replacement,
+          +            formatted,
+                       batch: None,
+                       inline_batch,
+                   })
+          @@ -660,7 +667,7 @@ pub(super) async fn forward(
+                   Ok(value) => value,
+                   Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid upstream override"),
+               };
+          -    let strict_batch = route.op == Operation::Batch && BatchRuntime::requires_wire(&req);
+          +    let fallback = BatchRuntime::fallback(&req, path_query, route);
+               let candidate = BatchRuntime::capture(&req, path_query, route);
+               let body = match Bytes::from_request(req, &state).await {
+                   Ok(raw) => raw,
+          @@ -669,7 +676,7 @@ pub(super) async fn forward(
+               if let Some(response) = quota(&state, route.op, body.len()) {
+                   return response;
+               }
+          -    let prepared = match prepare(&state, route, &headers, &body, candidate, strict_batch).await {
+          +    let prepared = match prepare(&state, route, &headers, &body, candidate, fallback).await {
+                   Ok(p) => p,
+                   Err(PrepareError::CloudCode) => {
+                       return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request")
+          @@ -704,7 +711,7 @@ pub(super) async fn forward(
+               }
+               let (body, mut summary) = match prepared.replacement {
+                   Some((bytes, summary)) => (bytes, Some(summary)),
+          -        None => (body, None),
+          +        None => (prepared.formatted.unwrap_or(body), None),
+               };
+               let options = ForwardOptions {
+                   base_override: base_override.as_ref(),
+          FN_PATCH3
+      - name: Reviewed product diff 4 of 4 (ctx marks one blank context space)
+        run: |
+          set -euo pipefail
+          : <<'FN_PATCH4'
+          diff --git a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
+          index d48f2b788a0678571a53757f8ef5e739b200787e..393b5acf924517d1de59cd65b3020d726eeb5b83 100644
+          --- a/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
+          +++ b/crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs
+          @@ -837,3 +837,124 @@ async fn release_threshold_updates_only_the_sample_and_reuses_one_replay() {
+               );
+               server.abort();
+           }
+          +
+          +// af9f752c handlers/gemini.py text round trip, then handlers/batch.py
+          +// request + metadata, compact UTF-8. Check bytes, not unordered JSON.
+          +const FORMAT_IN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"parts":[{"text":"棚卸"},{"text":"B."}]}],"tools":[],"systemInstruction":{"role":"system","parts":[{"text":"A."},{"text":"B."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
+          +const FORMAT_GOLDEN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"role":"user","parts":[{"text":"棚卸\nB."}]}],"tools":[],"systemInstruction":{"parts":[{"text":"A.\nB."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
+          +
+          +async fn format_pair(app: &Proxy, provider: &Provider, wire: &str, input: &str, expected: &str) {
+          +    assert_eq!(app.create(input).await, ACCEPTED);
+          +    assert_eq!(start_poll(app).await.unwrap(), wire);
+          +    let calls = take(provider);
+          +    assert_eq!(calls.len(), 2, "only the caller's create and poll");
+          +    assert_eq!(calls[0].method, Method::POST);
+          +    assert_eq!(
+          +        calls[0].uri,
+          +        "/operator/v1beta/models/gemini-2.5-flash:batchGenerateContent"
+          +    );
+          +    assert!(calls[0].data.as_ref() == expected.as_bytes());
+          +    assert_eq!(calls[1].method, Method::GET);
+          +    assert_eq!(calls[1].uri, "/operator/v1beta/batches/run-1");
+          +    assert!(calls[1].data.is_empty());
+          +}
+          +
+          +#[tokio::test]
+          +async fn format_only_matches_pinned_inline_bytes_without_retrieval_or_savings() {
+          +    let _settings = SETTINGS.lock().await;
+          +    let (row, text, compact) = fixture();
+          +    // Even a completed poll naming the right compact content must not start a turn.
+          +    let wire = status(&ccr_hash12(&compact)).to_string();
+          +    let (base, provider, server) = start_mock(&wire).await;
+          +    configure(&base, "3");
+          +    std::env::set_var(WIRE, "format");
+          +    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+          +    let app = Proxy::start(false, false, None).await;
+          +    std::env::remove_var(WIRE);
+          +    std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
+          +    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
+          +
+          +    let mut omitted = row.clone();
+          +    omitted["request"]["contents"][0]
+          +        .as_object_mut()
+          +        .unwrap()
+          +        .remove("role");
+          +    let mut multipart = row.clone();
+          +    let parts: Vec<_> = text.lines().map(|line| json!({"text":line})).collect();
+          +    multipart["request"]["contents"][0]["parts"] = Value::Array(parts);
+          +    let mut system = row.clone();
+          +    system["request"]["systemInstruction"] =
+          +        json!({"role":"system","parts":[{"text":"A."},{"text":"B."}]});
+          +    let mut target = json!({"request":row["request"],"metadata":row["metadata"]});
+          +    let expected = create(json!([target]));
+          +    for input in [omitted, multipart] {
+          +        format_pair(&app, &provider, &wire, &create(json!([input])), &expected).await;
+          +    }
+          +    target["request"]["systemInstruction"] = json!({"parts":[{"text":"A.\nB."}]});
+          +    format_pair(
+          +        &app,
+          +        &provider,
+          +        &wire,
+          +        &create(json!([system])),
+          +        &create(json!([target])),
+          +    )
+          +    .await;
+          +    assert_eq!(
+          +        app.state
+          +            .requests_compressed
+          +            .load(std::sync::atomic::Ordering::Relaxed),
+          +        0
+          +    );
+          +    let store = app.state.store.as_ref().unwrap();
+          +    assert!(store.retrieve(&ccr_hash(&text)).is_none());
+          +    assert!(store.retrieve(&ccr_hash12(&compact)).is_none());
+          +    server.abort();
+          +}
+          +
+          +#[tokio::test]
+          +async fn format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless() {
+          +    let _settings = SETTINGS.lock().await;
+          +    let wire = status("0123456789ab").to_string();
+          +    let (base, provider, server) = start_mock(&wire).await;
+          +    configure(&base, "1");
+          +    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+          +    let ordinary = Proxy::start(false, false, None).await;
+          +    std::env::set_var(WIRE, "format");
+          +    let lossless = Proxy::start(false, true, None).await;
+          +    let app = Proxy::start(true, false, None).await;
+          +    std::env::remove_var(WIRE);
+          +    for untouched in [ordinary, lossless] {
+          +        format_pair(&untouched, &provider, &wire, FORMAT_IN, FORMAT_IN).await;
+          +    }
+          +    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
+          +    let body: Value = serde_json::from_str(FORMAT_IN).unwrap();
+          +    let first = &body["batch"]["input_config"]["requests"]["requests"][0];
+          +    let opaque = json!({"metadata":{"key":"second"},"request":{
+          +        "contents":[{"parts":[{"text":"Keep.","thoughtSignature":"opaque"}]}]
+          +    }});
+          +    for original in [
+          +        create(json!([first, opaque])),
+          +        create(json!([first, first])),
+          +        FORMAT_IN.replace("input_config", "inputConfig"),
+          +        FORMAT_IN.replace("棚卸", "<<ccr:abcdef123456>>"),
+          +        FORMAT_IN.replace("棚卸", "  ").replace("B.", "  "),
+          +        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_owned(),
+          +    ] {
+          +        format_pair(&app, &provider, &wire, &original, &original).await;
+          +    }
+          +    for (header, value) in [("x-headroom-bypass", "1"), ("x-headroom-mode", "passthrough")] {
+          +        let response = app
+          +            .request(Method::POST, CREATE)
+          +            .header("x-goog-api-key", KEY)
+          +            .header(header, value)
+          +            .body(FORMAT_IN)
+          +            .send()
+          +            .await
+          +            .unwrap();
+          +        assert_eq!(response.text().await.unwrap(), ACCEPTED);
+          +        let calls = take(&provider);
+          +        assert_eq!(calls.len(), 1);
+          +        assert_eq!(calls[0].data, FORMAT_IN.as_bytes());
+          +    }
+          +    server.abort();
+          +}
+          diff --git a/docs/compatibility-046.md b/docs/compatibility-046.md
+          index 63b72198196339a4895b5fb609b4e3412814924b..d30c99023eb3247f09d9c00a73eb4a964f724250 100644
+          --- a/docs/compatibility-046.md
+          +++ b/docs/compatibility-046.md
+          @@ -173,10 +173,13 @@ cost/decision vectors byte for byte. It never prints header values.
+          =ctx=
+           ### Dedicated Vertex caller profile
+          =ctx=
+          -For Anthropic on Vertex, `--vertex-caller-project PROJECT` and
+          -`--vertex-region REGION` together restrict **one** listener to the
+          -corresponding `https://REGION-aiplatform.googleapis.com` origin. Do not
+          -reuse this listener for generic forwarding. It accepts only JSON POSTs to
+          +For Anthropic on Vertex, `--vertex-caller-project PROJECT` requires an
+          +explicit location. Use `--vertex-region REGION` or set
+          +`HEADROOM_PROXY_VERTEX_REGION`. A flag takes precedence, and the environment
+          +variable alone does not activate Vertex. The selected project and region restrict
+          +**one** listener to the corresponding `https://REGION-aiplatform.googleapis.com`
+          +origin. Do not reuse this listener for generic forwarding. It accepts only
+          +JSON POSTs to
+           `/v1beta1/projects/PROJECT/locations/REGION/publishers/anthropic/models/MODEL:rawPredict`
+           and `:streamRawPredict`, optionally `alt=json` or `alt=sse` respectively.
+           Use a plain Claude identifier, optionally suffixed with `@YYYYMMDD`.
+          @@ -393,6 +396,17 @@ generation request. A separate, **non-default** array profile requires
+           billable. The limit is one per eligible row unless the operator sets
+           `HEADROOM_GEMINI_BATCH_MAX_ROUNDS=2` or `3`.
+          =ctx=
+          +For **formatting only**, set `HEADROOM_GEMINI_BATCH_WIRE_046=format`.
+          +This separate profile fills an omitted user role, joins plain text parts
+          +with LF and normalizes a textual `systemInstruction` to one part without a
+          +role. Joining parts can change the prompt. It accepts a bare
+          +`batch.input_config.requests.requests` envelope of up to 32 uniquely
+          +keyed rows, each with a single user turn. Unsupported rows leave the
+          +whole body unchanged, as do file inputs, lossless and frozen-prefix mode.
+          +This profile never starts a continuation, even with the two switches
+          +above. It adds no tools, compression or retrieval storage. It does not
+          +change the default or reproduce unsolicited upstream generation.
+          +
+           With those two switches and `HEADROOM_GEMINI_BATCH_WIRE_046` unset, a
+           supported single-part user-array batch now uses the release's 12-hex
+           label and native tool description. Each target must first qualify
+          diff --git a/docs/eventstream-046.md b/docs/eventstream-046.md
+          index 87f062b80bfff34530ab9653bcff1f9365e17ef4..d4d7177ab521a73bb131f00b5e7ba13923fff878 100644
+          --- a/docs/eventstream-046.md
+          +++ b/docs/eventstream-046.md
+          @@ -1,9 +1,26 @@
+          -# EventStream library checks for v0.46.0
+          +# EventStream checks for v0.46.0
+          =ctx=
+          -This change adds pure Rust helpers under `headroom_proxy::bedrock`. It
+          -does not install a service, enable a signing mode or convert the gateway's
+          -responses. Existing raw forwarding and protected defaults remain in place.
+          -There is no new listener flag. No cloud account is involved.
+          +The default relay still forwards bytes unchanged. No gateway credentials,
+          +provider routing or signing are enabled by these checks.
+          +
+          +## Fixed-origin binary validation
+          +
+          +On `headroom native-proxy` or the standalone `headroom-proxy` example,
+          +`--bedrock-validate-eventstream-crc true` opts into checking the prelude,
+          +declared frame lengths and both CRCs before forwarding each original frame.
+          +The flag overrides `HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC`;
+          +omit both for the original relay. Explicit `false` is refused. This option
+          +cannot be combined with the dedicated Vertex caller profile.
+          +
+          +The check covers successful POSTs to `/model/ID/invoke-with-response-stream`
+          +and `/model/ID/converse-stream` on the existing fixed origin. Expect HTTP
+          +200 and a single `application/vnd.amazon.eventstream` content type with
+          +identity encoding. No SSE conversion or typed header decoding occurs here.
+          +The limit per frame is the smaller of 32 MiB and `--max-body-bytes`. A
+          +missing or invalid first frame returns HTTP 502; a later error interrupts
+          +the stream without emitting the invalid frame. Non-success HTTP responses
+          +keep the existing error path. These checks do not guarantee that an entire
+          +reply will arrive or that the provider's application payload is valid.
+          =ctx=
+           ## Caller contract
+          =ctx=
+          FN_PATCH4
       - name: Isolated 249 node verifier and archive manifest
         run: |
           set -euo pipefail
@@ -1036,18 +1859,26 @@ jobs:
           S,D = T/"phase-a",T/"dense-work"
           R = S/"product"
           PY = P("/usr/bin/python3.12")
-          WORKING = "3e12c670b2811ae779a3e4f413f2f8750423af41"
-          BASE = "45b813caf608326f6a931ab34eee104acd9e7914"
-          TREE = "ad5fb8986455cc2b560863e6739ee304fca1c10a"
-          PATCH = "2314915ef360bf6248538b5f788f81cdaece13eda1457c32de75cd2cc7d98f18"
+          WORKING = "a87e7273e1931b2955e9f4a4db38aed15b380253"
+          BASE = "ad5fb8986455cc2b560863e6739ee304fca1c10a"
+          TREE = "f7b420d76f7b71aa11fcb123e846e708506c7110"
+          PATCH = "1d942c0b5cc7124e7195e68d1b5f8726ce38b008bd04242455769b266ba08d50"
           BASE_LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
           LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
           CHANGES = {
-              "adapters/python-compat/README.md": "77ba405fda229195f2bdbc056d668e3455aa1566",
-              "adapters/python-compat/headroom_metric_history.py": "724709ed06242f223b867bf63c49291a69102204",
-              "adapters/python-compat/verify_metric_history.py": "844ca5ff457d4989ccc0c7360d094aad57082cd6",
-              "crates/headroom-core/src/transforms/search_compressor.rs": "c1df11589d13fe9400bb9886dc18c639513a13be",
-              "crates/headroom-proxy/src/compress_request.rs": "38d5b3e0a577865345afef7f43e65d76b9ae329e"
+              "crates/headroom-cli/src/native_proxy.rs": "e797736c9296847317902837a6ef8590165196ae",
+              "crates/headroom-proxy/src/bedrock/eventstream.rs": "6b5495f29db398929f8bb1002af74a7a0dc547a9",
+              "crates/headroom-proxy/src/fixed_compression.rs": "cd2773f3f7661787e76201286a785cfc5b8171b7",
+              "crates/headroom-proxy/src/fixed_eventstream.rs": "6eec5f274b7b0410fdd6c8ac21eef5f83f1e3887",
+              "crates/headroom-proxy/src/fixed_origin.rs": "09dcbedd26bc5ba65414419e09680e53ab199900",
+              "crates/headroom-proxy/src/fixed_rollout.rs": "4a69610487426f9eaa013c65c4f2aaf69a5d3efd",
+              "crates/headroom-proxy/src/fixed_tables.rs": "8079b5d6087a089caf8385588549f63a27d9bfb2",
+              "crates/headroom-proxy/src/gemini_batch/wire_046.rs": "a76d0bfd6611313a69234eea0b5cf5080b2810eb",
+              "crates/headroom-proxy/src/gemini_batch_runtime.rs": "e6a13251bfb2d5dab063c5ad9a5171e3601ed72a",
+              "crates/headroom-proxy/src/gemini_compat.rs": "75afb9745a9147eb28fedfe54b3d6262dac8bce4",
+              "crates/headroom-proxy/tests/gemini_batch_runtime/wire_046.rs": "393b5acf924517d1de59cd65b3020d726eeb5b83",
+              "docs/compatibility-046.md": "d30c99023eb3247f09d9c00a73eb4a964f724250",
+              "docs/eventstream-046.md": "d4d7177ab521a73bb131f00b5e7ba13923fff878"
           }
           CI = {
               "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
@@ -1108,8 +1939,8 @@ jobs:
               git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
                   "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
               need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "0149b49cac806027f5e53a16b4035d19fb5ec7f7"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"2a05b58e723ad74bdaf245756c7b14507a259216\n")
+                   "3e12c670b2811ae779a3e4f413f2f8750423af41"])
+              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"45b813caf608326f6a931ab34eee104acd9e7914\n")
               git("read-tree",WORKING)
               need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
               git("checkout-index","--all")
@@ -1149,8 +1980,8 @@ jobs:
               need(base in (R,S/"graph") and (base!=R or not os.path.lexists(base/".github")))
               need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==(LOCK if patched else BASE_LOCK))
               need(ci==(GRAPH_CI if base==S/"graph" else {}))
-              need(len(seen)==303 and len(proof)==59)
-              expected = "0f75a0482f3103ae49aaaff1644b91f8ca960e685cda66e361af7b73cc58f981" if patched else "d0c598141936816cfb41efb6cbca5f430cd6eed84c2a909b7aced8213a4cf39c"
+              need(len(seen)==(304 if patched else 303) and len(proof)==59)
+              expected = "0f75a0482f3103ae49aaaff1644b91f8ca960e685cda66e361af7b73cc58f981"
               need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
               return seen
 
@@ -1180,9 +2011,9 @@ jobs:
               stage = "patch"
               old = source(False)
               lines = encoded.split(b"\n")
-              need(len(encoded)==22242 and lines.count(b"=ctx=")==9 and not lines[-1])
+              need(len(encoded)==54851 and lines.count(b"=ctx=")==20 and not lines[-1])
               data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==22206 and hashlib.sha256(data).hexdigest()==PATCH)
+              need(len(data)==54771 and hashlib.sha256(data).hexdigest()==PATCH)
               patch = S/"integrated.patch"
               with patch.open("xb") as f:
                   f.write(data)
@@ -1190,7 +2021,7 @@ jobs:
                   need(digest(patch)==PATCH)
                   invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
               updated = source()
-              need(old.keys()==updated.keys())
+              need(updated.keys()==old.keys()|{"crates/headroom-proxy/src/fixed_eventstream.rs"})
               need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
               stage = "rustup"
               need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
@@ -1239,7 +2070,7 @@ jobs:
                   magic = f.read(20)
                   need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
               sha = digest(binary)
-              receipt = ":".join(("ss1",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
+              receipt = ":".join(("ss2",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
               roots.both()
               return receipt
           FN_BUILD
@@ -1368,7 +2199,7 @@ jobs:
         run: |
           set -euo pipefail
           : <<'FN_REGRESS'
-          """Pin all 820 previous tests plus five Search additions. Retain both import orders."""
+          """Pin all 825 previous tests plus ten native, proxy and Gemini additions. Retain both import orders."""
           import hashlib, os, re, shutil, stat, time
 
           OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
@@ -1402,7 +2233,29 @@ jobs:
                   all_names.extend(names)
                   pos = m.end()
               need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              need(len(all_names)==len(set(all_names))==825)
+              need(len(all_names)==len(set(all_names))==835)
+              wave = set("""native_proxy::tests::bedrock_crc_is_explicit_and_cannot_disable_verification
+          native_proxy::tests::vertex_region_is_scoped_to_an_explicit_project_and_cli_wins
+          rounds::wire_046::format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless
+          rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings
+          server::fixed_origin::fixed_compression::tests::local_tables_change_only_the_unmarked_paired_result_string
+          server::fixed_origin::fixed_compression::tests::paired_tables_decline_protected_ambiguous_and_unmatched_turns
+          server::fixed_origin::fixed_eventstream::tests::complete_binary_frames_survive_fragmentation_and_coalescing
+          server::fixed_origin::fixed_eventstream::tests::incomplete_or_corrupt_binary_frames_are_never_emitted
+          server::fixed_origin::fixed_eventstream::tests::only_binary_bedrock_streaming_posts_are_selected
+          server::fixed_origin::fixed_rollout::tests::library_default_keeps_the_stream_on_without_inventing_a_request
+          """.splitlines())
+              need(len(wave)==10 and names_pin(wave)=="9b4583cc55adb523a6548e672636208fafe03b5aedd22df9f364c46a174adfb2")
+              need(wave <= set(all_names))
+              for representative,prefix in (
+                  ("native_proxy::tests::sizes_and_deadlines_are_bounded_and_explicit","native_proxy::tests::"),
+                  ("server::tests::model_ids_are_sanitized","server::fixed_origin::"),
+                  ("rounds::wire_046::release_threshold_updates_only_the_sample_and_reuses_one_replay","rounds::wire_046::"),
+              ):
+                  group, = [g for g in groups if representative in g]
+                  need(group & wave == {n for n in wave if n.startswith(prefix)})
+              retained825 = set(all_names)-wave
+              need(len(retained825)==825 and names_pin(retained825)=="314dff5bd66cfc28321fb2b6be59b7c7a5bd433da68410942c711631a050938e")
               search = set("""transforms::search_compressor::tests::retained_rows_preserve_individual_line_endings
           transforms::search_compressor::tests::crlf_does_not_change_keyword_selection_or_grouped_output
           compress_request::tests::search_preview_without_a_marker_preserves_every_match
@@ -1410,14 +2263,14 @@ jobs:
           compress_request::tests::search_mixed_endings_round_trip_on_both_wire_formats
           """.splitlines())
               need(len(search)==5 and names_pin(search)=="4d81a41bf95a0a92a507a1a0e32a2f682c77ce562803c2ac9648be07e189a2c6")
-              need(search <= set(all_names))
+              need(search <= retained825)
               for representative,prefix in (
                   ("transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors","transforms::search_compressor::tests::"),
                   ("compress_request::tests::small_tool_result_untouched","compress_request::tests::"),
               ):
                   group, = [g for g in groups if representative in g]
                   need(group & search == {n for n in search if n.startswith(prefix)})
-              retained820 = set(all_names)-search
+              retained820 = retained825-search
               need(len(retained820)==820 and names_pin(retained820)=="84377dd387156e63b1e58174b5e3cd8389c0fb701447597aa6675ab786b56d31")
               additions = set("""responses_reject_oversized_or_corrupt_zstd_before_forwarding
           responses_zstd_preserves_project_queries_and_integrity_bound_bytes
@@ -1480,7 +2333,7 @@ jobs:
               prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
               need(names_pin(prior)==
                     "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              return len(groups),len(all_names),names_pin(all_names),names_pin(retained820),names_pin(search)
+              return len(groups),len(all_names),names_pin(all_names),names_pin(retained825),names_pin(wave)
 
           IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
           import importlib, os, sys
@@ -1610,7 +2463,7 @@ jobs:
               b.checked(commit)
               roots.both()
               unchanged()
-              return ":".join(("ssreg1",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
+              return ":".join(("ssreg2",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
                                "4","5",sha(smoke),
                                str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode()),
                                retained,added,str(len(checks)),b.digest(history)))
@@ -1635,13 +2488,15 @@ jobs:
 
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH1": "6ffd499ded6ef47163900039c54f669253f7e3874386c456345066b34bc87e1a",
-              "FN_PATCH2": "68bc0c504cf099fe96210aa3a4d20d89fdda46fa685977a05122b8fa72e49af8",
+              "FN_PATCH1": "6d79496d310ecbd4e6de0eb07637e31916c30471a9f446d8997e7200721ad2dd",
+              "FN_PATCH2": "8359a3d63f2335bd7183cce4e4f81d801af098d2e3e8572656c9f4f26e248118",
+              "FN_PATCH3": "01cb2e9003af740bede21ce6460536f96f142344d3163838fafffdc0bde9662a",
+              "FN_PATCH4": "4ca8531c88a22661c6bbf829f0cd553d9956c6f78c2f75612e3c851688b17527",
               "FN_GRAPH": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3",
               "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_BUILD": "085c60ea2998d28693540d7314b4c9c7f29c647e2f4da7557be13ac2764f6c0a",
+              "FN_BUILD": "5f7b91c1b01b2162d896a4194894a35eda78b532b74daa3583d86ca9ed608071",
               "FN_SMOKE": "6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832",
-              "FN_REGRESS": "4cbb965c374d5d67d84c31815322cceea26fbfac144bdc0c3f6c363698241e40"
+              "FN_REGRESS": "f2f75c82afff7a53e6a954fb7cf3083bb5fe88dddb572a097ae163362fdd2027"
           }
           stage = "preflight"
           driver = owner = None
@@ -1683,14 +2538,14 @@ jobs:
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
-              joined = data["FN_PATCH1"] + data["FN_PATCH2"]
-              need(hashlib.sha256(joined).hexdigest()=="cd6e4d9762d8921bf54fa1114dfde95580455172d6d5983bd1321f3c2a752502")
+              joined = data["FN_PATCH1"] + data["FN_PATCH2"] + data["FN_PATCH3"] + data["FN_PATCH4"]
+              need(hashlib.sha256(joined).hexdigest()=="a16baa18c4be0d96e09287e913c1349850e4272c8dfe8218473303dd08abe983")
               receipt = build.build(roots,joined,data["FN_GRAPH"],commit,runid,rust,Path(setup))
               roots.both()
-              need(350<len(receipt)<1024 and re.fullmatch(r"ss1:[a-f0-9:.]+",receipt))
+              need(350<len(receipt)<1024 and re.fullmatch(r"ss2:[a-f0-9:.]+",receipt))
               driver = module("FN_REGRESS",data["FN_REGRESS"])
               suite = driver.regress(build,roots,commit,runid,receipt,end,rust,data["FN_SMOKE"])
-              need(350<len(suite)<1024 and re.fullmatch(r"ssreg1:[0-9a-f:.]+",suite))
+              need(350<len(suite)<1024 and re.fullmatch(r"ssreg2:[0-9a-f:.]+",suite))
               return receipt+" "+suite
 
           try:
@@ -1709,16 +2564,16 @@ jobs:
                                "snapshot","wrap","imports","history","workspace","names"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("SS1 stop:"+label+":"+kind)
+              print("SS2 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^SS1\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^SS2\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'SS1 guard failed'
+              echo 'SS2 guard failed'
             fi
             exit 2
           fi
@@ -1726,5 +2581,5 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^ss1:[a-f0-9:.]+\ ssreg1:[a-f0-9:.]+$ ]] || exit 2
+          [[ "$report" =~ ^ss2:[a-f0-9:.]+\ ssreg2:[a-f0-9:.]+$ ]] || exit 2
           printf '%s\n' "$report"
