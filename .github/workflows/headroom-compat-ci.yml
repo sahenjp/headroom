@@ -1,4 +1,4 @@
-name: Headroom offline-gate calibration v0.46.0
+name: Headroom frozen v0.46.0 30-row observation
 
 on:
   push:
@@ -12,11 +12,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  ca046:
-    name: Rebuild and seal offline inputs only
+  fa046:
+    name: Frozen 30 with independent same-frame observation
     if: >-
-      github.event.before == '2e9e5b5706eb7df76307788ddd372642a96fe144' &&
-      github.event.head_commit.message == 'ci: calibrate offline seed a8f71785 2e9e5b57 b42fad5e'
+      github.event.before == '7d01515e9dda52b7bec40d3093763ab9b0756e62' &&
+      github.event.head_commit.message == 'ci: observe frozen 30 a8f71785 7d01515e 52b852a6'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -54,10 +54,10 @@ jobs:
           set-safe-directory: false
           fetch-depth: 2
           ref: b42fad5e1dec89893bc30220c2f5465caa983c73
-      - name: Calibrate the candidate, locked reference and seed without running either product
+      - name: Reproduce calibration and measure the frozen gate in a networkless runtime
         timeout-minutes: 47
         env:
-          CA_BUILD: |
+          FA_BUILD: |
             import contextlib, hashlib, io, json, os, re, resource, shutil, signal, stat, subprocess as sp
             import sys, tempfile, time
             from pathlib import Path as P
@@ -242,7 +242,8 @@ jobs:
 
             PLAIN = {"HOME":str(S/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
                      "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
-            PARENT = "2e9e5b5706eb7df76307788ddd372642a96fe144"
+            PARENT = "7d01515e9dda52b7bec40d3093763ab9b0756e62"
+            SDK_TRIAL = "2e9e5b5706eb7df76307788ddd372642a96fe144"
             GRAPH_SOURCE = "69317e989dbe292ef354d53d543497840d810ae1"
             WORKING = "b42fad5e1dec89893bc30220c2f5465caa983c73"
             TREE = "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
@@ -279,21 +280,27 @@ jobs:
                 owner.execute(["git","init","--bare","-q",folder],cwd=S)
                 def g(*args):
                     return owner.execute(["git",*args],cwd=folder,collect=True)
-                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=13",
+                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=14",
                                "https://github.com/sahenjp/headroom.git",trial],cwd=folder,timeout=90)
                 need(g("rev-parse","FETCH_HEAD").strip()==trial.encode())
                 need(g("show","-s","--format=%P",trial).strip()==PARENT.encode())
                 need(g("cat-file","commit",trial).split(b"\n\n",1)[1].rstrip(b"\n")==
-                     b"ci: calibrate offline seed a8f71785 2e9e5b57 b42fad5e")
-                need(g("rev-parse",PARENT+"^{tree}").strip()==b"9035a580f680bb3efa8b33b8fe3414e548f8cfb5")
+                     b"ci: observe frozen 30 a8f71785 7d01515e 52b852a6")
+                need(g("rev-parse",PARENT+"^{tree}").strip()==b"714b6d1cfaf0d59f625928f4abae7a2f0c22c3e8")
                 need(g("diff","--name-status","--no-renames",PARENT,trial)==("M\t"+WF+"\n").encode())
                 need(g("ls-tree",trial,"--",WF).startswith(b"100644 blob "))
-                parent = g("cat-file","blob",PARENT+":"+WF)
-                need(len(parent)==75816 and digest(parent)=="07cf91d762ca626b081fdedac50c6b35c5f546be9ea4ccb62b86e602749bb787")
-                need(g("show","-s","--format=%P",PARENT).strip()==GRAPH_SOURCE.encode())
-                need(g("rev-parse",GRAPH_SOURCE+"^{tree}").strip()==b"e314aa15c7ffbfa4ffdee7da068d4be9aa5a440b")
-                need(g("diff","--name-status","--no-renames",GRAPH_SOURCE,PARENT)==("M\t"+WF+"\n").encode())
+                calibration = g("cat-file","blob",PARENT+":"+WF)
+                need(len(calibration)==54962 and digest(calibration)=="e7a3817a4b754b651f171e4ce6c0b2f614c9f1a643602fab73553474875393d0")
+                need(g("show","-s","--format=%P",PARENT).strip()==SDK_TRIAL.encode())
+                need(g("rev-parse",SDK_TRIAL+"^{tree}").strip()==b"9035a580f680bb3efa8b33b8fe3414e548f8cfb5")
+                need(g("diff","--name-status","--no-renames",SDK_TRIAL,PARENT)==("M\t"+WF+"\n").encode())
                 need(g("ls-tree",PARENT,"--",WF).startswith(b"100644 blob "))
+                parent = g("cat-file","blob",SDK_TRIAL+":"+WF)
+                need(len(parent)==75816 and digest(parent)=="07cf91d762ca626b081fdedac50c6b35c5f546be9ea4ccb62b86e602749bb787")
+                need(g("show","-s","--format=%P",SDK_TRIAL).strip()==GRAPH_SOURCE.encode())
+                need(g("rev-parse",GRAPH_SOURCE+"^{tree}").strip()==b"e314aa15c7ffbfa4ffdee7da068d4be9aa5a440b")
+                need(g("diff","--name-status","--no-renames",GRAPH_SOURCE,SDK_TRIAL)==("M\t"+WF+"\n").encode())
+                need(g("ls-tree",SDK_TRIAL,"--",WF).startswith(b"100644 blob "))
                 previous = g("cat-file","blob",GRAPH_SOURCE+":"+WF)
                 need(len(previous)==141475 and digest(previous)=="dff4691b7e9990d5662bd0dcaf2b274a81f9dd8012fea33207d1894756f469a5")
                 _,rest = previous.split(b"\n          : <<'FN_GRAPH'\n")
@@ -312,7 +319,7 @@ jobs:
                     files[name] = body
                 files[GRAPH_KEY] = graph
                 source = "38fb3874c3e0baad422fd10401561a0c06bcc87d"
-                need(g("rev-parse",trial+"~12").strip()==source.encode())
+                need(g("rev-parse",trial+"~13").strip()==source.encode())
                 prior = g("cat-file","blob",source+":"+WF)
                 need(len(prior)==479971 and digest(prior)=="6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f")
                 return files,digest(raw),prior.decode()
@@ -484,7 +491,7 @@ jobs:
                 need(sha(H/"headroom-proxy")==sha(B/"debug/examples/headroom-proxy"))
                 need(sha(C/keys[0])==files[keys[0]] and all(sha(B/k)==files[k] for k in keys[1:3]))
                 return files,manifest
-          CA_HOST: |
+          FA_HOST: |
             """Trusted, bounded construction on one pinned GitHub-hosted runner."""
             import hashlib, json, os, re, shutil, stat, subprocess, sys, time
             from pathlib import Path as P
@@ -757,7 +764,434 @@ jobs:
                     codec=files["debug/examples/verify_046"],sdk_example=files["debug/examples/sdk_046"],
                     sse_contract=files["debug/sse_contract_046"])
                 need(len(set(verified.values()))==8)
-                return (release,upstream,stock,oracle,oid,rustc,probe,host_sha,rest_sha,seed_sha,B.digest(image["encode"](verified)))
+                return (release,upstream,stock,oracle,oid,rustc,probe,host_sha,rest_sha,seed_sha,B.digest(image["encode"](verified))),verified,binary
+
+            def additions(image,files,oracle,binary,calibrated):
+                global stage
+                seed = {k:tuple(v) for k,v in image["records"].items()}
+                stock = "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3"
+                need(sha(binary)==stock)
+                product()
+                reference()
+                stage = "source"
+                add,records = image["add"],image["records"]
+                source = execute("git","-C",scratch/"reference-objects","ls-files","-z").removesuffix(b"\0").split(b"\0")
+                need(len(source)==2973)
+                for key in source:
+                    rel = key.decode("ascii")
+                    p = official/rel
+                    need(".git" not in P(rel).parts and not P(rel).is_absolute() and ".." not in P(rel).parts)
+                    add("/official/"+rel,p,"release",bool(p.stat().st_mode&0o100))
+                release_keys = [r for r in records.values() if r[1]=="release"]
+                need(len(release_keys)==2973 and sum(r[3] for r in release_keys)==78991509)
+                need(sum(r[2]==0o555 for r in release_keys)==22)
+                scripts = execute("git","ls-tree","-r","-z","--name-only","HEAD","--","scripts/","adapters/python-compat/")
+                for key in scripts.removesuffix(b"\0").split(b"\0"):
+                    rel = key.decode("ascii")
+                    need(rel.startswith(("scripts/","adapters/python-compat/")) and ".." not in P(rel).parts)
+                    add("/port/"+rel,root/rel,"port")
+                drivers = [r for r in records.values() if r[1]=="port"]
+                need(len(drivers)==62 and sum(r[3] for r in drivers)==842666)
+                need(records["/port/scripts/compat_046.py"][-1]==pins["scripts/compat_046.py"])
+                stage = "binaries"
+                add("/usr/bin/headroom",tmp/"headroom-ci/headroom","cli",True)
+                add("/usr/bin/headroom-proxy",binary,"stock-proxy",True)
+                paths = {"candidate":"/usr/bin/headroom","native_proxy":"/usr/bin/headroom-proxy",
+                         "native_core":"/oracle/debug/libheadroom_core.rlib",
+                         "candidate_core":"/candidate/debug/libheadroom_core.rlib","rustc":"/toolchain/bin/rustc"}
+                expect = {"candidate":cli,"native_proxy":stock,"native_core":oracle,"candidate_core":core,
+                          "rustc":sha(tools/"rustc")}
+                for key,rel in {"sdk_example":"debug/examples/sdk_046","codec":"debug/examples/verify_046",
+                                "sse_contract":"debug/sse_contract_046"}.items():
+                    paths[key] = "/candidate/"+rel
+                    expect[key] = files[rel]
+                    add(paths[key],tmp/"strict-inputs"/rel,"candidate",True)
+                verified = {k:records[p][-1] for k,p in paths.items()}
+                need(expect==verified)
+                need(verified["rustc"]=="4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df")
+                need(verified==calibrated and B.digest(image["encode"](verified))==expected_extra[-1])
+                evidence["eight"] = verified
+                print("Eight actual input digests",image["encode"](verified).decode("ascii"),flush=True)
+                need(sha(scratch/"launch.py")==modules["launch.py"])
+                add("/launch.py",scratch/"launch.py","phase-b")
+                stage = "wheels"
+                helper("wheels.py")["fetch"](image,scratch,official,root,deadline)
+                product()
+                reference()
+                stage = "catalog"
+                return verified,image["catalog"](seed,source,scripts.removesuffix(b"\0").split(b"\0"))
+
+            def measure(files,probe):
+                global stage
+                extra,verified,binary = calibrate(files,probe)
+                stage = "calibration"
+                need(extra==expected_extra)
+                need(len(extra)==11 and sha(scratch/"probe.py")==extra[6])
+                image = helper("image.py")
+                rows = [image["records"][k] for k in sorted(image["records"])]
+                need(len(rows)==1083 and B.digest(image["encode"](rows))==extra[9])
+                oracle = extra[3]
+                evidence.update(seed=1083,seed_sha256=extra[9],probe=extra[6])
+                actual,plan = additions(image,files,oracle,binary,verified)
+                need(actual==verified and len(plan)==4145)
+                stage = "reserve"
+                need(time.monotonic()+1590<deadline)
+                try:
+                    frame = image["session"](scratch,plan,oracle,deadline,protect)
+                    evidence["catalog"] = sha(scratch/"inventory.json")
+                    evidence["members"] = len(plan)
+                    need(len(image["records"])==4146)
+                finally:
+                    stage = image["status"]()
+                stage = "post"
+                reference()
+                product()
+                need(sha(scratch/"probe.py")==probe and sha(binary)==verified["native_proxy"])
+                for key,pin in files.items():
+                    need(sha(B.I/key)==pin)
+                stage = "receipt"
+                return frame,verified
+          FA_SETTINGS: |
+            {
+              "ca_lines": [
+                "CA046:0:49278634278:7d01515e9dda52b7bec40d3093763ab9b0756e62:e7a3817a4b754b651f171e4ce6c0b2f614c9f1a643602fab73553474875393d0:2e9e5b5706eb7df76307788ddd372642a96fe144:b42fad5e1dec89893bc30220c2f5465caa983c73:a8f71785e25320c2bcc46bdd687ce13ae4886bd2:01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64:20ddd01716a87c0fcf06ae4752d85a4abc15bcdf:bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3:98ca42e92f7ba5d56537d53d1e5242e8c65f03da0c95578619278c9fd694acdc:65e3e30db8c90813831ab8bbecb1387bc60481abbb90cb1f225a05577d1c2217",
+                "CA046:1:b763bfee19ae6107ed7345446111ea33c77b68a5484762ae5122e8ff252556db:46250472:414de684af8c2bbac509bff4b760f7d2ceb523e09068aa6c6b47b9193218afef:38114072:29f7d8c6824faaed728bd95e8a0706fa3f01d8ae784fbe55c703274d1db0b06e:2adbce0630a2b95183cfaafac5dccbc84dc71c6255eaa9cd86e0d8597ba30a18:92:f6dd0f5dab0f0ca1200e3d758de93ced47a1ed9f4d172f2a0e534353fb2cb3d7:88:fd110a4d189cd8e8c3db61cd649d71d51bf624ca5474d3d7fd385df030c32e73:5db076319a53d51ac4467f6c2ed969eafca2ee6d58c8b15708e271adadef90cf:1e9d9f5bb0ae1041be77d92e73e6ad123715d68ec8dc15f567324b86e365a04b:876f877eb27839f9a2484ecd5e2b453d5f413f5b73e3aaef5c6bd437b0c43fcf:c9dfd2a01f3429d582ceb8b33ca268cd4e5fc96d1ef5fde35a694f8a2529271e",
+                "CA046:2:02f1bfd262607cc6e8f2f214cbf13a1abfc2f288a05a889a881ec46472a3797c:af9f752c802aa9f249aa5be89e10f3f6bccb5623:64d70561e911eae65e87b7532b8942c4ae2cc030:b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3:1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac:30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053:4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df:5d40bbec4bf3ea13244dbfa19e7f6e3063b1e234734dadab3c188723bac9f449:5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b:37de6e055232d7e4370b3cdd16492bcbac58d57533f7f496f2042f18229fe464:52b852a63e0e2e1388f30c0058cfc79b4fab9c95d04ba7650ef5ed95a26a41e7:3dd7d43527ba64c15af8f85c86692b1a92d05a72b4acef8cbcd6b9a93ed66979:273:660:423:1083:5185"
+              ],
+              "sanitizer_edits": [
+                [
+                  "7c4cc47968be0899e09c9b29914c6e859592b80b",
+                  "a8f71785e25320c2bcc46bdd687ce13ae4886bd2"
+                ],
+                [
+                  "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663",
+                  "414de684af8c2bbac509bff4b760f7d2ceb523e09068aa6c6b47b9193218afef"
+                ],
+                [
+                  "    \"candidate_core\": \"252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203\",",
+                  "    \"candidate_core\": \"5db076319a53d51ac4467f6c2ed969eafca2ee6d58c8b15708e271adadef90cf\",\n    \"codec\": \"1e9d9f5bb0ae1041be77d92e73e6ad123715d68ec8dc15f567324b86e365a04b\",\n    \"sdk_example\": \"876f877eb27839f9a2484ecd5e2b453d5f413f5b73e3aaef5c6bd437b0c43fcf\",\n    \"sse_contract\": \"c9dfd2a01f3429d582ceb8b33ca268cd4e5fc96d1ef5fde35a694f8a2529271e\",\n    \"rustc\": \"4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df\","
+                ],
+                [
+                  "    if gate_exit != 1 or doc[\"full_compatibility\"] is not False:",
+                  "    complete = counts[\"pass\"] == len(ROWS)\n    if gate_exit != (0 if complete else 1) or doc[\"full_compatibility\"] is not complete:"
+                ],
+                [
+                  "        ok=True, category=\"measured_incomplete\", full_compatibility=False,",
+                  "        ok=True, category=\"measured_complete\" if complete else \"measured_incomplete\",\n        full_compatibility=complete,"
+                ],
+                [
+                  "    if drift:\n        raise Drift(data, \"evidence_drift\", drift)",
+                  "    if drift:\n        # Never promote an unrecognized witness. Report its measured status,\n        # count and digest while withholding acceptance pending review.\n        data.update(deviation_sha256={k:_digest(checks[k]) for k in drift},\n                    full_compatibility=False)\n        raise Drift(data, \"evidence_drift\", drift)"
+                ]
+              ],
+              "sanitizer_sha": "1e1fef774b5120e5e22cc6e331735bfa7ccb8c611181b588e825ef125411ba47"
+            }
+          FA_OBSERVER: |
+            """Second, independent observation of the same authenticated bytes.
+            No file or network access; do not modify the historic witness or candidate."""
+            import hashlib, json, re, sys
+
+            FROZEN = {
+              "all_transforms": "cf7dd5fd6a8ae6c7fa38de609c53443e2574551b37b0f9e91cf3bf7d72555355",
+              "cloud_dispatch": "31dcba49b13f716d088245032f056f878cb45e8189035822f25560cc57e642b1",
+              "decoder": "63ac8e3ce5b65dc2600325309dad66638d6f63a082d34e62e8aabcec90495a9f",
+              "external_integrations": "9dea7eafc1f8c75b840f69115430852f9c58941a2fd18ca328bfe34bb4fe0592",
+              "fixed_origin_guards": "f5cf554e8d0c0adf6bc0d99e9c0a9a68e28553688b8e4c3a5a813b9cd5d1e9b9",
+              "gemini_inline_orchestration": "644ada151980776e244451dff9ce071bcb11f4ca2646380bb09fe4ca89090c7e",
+              "gemini_restart_and_file_behavior": "9a8f91f1b8184c21bef7159409f46cde9f8076bf44f23c93d8165a4f1169fc01",
+              "local_tls": "0cf2cff415ef88eef69b826bfad49abb04c1db9127a50ec4d3489f39feb6ed24",
+              "lossless_cli": "91dd358fefed989c5fd3bdc91ab277e56a4d9caaf2daa395622f9fa10b2881e6",
+              "native_client_policy": "7a0ae96ec0bfcdd6ae772c011cc01bf72323a043621e3d2a2316d0d4ee0a52af",
+              "native_force_off": "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312",
+              "native_frozen_prefix": "c8f455914b53b510423174b29f04784287f73d6a867841ad8ef71f47923e40db",
+              "native_http_sse": "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312",
+              "native_interceptor_off": "51e6646baaa817f94bab01fd0261d430ffb92cdc7bb4d6eecfa239259ec2f40f",
+              "native_listener_controls": "4c6906d59bc0a6e7994141d338e9d373c99087b814686b15c6ae8abb7557237a",
+              "native_local_host": "11c58497382e027b0d7bf24afbd6a16ef0d527983b02cc7de7d7da22cafc11d9",
+              "native_opaque_responses": "d03fbf62cc7913bc8ee7af23e73318329870f6ca8f6b7f216f2f7a73f3fdf312",
+              "native_option_names": "f1162704fa7acced74ae1bb5bd6502c836489aabeb16ee4a2ef3f4267c98ea25",
+              "native_rollout": "4cb0cfa9057c21da2cc1a1fb42cf6608041e034681cffc46b72f97fd7741884e",
+              "native_rollout_matrix": "bed2bbea037ffe2449098eb074180cd8072880b5bbd52d1048dcfeffcb266f1a",
+              "port_binary": "117367705c6e7ef5d779dd71de15a95ee62339e1ef635f08246f8e1ec99167e2",
+              "provider_accounts": "347d2e0565873f9050cd22a858c00c3c7d7edc5d832b356e4b1c06e75ac099dc",
+              "python_bridge": "baf694972dd6be83751a95518faa03e9757e4d887ff7759157a98c27c74a3b7b",
+              "python_delegated_types": "955145576f7e23a47e3abb5f71b7ccb4564690571197b890b8a82682ddf79265",
+              "python_export_contract": "3ede303b04ffb6f8f52d821df1b004ad6407a05db2c7df58988e7973f68ee00c",
+              "python_independent_implementation": "94643f5817ed80beff058af480542f29cee2094f472e8adf4586673c8aeaff3c",
+              "python_sse_policy_and_regular_cli": "95a40d660ad1bd005c2c4b0f80051ad93940f9bc1397748946a4460cfa980e6e",
+              "release_source": "333f79ab7cc174584d2c8a96ce2ae8935e145aaa606c8232862e8ff6e5fefa6b",
+              "sse_public_api": "edd8ec619fa3103bdbe87d385d0b20b79563c49a3c90d2c76097314e342fc18d",
+              "upstream_binary": "117367705c6e7ef5d779dd71de15a95ee62339e1ef635f08246f8e1ec99167e2"
+            }
+            DELTAS = {
+                "native_option_names":"da6f4b4b2fce99603509bea37fec2f3a5bc8197fe42a155e5cac13dd1cec7f1d",
+                "python_bridge":"344bc0921bcc72054bcbf99c6b156ac4f7f6abac824e7dee6c71e0cea19b10db",
+            }
+            NAMES = ("pass","different","unverified","reference_only","error")
+
+            def need(value):
+                if not value:
+                    raise ValueError()
+
+            def refuse(*_):
+                raise ValueError()
+
+            def parse_number(x):
+                need(re.fullmatch(r"[0-9]{1,9}",x))
+                return int(x)
+
+            def unique(items):
+                need(len(items)==len(dict(items)))
+                return dict(items)
+
+            def digest(value):
+                return hashlib.sha256(json.dumps(value,ensure_ascii=True,sort_keys=True,
+                    separators=(",",":"),allow_nan=False).encode("ascii")).hexdigest()
+
+            def normalize(name,raw,pins):
+                row = json.loads(json.dumps(raw))
+                if name=="port_binary":
+                    need(row.pop("sha256")==pins["candidate"])
+                if name=="upstream_binary":
+                    need(row.pop("sha256")==pins["native_proxy"])
+                if name=="python_bridge":
+                    need(row["local_examples"].pop("sha256")==pins["sdk_example"])
+                if name=="all_transforms":
+                    for k in ("native_core","candidate_core"):
+                        need(row.pop(k+"_sha256")==pins[k])
+                    sizes = {"text_crusher":6,"log_compressor short":19,"log_compressor long":1,
+                             "diff_compressor short":22,"diff_compressor long":5}
+                    cases = row["cases"]
+                    need(set(cases)==set(sizes))
+                    for k,v in cases.items():
+                        need(set(v)=={"total","bodies","fields"} and all(type(x) is int for x in v.values()))
+                        need(0<=v["fields"]<=v["bodies"]<=v["total"]==sizes[k])
+                    fields = cases["text_crusher"].pop("fields")
+                    need(fields in (5,6) and row.pop("status")==("different" if fields==5 else "unverified"))
+                return row
+
+            def delta(name,row):
+                # These are checks on disposable parsed copies. Never alter the frame or verdict.
+                need(digest(row)==DELTAS[name])
+                if name=="native_option_names":
+                    option = "--bedrock-validate-eventstream-crc"
+                    need(row["scope"]=="names only; not behavior" and row["status"]=="different")
+                    names = [row[k] for k in ("common","missing","additional")]
+                    need([len(group) for group in names]==[30,5,3])
+                    need(all(type(group) is list and group==sorted(set(group)) for group in names))
+                    need(len(set().union(*names))==38 and option in row["common"])
+                    row["common"].remove(option)
+                    row["missing"] = sorted(row["missing"]+[option])
+                else:
+                    need(name=="python_bridge" and row["status"]=="pass")
+                    need(type(row["tests"]) is int and row["tests"]==113)
+                    row["tests"] -= 2
+                need(digest(row)==FROZEN[name])
+
+            def observe(frame,pins,history,expected,seals):
+                raw,exit_code,stderr_bytes = frame
+                need(sys.implementation.name=="cpython" and sys.version_info[:3]==(3,12,3))
+                need(type(raw) is bytes and 0<len(raw)<=32768)
+                need(type(stderr_bytes) is int and stderr_bytes==0)
+                need(type(exit_code) is int and exit_code in (0,1))
+                need(set(pins)=={"candidate","candidate_core","native_core","native_proxy","rustc","codec",
+                    "sdk_example","sse_contract"} and len(set(pins.values()))==8 and digest(pins)==expected)
+                need(all(type(v) is str and re.fullmatch("[a-f0-9]{64}",v) for v in pins.values()))
+                frame_sha = hashlib.sha256(raw).hexdigest()
+                need(history["gate_sha256"]==frame_sha and history["gate_exit"]==exit_code)
+                need(history["inputs_sha256"]==expected and history["ok"] is False)
+                need(history["category"]=="evidence_drift" and history["deviations"]==sorted(DELTAS))
+                doc = json.loads(raw.decode("ascii"),parse_int=parse_number,parse_float=refuse,
+                    parse_constant=refuse,object_pairs_hook=unique)
+                need(json.dumps(doc,ensure_ascii=True,indent=2,sort_keys=True,allow_nan=False).encode("ascii")+b"\n"==raw)
+                need(type(doc) is dict and set(doc)=={"reference","full_compatibility","checks"})
+                need(doc["reference"]=="af9f752c802aa9f249aa5be89e10f3f6bccb5623" and type(doc["full_compatibility"]) is bool)
+                rows = doc["checks"]
+                need(type(rows) is dict and len(rows)==30 and rows.keys()==FROZEN.keys())
+                need(history["deviation_sha256"]=={k:digest(rows[k]) for k in DELTAS})
+                measured,normalized = {},{}
+                for k,row in rows.items():
+                    need(type(row) is dict and row["status"] in NAMES[:-1] and row.get("reason")!="local input not supplied")
+                    measured[k] = row["status"]
+                    checked = normalize(k,row,pins)
+                    normalized[k] = digest(checked)
+                    if k in DELTAS:
+                        delta(k,checked)
+                    else:
+                        need(normalized[k]==FROZEN[k])
+                counts = {key:sum(v==key for v in measured.values()) for key in NAMES}
+                complete = all(v=="pass" for v in measured.values())
+                need(doc["full_compatibility"] is complete and exit_code==(0 if complete else 1))
+                need(history["rows"]==measured and history["counts"]==counts and history["status_sha256"]==digest(measured))
+                totals = {key:sum(v[key] for v in rows["all_transforms"]["cases"].values()) for key in ("bodies","fields","total")}
+                export = rows["python_export_contract"]
+                sdk = dict(native=export["fully_native"],total=export["total"],partial=len(export["partial"]),
+                    delegated=len(export["delegated"]),unimplemented=len(export["unimplemented"]),tests=rows["python_bridge"]["tests"])
+                need(sum(sdk[k] for k in ("native","partial","delegated","unimplemented"))==sdk["total"]==88)
+                need(rows["sse_public_api"]["passed"]==33 and totals["total"]==53)
+                return dict(category="measured_complete" if complete else "measured_incomplete",
+                    gate_sha256=frame_sha,gate_exit=exit_code,full_compatibility=complete,inputs_sha256=expected,
+                    counts=counts,status_sha256=digest(measured),normalized_sha256=digest(normalized),
+                    drift_witness=DELTAS,transforms=totals,sdk=sdk,common=len(rows["native_option_names"]["common"]),
+                    historical_sha256=digest(history),evidence_sha256=digest(seals))
+          FA_LIFECYCLE: |
+            def session(tmp,plan,core,deadline,protect):
+                global stage
+                import time, uuid, subprocess as sp
+                nonce = "br046-"+uuid.uuid4().hex
+                selector = "br046="+nonce
+                labels = {"br046":nonce}
+                image = cid = None
+                importing = creating = False
+                until = None
+                class Transient(Exception):
+                    pass
+                def request(*args,seconds=10,limit=8192):
+                    if until is not None:
+                        seconds = min(seconds,until-time.monotonic())
+                        need(seconds>.05)
+                    return docker(tmp,*args,seconds=seconds,limit=limit)
+                def control(*args,seconds=10,limit=8192):
+                    result = request(*args,seconds=seconds,limit=limit)
+                    if result.returncode:
+                        raise Transient()
+                    need(not result.stderr)
+                    return result.stdout
+                def exact(kind,key):
+                    need(kind in ("container","image"))
+                    need(re.fullmatch(("sha256:" if kind=="image" else "")+"[0-9a-f]{64}",key))
+                    return key
+                def one(kind,query):
+                    raw = control(kind,"ls","-aq","--no-trunc","--filter",query,seconds=5)
+                    ids = raw.decode("ascii").splitlines()
+                    need(len(ids)<=1)
+                    return exact(kind,ids[0]) if ids else None
+                def locate(kind):
+                    return one(kind,"label="+selector)
+                def by_name():
+                    return one("container","name=^/"+nonce+"$")
+                def details(kind,key,*fields):
+                    fmt = "\n".join("{{json ."+field+"}}" for field in fields)
+                    raw = control(kind,"inspect","--format",fmt,exact(kind,key),seconds=6)
+                    items = [json.loads(x) for x in raw.splitlines()]
+                    need(len(items)==len(fields))
+                    return items
+                def inspect(*fields):
+                    return details("container",cid,*fields)
+                def owned_image(key):
+                    # An imported image is untagged and has exactly the newly chosen nonce.
+                    i,j,t,d = details("image",key,"Id","Config.Labels","RepoTags","RepoDigests")
+                    need((i,j)==(key,labels) and t in (None,[]) and d in (None,[]))
+                def owned_container(key):
+                    need(image and details("container",key,"Id","Name","Image","Config.Labels")==
+                         [key,"/"+nonce,image,labels])
+                def absent_image(key):
+                    # Docker has no image-ls ID filter. Only exact not-found is absence.
+                    result = request("image","inspect","--format","{{json .Id}}",exact("image",key),seconds=5)
+                    if result.returncode==0:
+                        need(not result.stderr and json.loads(result.stdout)==key)
+                        return False
+                    if (result.returncode==1 and result.stdout.strip() in (b"",b"[]") and
+                        re.fullmatch(rb"(?:Error response from daemon: |Error: )No such (?:image|object): "+
+                                     re.escape(key.encode()),result.stderr.strip())):
+                        return True
+                    raise Transient()
+                def purge():
+                    nonlocal until,cid,image
+                    if not importing:
+                        return
+                    start_cleanup = time.monotonic()
+                    until = min(start_cleanup+100,deadline+100)
+                    pending = image is None or (creating and cid is None)
+                    settled = start_cleanup+(30 if pending else 0)
+                    quiet = 0
+                    for _ in range(80):
+                        need(time.monotonic()<until)
+                        try:
+                            found = locate("container")
+                            if by_name()!=found:
+                                raise Transient()
+                            if found:
+                                need(creating and (cid is None or cid==found))
+                                owned_container(found)
+                                cid = found
+                                control("container","rm","--force",cid,seconds=10)
+                                quiet = 0
+                            elif cid and one("container","id="+cid) is not None:
+                                raise Transient()
+                            elif creating and cid is None and time.monotonic()<settled:
+                                # Do not discard the image while an interrupted create may complete.
+                                quiet = 0
+                            else:
+                                found = locate("image")
+                                if found:
+                                    need(image is None or image==found)
+                                    owned_image(found)
+                                    image = found
+                                    control("image","rm",image,seconds=15)
+                                    quiet = 0
+                                elif image and not absent_image(image):
+                                    raise Transient()
+                                elif time.monotonic()>=settled:
+                                    quiet += 1
+                                    if quiet==3:
+                                        return
+                        except (OSError,sp.TimeoutExpired,Transient):
+                            quiet = 0
+                        time.sleep(min(1,max(0,until-time.monotonic())))
+                    raise ValueError()
+                try:
+                    stage = "import"
+                    need(control("info","--format","{{.DockerRootDir}}").strip()==b"/var/lib/docker")
+                    need(P("/var/lib/docker").stat().st_dev==tmp.stat().st_dev)
+                    need(locate("image") is None and locate("container") is None and by_name() is None)
+                    importing = True
+                    image,seal = create(tmp,plan,selector)
+                    need(locate("image")==exact("image",image))
+                    owned_image(image)
+                    stage = "budget"
+                    need(tmp.resolve(strict=True)==tmp and time.monotonic()+1540 < deadline)
+                    argv = ["/usr/bin/python3.12","-IBS","/launch.py",seal,core]
+                    variables = ["PATH=/toolchain/bin:/bin:/usr/bin","HOME=/tmp","LANG=C.UTF-8",
+                                 "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+                    opts = "rw,exec,nodev,nosuid,size=3221225472,mode=1777"
+                    stage = "create"
+                    creating = True
+                    created = control("container","create","--name",nonce,"--label",selector,"--network=none","--pull=never","--read-only",
+                        "--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                        "--pids-limit=256","--cpus=3","--ipc=none","--memory=8g","--memory-swap=8g","--workdir=/tmp",
+                        "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables),image,*argv,seconds=20)
+                    stage = "identity"
+                    cid = exact("container",created.strip().decode("ascii"))
+                    need(locate("container")==cid and by_name()==cid)
+                    owned_container(cid)
+                    stage = "restrictions"
+                    fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                              "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                              "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                              "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                              "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                              "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                              "HostConfig.DeviceRequests","Mounts")
+                    got = inspect(*fields)
+                    expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                                True,False,256,8*G,8*G,3000000000,"none",False,["ALL"],["no-new-privileges"],
+                                "none",{"/tmp":opts}]
+                    need(len(got)==30 and encode(got[:22])==encode(expected))
+                    need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+                    stage = "start"
+                    result = docker(tmp,"container","start","-a",cid,seconds=1440,limit=262144)
+                    code = result.returncode
+                    stage = "state"
+                    state,oom,exitcode = inspect("State.Status","State.OOMKilled","State.ExitCode")
+                    need(type(oom) is bool and type(exitcode) is int and state=="exited" and not oom and code==exitcode)
+                    need(time.monotonic()<deadline)
+                finally:
+                    protect()
+                    checkpoint = stage
+                    stage = "transport-cleanup"
+                    purge()
+                    stage = checkpoint
         run: |
           set -euo pipefail
           umask 022
@@ -765,13 +1199,14 @@ jobs:
           test -x "$setup"
           rc=0
           report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" GITHUB_SHA="$GITHUB_SHA" GITHUB_RUN_ID="$GITHUB_RUN_ID" \
-            CA_BUILD="$CA_BUILD" CA_HOST="$CA_HOST" \
-            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'CA_CONTROLLER'
+            FA_BUILD="$FA_BUILD" FA_HOST="$FA_HOST" FA_SETTINGS="$FA_SETTINGS" \
+            FA_OBSERVER="$FA_OBSERVER" FA_LIFECYCLE="$FA_LIFECYCLE" \
+            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'FA_CONTROLLER'
           import contextlib, hashlib, io, json, os, re, resource, shutil, sys
           from types import ModuleType
 
-          BUILD = "98ca42e92f7ba5d56537d53d1e5242e8c65f03da0c95578619278c9fd694acdc"
-          HOST = "65e3e30db8c90813831ab8bbecb1387bc60481abbb90cb1f225a05577d1c2217"
+          BUILD = "4eef0b06847e0012f8a806550ad15e2f12fa3998aa9bafb2132d90df17e46132"
+          HOST = "9290930c05d3db8caeace16b79ef8668b529aa85cd3326087812d3cdab8c9132"
           SOURCE = "7d6095007f83d782743ec91d0df45c690c571fc07e2ea64afbf7d7cc606843dc"
 
           def need(ok):
@@ -826,7 +1261,77 @@ jobs:
               "            owner.execute([\"/usr/bin/timeout\",\"-k\",\"5s\",str(seconds)+\"s\",tools/\"cargo\",*args],\n                          cwd=src,env=env,timeout=seconds+10)\n"
             ]
           ]
-          def helpers(prior,config):
+          OBS = "360008104b7fda7e915509b5c702771be28405f2f6ea00682c5c70172bdbcac4"
+          LIFE = "b83fb9870cfbae4c43ab7e02ef178a08b413dbdfc3a1654cb0b9aece1b2e298b"
+          IMAGE = "d4a240de50d6a0f4551bf5c526ad9013b6920d2cc40b2789bc2c3e8a27f9fcea"
+          SETTINGS = "727de1458367a0011c85b8c07dd3cbb687f74b103b85e5420aadf95b58c0c1a2"
+          IMAGE_EDITS = [
+            [
+              "group(57,",
+              "group(62,"
+            ],
+            [
+              "len(plan)==4052",
+              "len(plan)==4057"
+            ],
+            [
+              "    need(len(known)==3119",
+              "    native = {\"/port/adapters/python-compat/\"+k for k in\n              (\"headroom_decoder.py\",\"headroom_native.py\",\"verify_native.py\")}\n    current = {k for k in plan if plan[k]==\"port\"}\n    need(len(current)==62 and seal(current)==\"9fbe8d9a0d99a56dfcaa706542bd46e5e12634f5698bc205c2ff201d3b305951\")\n    need(native<=current and native<=known and native<=extra)\n    need(len(known)==3124 and len(extra)==3062)\n    # Validation copies only: live plan and members stay intact.\n    known,extra = known-native,extra-native\n    joined = {\"/port/adapters/python-compat/\"+k for k in (\"headroom_codec.py\",\"verify_codec.py\")}\n    existing = current-native\n    need(len(existing)==59 and seal(existing)==\"81afcac83ee591a05f687fec76ca780d16b448efaa5fe40066069937d451cfcf\")\n    need(joined<=existing and joined<=known and joined<=extra)\n    need(len(known)==3121 and len(extra)==3059)\n    # Recheck every old name independently of the new live plan.\n    known,extra = known-joined,extra-joined\n    need(len(known)==3119"
+            ],
+            [
+              "len(plan)==4140",
+              "len(plan)==4145"
+            ],
+            [
+              "len(rows)==4140",
+              "len(rows)==4145"
+            ],
+            [
+              "Exact catalog 4140;",
+              "Exact catalog 4145;"
+            ],
+            [
+              "len(records)==4141",
+              "len(records)==4146"
+            ],
+            [
+              "def create(tmp,plan):",
+              "def create(tmp,plan,selector):"
+            ],
+            [
+              "[\"docker\",\"image\",\"import\",\"-\"]",
+              "[\"docker\",\"image\",\"import\",\"--change\",\"LABEL \"+selector,\"-\"]"
+            ]
+          ]
+
+          def calibration():
+              text = os.environ.pop("FA_SETTINGS")
+              need(sha(text)==SETTINGS)
+              config = json.loads(text)
+              first,second,third = config["ca_lines"]
+              need(first.split(":")==["CA046","0","49278634278",B.PARENT,
+                  "e7a3817a4b754b651f171e4ce6c0b2f614c9f1a643602fab73553474875393d0",B.SDK_TRIAL,
+                  B.WORKING,B.TREE,B.LOCK,B.RUST,B.GRAPH_PIN,
+                  "98ca42e92f7ba5d56537d53d1e5242e8c65f03da0c95578619278c9fd694acdc",
+                  "65e3e30db8c90813831ab8bbecb1387bc60481abbb90cb1f225a05577d1c2217"])
+              need(second.split(":")[:3]==["CA046","1",sha(first)])
+              need(third.split(":")[:3]==["CA046","2",sha(second)])
+              need(third.split(":")[-5:]==["273","660","423","1083","5185"])
+              fields = second.split(":")[3:]
+              extra = tuple(third.split(":")[3:-5])
+              need(len(fields)==13 and len(extra)==11)
+              evidence = dict(run=run,trial=B.trial,working=B.WORKING,tree=B.TREE,calibration=B.PARENT,
+                  calibration_run="49278634278",ca_binding=sha("\n".join(config["ca_lines"])+"\n"),
+                  graph=B.GRAPH_PIN,lock=B.LOCK,observer=OBS,historical_validator=config["sanitizer_sha"])
+              return config,fields,extra,evidence
+
+          def rewrite(body,edits):
+              for old,new in edits:
+                  need(body.count(old)==1)
+                  body = body.replace(old,new)
+              return body
+
+          def helpers(prior,config,cfg):
               blobs = originals(prior)
               seals = config.modules|{"main.py":"98ddf1c073d828e354fae057e184ca66743e5463b9ae42cab17fd8cb20b01486"}
               need(set(blobs)==set(seals) and all(sha(v)==seals[k] for k,v in blobs.items()))
@@ -836,15 +1341,25 @@ jobs:
                   px = px.replace(old,new)
               need(len(px.encode())==7286)
               config.loaded["proxy.py"] = module("proxy.py",px,"06a7a85bc7076e038d6c524277993d3f55ddf6893e59ce7358412bd16a5fd618")
-              # Host inventory functions only; no archive creation or runtime.
               image = blobs["image.py"]
               need(image.count("def cap(")==1)
               subset = image[:image.index("def cap(")]
               pin = "859b69b7fb367deac8793e48ea529ba5e90eba48a8f71f702d4ed49fe24d3c5b"
               need(len(subset.encode())==12828)
-              config.loaded["image.py"] = module("inventory",subset,pin)
               config.recheck = module("independent_inventory",subset,pin).__dict__
-              # The proof script is strictly a data input. It is not imported or run.
+              lifecycle = os.environ.pop("FA_LIFECYCLE")
+              need(sha(lifecycle)==LIFE)
+              image = rewrite(image,IMAGE_EDITS)
+              image = image[:image.index("def run(tmp,")]+lifecycle+image[image.index('    stage = "output"\n'):]
+              need(len(image.encode())==34123 and image.startswith(subset))
+              config.loaded["image.py"] = module("image.py",image,IMAGE)
+              sanitizer = rewrite(blobs["sanitizer.py"],cfg["sanitizer_edits"])
+              need(len(sanitizer.encode())==11565)
+              config.loaded["sanitizer.py"] = module("sanitizer.py",sanitizer,cfg["sanitizer_sha"])
+              config.loaded["wheels.py"] = module("wheels.py",blobs["wheels.py"],seals["wheels.py"])
+              with (B.S/"launch.py").open("xb") as f:
+                  f.write(blobs["launch.py"].encode())
+              need(B.sha(B.S/"launch.py")==seals["launch.py"])
               return blobs["probe.py"]
 
           def bind_probe(original,core):
@@ -866,8 +1381,12 @@ jobs:
               need(shutil.disk_usage(B.T).free>=10<<30)
               ci_files,workflow,prior = B.trial_source(owner)
               B.stage = "bindings"
-              config = module("calibration_host",body,HOST,B=B,owner=owner,ci_files=ci_files,loaded={})
-              original = helpers(prior,config)
+              cfg,expected,extra,evidence = calibration()
+              evidence["workflow"] = workflow
+              config = module("formal_host",body,HOST,B=B,owner=owner,ci_files=ci_files,loaded={},
+                  deadline=end,protect=protect,evidence=evidence,expected_extra=extra)
+              original = helpers(prior,config,cfg)
+              observer = module("observation",os.environ.pop("FA_OBSERVER"),OBS)
               B.stage = "product"
               B.GRAPH.mkdir(mode=0o700)
               B.product(owner,copy=True)
@@ -884,55 +1403,82 @@ jobs:
               need(config.example==fields[3] and config.core==fields[9])
               B.stage = "probe-asset"
               probe = bind_probe(original,config.core)
+              # Only the enclosing trial may change, on an independent validation copy.
+              meta = json.loads((B.I/"provenance.json").read_bytes())
+              copy = meta|{"trial":B.PARENT}
+              origin = sha(json.dumps(copy,sort_keys=True,indent=2)+"\n")
+              need(fields[:4]+[origin]+fields[5:]==expected and probe==extra[6])
+              evidence.update(manifest=manifest,payload=fields[6],abi=fields[8],example=config.example,files=len(files))
               owner.check()
               host = config
-              extra = host.calibrate(files,probe)
+              frame,verified = host.measure(files,probe)
               owner.check()
-              need(len(extra)==11 and all(re.fullmatch("[0-9a-f]{40}" if i<2 else "[0-9a-f]{64}",v) for i,v in enumerate(extra)))
-              identity = ":".join(("CA046","0",run,B.trial,workflow,B.PARENT,B.WORKING,B.TREE,B.LOCK,B.RUST,B.GRAPH_PIN,BUILD,HOST))
-              product = ":".join(("CA046","1",sha(identity),B.diag))
-              seed = ":".join(("CA046","2",sha(product),*extra,"273","660","423","1083","5185"))
-              return identity,product,seed
+              validator = host.loaded["sanitizer.py"]
+              need(verified==validator.PINS and validator.GATE==config.pins["scripts/compat_046.py"])
+              need(validator.REFERENCE==host.release and validator.PRODUCT==B.TREE)
+              need({k:v[1] for k,v in validator.ROWS.items()}==observer.FROZEN)
+              raw,status,errors = frame
+              need(type(raw) is bytes and type(status) is int and type(errors) is int)
+              try:
+                  historical = validator.validate(*frame,verified)
+                  history_exit = historical["gate_exit"]
+              except validator.Drift as drift:
+                  historical = drift.receipt
+                  history_exit = 2
+              need(historical.get("ok") is (history_exit in (0,1)))
+              try:
+                  observation = observer.observe(frame,verified,historical,extra[-1],evidence)
+                  need(observation["gate_exit"]==status and status in (0,1))
+                  need(observation["full_compatibility"] is (status==0))
+                  # Historic rejection must never produce a green workflow.
+                  outcome = 1 if status==1 else 2
+              except Exception:
+                  outcome = 2
+                  observation = dict(category="review_required",gate_sha256=hashlib.sha256(raw).hexdigest(),
+                      historical_sha256=observer.digest(historical),evidence_sha256=observer.digest(evidence))
+              envelope = dict(evidence=evidence,historical_exit=history_exit,historical=historical,
+                              observation=observation,observation_sha256=observer.digest(observation))
+              return envelope,outcome
 
           try:
               need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
               need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12")
               resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-              B = module("calibration_build",os.environ.pop("CA_BUILD"),BUILD)
-              body = os.environ.pop("CA_HOST")
+              B = module("formal_build",os.environ.pop("FA_BUILD"),BUILD)
+              body = os.environ.pop("FA_HOST")
               need(sha(body)==HOST and B.P.cwd()==B.W)
               _,B.rustup = sys.argv
               B.trial,run = os.environ["GITHUB_SHA"],os.environ["GITHUB_RUN_ID"]
               need(re.fullmatch("[a-f0-9]{40}",B.trial) and re.fullmatch("[1-9][0-9]{0,19}",run))
               with contextlib.redirect_stdout(io.StringIO()) as log:
-                  result = B.guard(perform)
+                  result,status = B.guard(perform)
               need(len(log.getvalue())<32768 and not os.path.lexists(B.X))
-              need(len(result)==3 and all(len(s)<1000 and re.fullmatch("CA046:"+str(i)+":[0-9a-f:]+",s) for i,s in enumerate(result)))
+              line = json.dumps(result,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+              need(status in (1,2) and len(line)<12288 and re.fullmatch(r'[-A-Za-z0-9_,. {}":\[\]]+',line))
           except BaseException:
               stage = "bootstrap"
               if "B" in globals():
                   stage = B.stage if host is None or B.stage=="cleanup" else host.stage
               if not re.fullmatch(r"[a-z-]{1,32}",stage):
                   stage = "invalid"
-              print("CA046:stop:"+stage)
+              print("FA046:stop:"+stage)
               sys.exit(2)
-          print(*result,sep="\n")
-          CA_CONTROLLER
+          print("FA046:"+str(status)+":"+line)
+          sys.exit(status)
+          FA_CONTROLLER
           ) || rc=$?
           test "$(git rev-parse HEAD)" = b42fad5e1dec89893bc30220c2f5465caa983c73 || exit 2
           test -z "$(git status --porcelain --untracked-files=all)" || exit 2
           for path in target "$RUNNER_TEMP"/{phase-a,dense-work,headroom-ci,strict-core,strict-inputs,strict-core.jsonl,strict-sse.jsonl}; do
-            test ! -e "$path" && test ! -L "$path" || { echo 'CA cleanup unverified'; exit 2; }
+            test ! -e "$path" && test ! -L "$path" || { echo 'FA cleanup unverified'; exit 2; }
           done
-          if [[ "$rc" == 2 && "$report" =~ ^CA046:stop:[a-z-]+$ ]]; then
+          if [[ "$rc" == 2 && "$report" =~ ^FA046:stop:[a-z-]+$ ]]; then
             printf '%s\n' "$report"
             exit 2
           fi
-          test "$rc" == 0 || { echo 'CA unverified'; exit 2; }
-          mapfile -t lines <<< "$report"
-          test "${#lines[@]}" = 3 || exit 2
-          for index in 0 1 2; do
-            [[ "${lines[$index]}" =~ ^CA046:$index:[0-9a-f:]+$ ]] || exit 2
-            (( ${#lines[$index]} < 1000 )) || exit 2
-          done
-          printf '%s\n' "$report"
+          if [[ "$rc" =~ ^[12]$ && "$report" == "FA046:$rc:{"*"}" && "$report" != *$'\n'* && "$report" != *$'\r'* ]]; then
+            printf '%s\n' "$report"
+            exit "$rc"
+          fi
+          echo 'FA unverified'
+          exit 2
