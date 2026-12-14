@@ -1,4 +1,4 @@
-name: Headroom standalone calibration for the offline 30-row gate
+name: Headroom strict offline v0.46.0 30-row measurement
 
 on:
   push:
@@ -12,11 +12,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  bc046:
-    name: Strict runtime calibration only
+  br046:
+    name: Frozen 30-row remeasurement only (strict exit)
     if: >-
-      github.event.before == '5032070f8fc7067e52b335c91830e1c0703bc12a' &&
-      github.event.head_commit.message == 'ci: calibrate strict 30 inputs 45b813ca 5032070f 3e12c670'
+      github.event.before == 'f34b5127d7c0409c7157df2bfc521f33cb656345' &&
+      github.event.head_commit.message == 'ci: measure frozen 30 45b813ca f34b5127 0ca3e8cf'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -25,7 +25,7 @@ jobs:
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
@@ -54,10 +54,10 @@ jobs:
           set-safe-directory: false
           fetch-depth: 2
           ref: 3e12c670b2811ae779a3e4f413f2f8750423af41
-      - name: Authenticate isolated native inputs without execution
-        timeout-minutes: 33
+      - name: Rebuild calibrated working tree and replay the immutable gate offline
+        timeout-minutes: 47
         env:
-          CALIBRATE: |
+          BR_BUILD: |
             import contextlib, hashlib, io, json, os, re, resource, shutil, signal, stat, subprocess as sp
             import sys, tempfile, time
             from pathlib import Path as P
@@ -111,7 +111,7 @@ jobs:
 
                 def acquire(self,p):
                     self.check()
-                    need(p in (S,D,C,I,H,B,O,J) and p not in self.held)
+                    need(p in (S,D,C,I,H,B,O,J,X) and p not in self.held)
                     d,fd = p not in (O,J),self.fds[p.parent]
                     mode = 0o755 if p==I else 0o700 if d else 0o600
                     prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
@@ -149,10 +149,11 @@ jobs:
                 def execute(self,args,cwd=W,env=None,timeout=30,collect=False,stream=None):
                     self.check()
                     need(not self.writer and not (stream and collect))
-                    if stream:
+                    if stream and stream!=Q:
                         need(stream in (O,J))
                         self.acquire(stream)
-                    with (os.fdopen(os.dup(self.held[stream][0]),"wb") if stream else tempfile.TemporaryFile(dir=S)) as out:
+                    with (Q.open("xb") if stream==Q else os.fdopen(os.dup(self.held[stream][0]),"wb")
+                          if stream else tempfile.TemporaryFile(dir=S)) as out:
                         prior = signal.pthread_sigmask(signal.SIG_BLOCK,SIGS)
                         try:
                             self.writer = sp.Popen(args,cwd=cwd,env=PLAIN if env is None else env,start_new_session=True,
@@ -193,9 +194,12 @@ jobs:
                     for fd in self.fds.values():
                         os.close(fd)
 
-            def guard():
+            X = T/("metering."+os.urandom(4).hex())
+            Q = S/"oracle.jsonl"
+
+            def guard(perform):
                 global stage
-                end = time.monotonic()+1640
+                end = time.monotonic()+2450
                 until,cleaning,interrupted,owner = end,False,False,None
                 def alarm(sig,_):
                     nonlocal interrupted
@@ -209,19 +213,24 @@ jobs:
                         raise KeyboardInterrupt()
                 for sig in SIGS:
                     signal.signal(sig,alarm)
-                signal.setitimer(signal.ITIMER_REAL,1640)
+                signal.setitimer(signal.ITIMER_REAL,2450)
                 try:
                     owner = Owner()
-                    for p in (S,D,C,I,H,B,O,J):
+                    for p in (S,D,C,I,H,B,O,J,X):
                         need(not os.path.lexists(p))
                     for p in (S,D,C,H):
                         owner.acquire(p)
-                    result = calibrate(owner)
-                    need(time.monotonic()<end and not interrupted)
+                    def protect():
+                        nonlocal until,cleaning
+                        cleaning = True
+                        until = min(end+105,time.monotonic()+105)
+                        signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
+                    result = perform(owner,end,protect)
+                    need(time.monotonic()<until and not interrupted)
                 finally:
                     before,stage = stage,"cleanup"
                     cleaning = True
-                    until = min(end+75,time.monotonic()+75)
+                    until = min(end+180,time.monotonic()+75)
                     signal.setitimer(signal.ITIMER_REAL,max(.001,until-time.monotonic()))
                     if owner:
                         owner.erase()
@@ -233,7 +242,8 @@ jobs:
 
             PLAIN = {"HOME":str(S/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
                      "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
-            PARENT = "5032070f8fc7067e52b335c91830e1c0703bc12a"
+            PARENT = "f34b5127d7c0409c7157df2bfc521f33cb656345"
+            GRAPH_SOURCE = "5032070f8fc7067e52b335c91830e1c0703bc12a"
             WORKING = "3e12c670b2811ae779a3e4f413f2f8750423af41"
             TREE = "45b813caf608326f6a931ab34eee104acd9e7914"
             OLD = "7c4cc47968be0899e09c9b29914c6e859592b80b"
@@ -269,16 +279,20 @@ jobs:
                 owner.execute(["git","init","--bare","-q",folder],cwd=S)
                 def g(*args):
                     return owner.execute(["git",*args],cwd=folder,collect=True)
-                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=2",
+                owner.execute(["git","-c","http.followRedirects=false","fetch","--no-tags","--depth=9",
                                "https://github.com/sahenjp/headroom.git",trial],cwd=folder,timeout=90)
                 need(g("rev-parse","FETCH_HEAD").strip()==trial.encode())
                 need(g("show","-s","--format=%P",trial).strip()==PARENT.encode())
                 need(g("cat-file","commit",trial).split(b"\n\n",1)[1].rstrip(b"\n")==
-                     b"ci: calibrate strict 30 inputs 45b813ca 5032070f 3e12c670")
-                need(g("rev-parse",PARENT+"^{tree}").strip()==b"d6d70694ab220d7f22e13acd85223bc1e7396c75")
+                     b"ci: measure frozen 30 45b813ca f34b5127 0ca3e8cf")
+                need(g("rev-parse",PARENT+"^{tree}").strip()==b"35ac491c96b8544b4c3a16d961b67736537642ae")
                 need(g("diff","--name-status","--no-renames",PARENT,trial)==("M\t"+WF+"\n").encode())
                 need(g("ls-tree",trial,"--",WF).startswith(b"100644 blob "))
-                previous = g("cat-file","blob",PARENT+":"+WF)
+                parent = g("cat-file","blob",PARENT+":"+WF)
+                need(len(parent)==28541 and digest(parent)=="b1be339bac9c3073976c9e52358ecd948257452c14e49fb90c7d9e24498f3d4a")
+                need(g("show","-s","--format=%P",PARENT).strip()==GRAPH_SOURCE.encode())
+                need(g("rev-parse",GRAPH_SOURCE+"^{tree}").strip()==b"d6d70694ab220d7f22e13acd85223bc1e7396c75")
+                previous = g("cat-file","blob",GRAPH_SOURCE+":"+WF)
                 need(len(previous)==123832 and digest(previous)=="e36a03740123f8af6c4b5bce84b3b7ae730dcb9f14f7da042a7c2ca360c830ca")
                 _,rest = previous.split(b"\n          : <<'FN_GRAPH'\n")
                 segment,_ = rest.split(b"\n          FN_GRAPH\n")
@@ -290,12 +304,16 @@ jobs:
                 raw = g("cat-file","blob",trial+":"+WF)
                 need(len(raw)<480000)
                 files = {}
-                for name,pin in dict(CI,**{STAGER:"cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329"}).items():
+                for name,pin in dict(CI,**{"verify_dense_raw_046.py":"58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c", STAGER:"cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329"}).items():
                     body = g("cat-file","blob",trial+":.github/ci/"+name)
                     need(digest(body)==pin)
                     files[name] = body
                 files[GRAPH_KEY] = graph
-                return files,digest(raw)
+                source = "38fb3874c3e0baad422fd10401561a0c06bcc87d"
+                need(g("rev-parse",trial+"~8").strip()==source.encode())
+                prior = g("cat-file","blob",source+":"+WF)
+                need(len(prior)==479971 and digest(prior)=="6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f")
+                return files,digest(raw),prior.decode()
 
             def product(owner,build=False,copy=False):
                 def git(*args):
@@ -392,6 +410,7 @@ jobs:
                 (_,cli),(_,example) = pair
                 diag = ":".join(v for row in pair for v in row)
                 need(cli!=example and all(re.fullmatch("[0-9a-f]{64}",d) for _,d in pair))
+                need(pair==[("46057112","0ca3e8cf5a81a0d7ef0dbbd7f9837a61ffe4e5a51f7ba58c38d29f35533153e0"),("37922208","1641f4ca9a3d5c149742009ef0191145b91d7de3b2c090e687f59b9f2ef8815e")])
                 with (H/"fingerprint.txt").open("x") as f:
                     f.write(f"commit={trial}\nsource_tree={TREE}\nrust=1.100.1\ncompiler={RUST}\n"
                             f"lock_sha256={LOCK}\n{cli}  headroom\n{example}  headroom-proxy\n")
@@ -448,6 +467,11 @@ jobs:
                 need(files["Cargo.lock"]==LOCK and len(files)==92 and len(abi)==88)
                 need(set(files)==set(abi)|set(keys)|{"Cargo.lock"} and keys[0] in abi)
                 need(len(set(files[k] for k in keys))==4 and all(re.fullmatch("[0-9a-f]{64}",v) for v in files.values()))
+                need(compact(files)=="eb0e26f9a8d96c3745fcd37b57d1fcfacaaafa9ec820dc4f3f6411b3d10597b3" and compact(abi)=="07c5a8e207604060cf05e74401f9feccc6481f9616512772a57f9ceb86874795")
+                need([files[k] for k in keys]==["252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203","126233f31f26caaf95ba48197f4158ce88654a6c1e0356c70b8baa3be2f80ac9","6db2998770c165108199449f3fce045c86d98c60ee8f99476e1fab4d2f85b1c6","3ecea9b7a93d80c965bad5ac63aeac83fbec8f66ccac879939417ba009c08dd0"])
+                # Independently rebuilt. Compare the full provenance to this product's calibration
+                # with only the enclosing trial commit changed on a copy, never on staged files.
+                need(seal(meta|{"trial":PARENT})=="6e586e5dd5f7929cb5b2c2f55a33237ebc11e6fcf5ce3400029fa8dd4a34a02e")
                 entries = list(I.rglob("*"))
                 need(all(not p.is_symlink() and (p.is_file() or p.is_dir()) for p in entries))
                 need({p.relative_to(I).as_posix() for p in entries if p.is_file()}==set(files)|{"provenance.json"})
@@ -461,37 +485,296 @@ jobs:
                 need(sha(H/"headroom")==cli==sha(B/"debug/headroom"))
                 need(sha(H/"headroom-proxy")==sha(B/"debug/examples/headroom-proxy"))
                 need(sha(C/keys[0])==files[keys[0]] and all(sha(B/k)==files[k] for k in keys[1:3]))
+                return files,manifest
+          BR_HOST: |
+            """Trusted, bounded construction on one pinned GitHub-hosted runner."""
+            import hashlib, json, os, re, runpy, shutil, subprocess, sys, time
+            from pathlib import Path as P
 
-            def calibrate(owner):
+            root,tmp,scratch,tools,cargo,tool = B.W,B.T,B.S,B.BIN,B.COMPILER,B.TOOL
+            trial,tree = B.trial,B.TREE
+            official = scratch/"official"
+            rust = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+            release = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
+            upstream = "64d70561e911eae65e87b7532b8942c4ae2cc030"
+            lock = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
+            cli = "0ca3e8cf5a81a0d7ef0dbbd7f9837a61ffe4e5a51f7ba58c38d29f35533153e0"
+            example = "1641f4ca9a3d5c149742009ef0191145b91d7de3b2c090e687f59b9f2ef8815e"
+            core = "252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203"
+            pins = {
+                "scripts/compat_046.py": "03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d",
+                "scripts/verify_auth_mode_046.py": "5d76449c5ea6893cf74ce1a31a8a14999d16ac793ad1fcdcea25c04471a24659",
+                "scripts/verify_cache_control_046.py": "22f29ecffde90acffcf82a4c903340fab5bd267d750e56db486a32fed5e510d9",
+                "scripts/compare_native_046.py": "66e37430046687bd5f53e67121acb7568da02d27010451962fdc78175bfc6d26",
+                "scripts/policy_vector_046.rs": "c260c2b63a6da490b8d06da3533f85c25eefd0396313ef708b619b4b4cb40acc",
+                "scripts/cache_control_vectors_046.rs": "942d6ac5cca96cf3d6e66bbb2c4063851f556f78b9e8605a5e6ece65d7506282",
+                "scripts/native_046.rs": "4ad51d268a2ee8d2d2319d016624408fcdefe5e8b40f0592070ae5a2765d24be",
+                ".github/ci/strict_native_046.py": "cadf34b9c55dd2256bffb4e98abf591be82d840ff678adf729c385de78e1f329",
+                "Cargo.lock": "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64",
+                ".github/ci/verify_dense_raw_046.py": "58dbcc9664be7c25ede0d6d43b1681cb390995ce587ca2a12063e61da9512c3c",
+                ".github/ci/verify_icu046.py": "5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
+                ".github/ci/verify_icu046_git.py": "98f9de769fb6313373fcfb70ad97e252a479b9846242831e7003cc46a220d0ce",
+                ".github/ci/verify_dense_cargo_046.py": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3"
+            }
+            modules = {
+                "image.py": "07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df",
+                "probe.py": "8bb5d59d731dcd7a3a88e6d8a8fa246273dcdc81af36f02133c423211fe1fe9c",
+                "wheels.py": "da671c72e5e85c2a47a6b86318b8124c5b16ddb23a2153162a76e20dcb5aa468",
+                "proxy.py": "d84bab8f4ed07ddae016cb27c6d573506e0042216bda78ea26b97d96f2804c4b",
+                "launch.py": "914342f916d03ca4d6de4541b8f42a588bb0957e6dece8568dd5fdeb2e0dd4ae",
+                "sanitizer.py": "736d3a91fbed0519b432dfc70a842558c236d0c1c4028dbbd5801dac43dc8cf6"
+            }
+            stage = "inputs"
+            G = 1024**3
+            plain = {"HOME":str(scratch/"home"),"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","GIT_TERMINAL_PROMPT":"0",
+                     "GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+
+            def need(ok):
+                if not ok:
+                    raise ValueError()
+
+            def sha(p):
+                need(p.is_file() and p.resolve(strict=True)==p)
+                with p.open("rb") as f:
+                    return hashlib.file_digest(f,"sha256").hexdigest()
+
+            def execute(*args,cwd=root,env=plain,timeout=60,stream=None):
+                out = owner.execute(args,cwd=cwd,env=env,timeout=timeout,stream=stream,collect=not stream)
+                return None if stream else out.strip()
+
+            def product():
+                B.product(owner,build=True)
+                for key,pin in pins.items():
+                    if key.startswith(".github/ci/"):
+                        need(B.digest(ci_files[P(key).name])==pin)
+                    else:
+                        need(sha(root/key)==pin)
+                need(sha(root/"Cargo.lock")==lock and sha(tmp/"headroom-ci/headroom")==cli)
+
+            def helper(name):
+                need(name in modules and name in loaded)
+                return loaded[name].__dict__
+
+            def clean(repo,home):
+                for d in [home/"cargo-home",*(p/".cargo" for p in (repo,*repo.parents))]:
+                    for name in ("config","config.toml","credentials","credentials.toml"):
+                        need(not os.path.lexists(d/name))
+                return plain | {"PATH":str(tools)+":/usr/bin:/bin","HOME":str(home/"home"),
+                    "CARGO_HOME":str(home/"cargo-home"),"CARGO_NET_OFFLINE":"true","CARGO_INCREMENTAL":"0",
+                    "CARGO_PROFILE_DEV_DEBUG":"0","CARGO_PROFILE_TEST_DEBUG":"0","CARGO_TERM_COLOR":"never",
+                    "AWS_EC2_METADATA_DISABLED":"true","HEADROOM_OFFLINE":"1","HF_HUB_OFFLINE":"1"}
+
+            def reference():
+                need(sha(official/"Cargo.lock")=="a219f4f98bb27154e096fea96c4ce3eeaf823fe897de26cea8acce9c46e407e5")
+                need(sha(official/"uv.lock")=="362b07b090a215b7bd2fa81d34d254492f8d2849a8b7852b4405a8d7f9196804")
+                gate = runpy.run_path(str(root/"scripts/compat_046.py"))
+                need(gate["RELEASE"]==release and gate["TREE"]==upstream and not (official/".git").exists())
+                need(gate["source_tree"](official)==(upstream,2973))
+                need(sum(p.stat().st_size for p in official.rglob("*") if p.is_file())==78991509)
+
+            def prepare_official():
                 global stage
-                (S/"home").mkdir(mode=0o700)
-                need(shutil.disk_usage(T).free>=10<<30)
-                stage = "product"
-                GRAPH.mkdir(mode=0o700)
-                product(owner,copy=True)
-                files,workflow = trial_source(owner)
-                prepare(owner,files)
-                cli = package(owner)
-                witness(owner,files[STAGER],cli)
-                stage = "post"
-                product(owner,build=True)
-                return ":".join(("BC046",trial,workflow,WORKING,TREE,LOCK,RUST,GRAPH_PIN,diag))
+                stage = "official-fetch"
+                objects = scratch/"reference-objects"
+                official.mkdir()
+                execute("git","init","-q",objects)
+                def git(*args):
+                    return execute("git","-C",objects,*args,timeout=180)
+                git("fetch","--no-tags","--depth=1","https://github.com/headroomlabs-ai/headroom.git",release)
+                need(git("rev-parse","FETCH_HEAD")==release.encode() and git("rev-parse","FETCH_HEAD^{tree}")==upstream.encode())
+                git("read-tree",release)
+                need(git("write-tree")==upstream.encode())
+                rows = git("ls-files","--stage","-z").split(b"\x00")
+                need(len(rows)==2974 and not rows[-1] and all(x.startswith((b"100644 ",b"100755 ")) for x in rows[:-1]))
+                git("checkout-index","--all","--prefix="+str(official)+"/")
+                reference()
+                (scratch/"cargo-home").mkdir(mode=0o700)
+                online = clean(official,scratch)
+                del online["CARGO_NET_OFFLINE"]
+                execute(cargo,"fetch","--locked",env=online,cwd=official,timeout=300)
+                reference()
+                print("Authenticated product",tree,"trial",trial,"official",upstream,"locked source setup",flush=True)
 
-            try:
-                _,rustup = sys.argv
-                trial = os.environ["GITHUB_SHA"]
-                need(re.fullmatch("[a-f0-9]{40}",trial))
-                need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-                need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12" and P.cwd()==W)
-                resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-                result = guard()
-                need(len(result)<1400 and re.fullmatch("BC046:[0-9a-f:]+",result))
-            except BaseException as exc:
-                kind = "timeout" if isinstance(exc,(Deadline,sp.TimeoutExpired)) else "invalid"
-                safe = diag if len(diag)<850 and re.fullmatch("[0-9a-f:]*",diag) else ""
-                print(f"stop:{stage}:{kind}:{safe}")
-                sys.exit(2)
-            print(result)
+                stage = "official-core"
+                need(shutil.disk_usage(tmp).free >= 2*G and not os.path.lexists(scratch/"oracle"))
+                reference()
+                execute(cargo,"build","--frozen","--lib","-p","headroom-core","--target-dir",scratch/"oracle",
+                        "--message-format=json-render-diagnostics",env=clean(official,scratch),cwd=official,timeout=480,
+                        stream=scratch/"oracle.jsonl")
+                reference()
+                product()
+
+            def artifacts(image,label,repo,target,stream,files=None):
+                rows = [json.loads(line) for line in stream.read_bytes().splitlines()]
+                need(rows[-1] == {"reason":"build-finished","success":True})
+                builds = [r for r in rows if r["reason"] == "compiler-artifact"]
+                prod = files is not None
+                seg, = [r for r in builds if r["target"]["name"]=="icu_segmenter"]
+                wanted = {"compiled_data"} if prod else {"compiled_data","default","auto","lstm"}
+                need(set(seg["features"])==wanted)
+                home = repo/"crates/headroom-core"
+                found = {}
+                for row in builds:
+                    t = row["target"]
+                    for path in map(P,row["filenames"]):
+                        if path.suffix not in (".rlib",".so"):
+                            continue
+                        rel = path.relative_to(target).as_posix()
+                        need(rel not in found and not row["profile"]["test"])
+                        if t["name"]=="headroom_core":
+                            need(t["kind"]==t["crate_types"]==["lib"] and row["fresh"] is False)
+                            need(row["manifest_path"]==str(home/"Cargo.toml") and t["src_path"]==str(home/"src/lib.rs"))
+                            need(row["features"]==([] if prod else ["default","ml"]) and rel=="debug/libheadroom_core.rlib")
+                        else:
+                            need(re.fullmatch(r"debug/(?:deps|build/[\w.-]+/[\w.-]+/out)/lib\w+(?:-[a-f0-9]+)?\.(?:rlib|so)",rel))
+                            need(path.suffix != ".so" or t["kind"]==["proc-macro"])
+                            need(path.name.split("-")[0].split(".")[0]=="lib"+t["name"].replace("-","_"))
+                        found[rel] = sha(path)
+                        if prod:
+                            path = tmp/"strict-inputs"/rel
+                            need(sha(path)==found[rel]==files[rel])
+                        image["add"]("/"+label+"/"+rel,path,label)
+                need(sum(P(k).match("libhttp-*.rlib") for k in found)==1)
+                need(any(P(k).match("libserde_json-*.rlib") for k in found))
+                if prod:
+                    need(set(found)=={k for k in files if k.endswith((".rlib",".so"))})
+                else:
+                    need(len(found)<=1024 and sum((target/k).stat().st_size for k in found)<=1200*1024**2)
+                result = found["debug/libheadroom_core.rlib"]
+                identity = hashlib.sha256(image["encode"](found)).hexdigest()
+                print(label,"abi",len(found),identity,"core",result,flush=True)
+                if prod:
+                    need(len(found)==88 and identity=="07c5a8e207604060cf05e74401f9feccc6481f9616512772a57f9ceb86874795")
+                else:
+                    need(len(found)==273 and identity=="30024da8562d1337c40589d3d4a04b6699c6d1e95447fc96d1ad3ecf43b8c053")
+                    need(result=="1b91d6224024cafc258b78203d5e10010be0d0d52917645d17addd64ac0db9ac")
+                return result
+
+            def phase_a(image):
+                rows = [image["records"][k] for k in sorted(image["records"])]
+                host = [r for r in rows if r[1].startswith(("apt:","rust:"))]
+                full = hashlib.sha256(image["encode"](rows)).hexdigest()
+                subset = hashlib.sha256(image["encode"](host)).hexdigest()
+                print("Replay subset",len(rows),full,"host",len(host),subset,flush=True)
+                need(len(rows)==1083 and full=="d621e47685d4413e15f88710581f51b31edd47615076543d9085a0a20ec020c7")
+                need(len(host)==660 and subset=="5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b")
+                need(image["records"]["/usr/lib/x86_64-linux-gnu/libjansson.so.4"][-1]==
+                     "c49935a4b3ac599064281b1f257576087806d0dad7ec46f353bd983b052c5e26")
+
+            def additions(image,files,oracle):
+                global stage
+                seed = {k:tuple(v) for k,v in image["records"].items()}
+                stage = "proxy"
+                binary = helper("proxy.py")["proxy"](tmp,scratch,tools,official,B.X,owner)
+                stock = "b06759c5af43faf4c6c6107f989139024d72d8ac29c86d8e2e096a8f42f95aa3"
+                need(sha(binary)==stock)
+                product()
+                reference()
+                stage = "source"
+                add,records = image["add"],image["records"]
+                source = execute("git","-C",scratch/"reference-objects","ls-files","-z").removesuffix(b"\0").split(b"\0")
+                need(len(source)==2973)
+                for key in source:
+                    rel = key.decode("ascii")
+                    p = official/rel
+                    need(".git" not in P(rel).parts and not P(rel).is_absolute() and ".." not in P(rel).parts)
+                    add("/official/"+rel,p,"release",bool(p.stat().st_mode&0o100))
+                release_keys = [r for r in records.values() if r[1]=="release"]
+                need(len(release_keys)==2973 and sum(r[3] for r in release_keys)==78991509)
+                need(sum(r[2]==0o555 for r in release_keys)==22)
+                scripts = execute("git","ls-tree","-r","-z","--name-only","HEAD","--","scripts/","adapters/python-compat/")
+                for key in scripts.removesuffix(b"\0").split(b"\0"):
+                    rel = key.decode("ascii")
+                    need(rel.startswith(("scripts/","adapters/python-compat/")) and ".." not in P(rel).parts)
+                    add("/port/"+rel,root/rel,"port")
+                drivers = [r for r in records.values() if r[1]=="port"]
+                need(len(drivers)==59 and sum(r[3] for r in drivers)==801059)
+                need(records["/port/scripts/compat_046.py"][-1]==pins["scripts/compat_046.py"])
+                stage = "binaries"
+                add("/usr/bin/headroom",tmp/"headroom-ci/headroom","cli",True)
+                add("/usr/bin/headroom-proxy",binary,"stock-proxy",True)
+                paths = {"candidate":"/usr/bin/headroom","native_proxy":"/usr/bin/headroom-proxy",
+                         "native_core":"/oracle/debug/libheadroom_core.rlib",
+                         "candidate_core":"/candidate/debug/libheadroom_core.rlib","rustc":"/toolchain/bin/rustc"}
+                expect = {"candidate":cli,"native_proxy":stock,"native_core":oracle,"candidate_core":core,
+                          "rustc":sha(tools/"rustc")}
+                for key,rel in {"sdk_example":"debug/examples/sdk_046","codec":"debug/examples/verify_046",
+                                "sse_contract":"debug/sse_contract_046"}.items():
+                    paths[key] = "/candidate/"+rel
+                    expect[key] = files[rel]
+                    add(paths[key],tmp/"strict-inputs"/rel,"candidate",True)
+                verified = {k:records[p][-1] for k,p in paths.items()}
+                need(expect==verified)
+                need(verified["rustc"]=="4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df")
+                need(verified["sdk_example"]=="6db2998770c165108199449f3fce045c86d98c60ee8f99476e1fab4d2f85b1c6" and verified["codec"]=="126233f31f26caaf95ba48197f4158ce88654a6c1e0356c70b8baa3be2f80ac9"
+                     and verified["sse_contract"]=="3ecea9b7a93d80c965bad5ac63aeac83fbec8f66ccac879939417ba009c08dd0")
+                evidence["eight"] = verified
+                print("Eight actual input digests",image["encode"](verified).decode("ascii"),flush=True)
+                need(sha(scratch/"launch.py")==modules["launch.py"])
+                add("/launch.py",scratch/"launch.py","phase-b")
+                stage = "wheels"
+                helper("wheels.py")["fetch"](image,scratch,official,root,deadline)
+                product()
+                reference()
+                stage = "catalog"
+                return verified,image["catalog"](seed,source,scripts.removesuffix(b"\0").split(b"\0"))
+
+            def package(files):
+                global stage
+                stage = "abi"
+                image = helper("image.py")
+                need(artifacts(image,"candidate",root,tmp/"strict-core",tmp/"strict-core.jsonl",files)==core)
+                oracle = artifacts(image,"oracle",official,scratch/"oracle",scratch/"oracle.jsonl")
+                add = image["add"]
+                for key in sorted(k for k in pins if k.startswith("scripts/")):
+                    add("/port/"+key,root/key,"port")
+                add("/official/Cargo.lock",official/"Cargo.lock","release")
+                for group in ("text_crusher","log_compressor","diff_compressor"):
+                    for p in (official/"tests/parity/fixtures"/group).glob("*.json"):
+                        add("/official/"+p.relative_to(official).as_posix(),p,"release")
+                need(sha(scratch/"probe.py")==modules["probe.py"])
+                add("/probe.py",scratch/"probe.py","phase-a")
+                stage = "root"
+                try:
+                    image["python"]()
+                    image["linker"]()
+                    image["toolchain"](tool)
+                    image["closure"]()
+                finally:
+                    stage = image["status"]()
+                stage = "phase-a"
+                phase_a(image)
+                evidence["seed"] = 1083
+                verified,plan = additions(image,files,oracle)
+                stage = "reserve"
+                need(time.monotonic()+1590<deadline)
+                try:
+                    frame = image["session"](scratch,plan,oracle,deadline,protect)
+                    evidence["catalog"] = sha(scratch/"inventory.json")
+                    evidence["members"] = len(plan)
+                    need(len(plan)==4142)
+                    return frame,verified
+                finally:
+                    stage = image["status"]()
+
+            def measure(files):
+                global stage
+                product()
+                prepare_official()
+                frame,verified = package(files)
+                stage = "post"
+                reference()
+                product()
+                stage = "receipt"
+                validation = helper("sanitizer.py")
+                try:
+                    receipt = validation["validate"](*frame,verified)
+                except validation["Drift"] as drift:
+                    return drift.receipt,2
+                need(receipt["ok"] is True and receipt["gate_exit"] in (0,1))
+                need(receipt["full_compatibility"] is (receipt["gate_exit"]==0))
+                # Preserve the actual measurement; no comparison rewrites or projection of old CLI identities.
+                return receipt,receipt["gate_exit"]
         run: |
           set -euo pipefail
           umask 022
@@ -499,27 +782,402 @@ jobs:
           test -x "$setup"
           rc=0
           report=$(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$RUNNER_TEMP/phase-a/home" GITHUB_SHA="$GITHUB_SHA" \
-          CALIBRATE="$CALIBRATE" \
-            /usr/bin/timeout -k 70s 1810s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'BC_CONTROLLER'
-          import hashlib, os, sys
-          source = os.environ.pop("CALIBRATE")
-          if hashlib.sha256(source.encode()).hexdigest()!="966279cdc250bd01aebed3bc96ba43dd991dc497b878f5c85731592d5ca1fda8":
+            BR_BUILD="$BR_BUILD" BR_HOST="$BR_HOST" \
+            /usr/bin/timeout -k 70s 2700s /usr/bin/python3.12 -IBS - "$setup" 2>/dev/null <<'BR_CONTROLLER'
+          import contextlib, hashlib, io, json, os, re, resource, shutil, sys
+          from types import ModuleType
+
+          BUILD = "1ed5fc33b7b45c0353aa1d82951ea50d4a5de5808cbccb66307e37ae3fd7b491"
+          HOST = "e360e38ea698048c5eca88d287d00b2dea1c770ca10154b5d9ff9599d5cde7d3"
+          SOURCE = "7d6095007f83d782743ec91d0df45c690c571fc07e2ea64afbf7d7cc606843dc"
+
+          def need(ok):
+              if not ok:
+                  raise ValueError()
+
+          def sha(text):
+              return hashlib.sha256(text.encode()).hexdigest()
+
+          def module(name,body,pin,**inputs):
+              need(sha(body)==pin)
+              mod = ModuleType(name)
+              mod.__dict__.update(inputs)
+              exec(compile(body,name,"exec"),mod.__dict__)
+              return mod
+
+          def originals(prior):
+              section = prior[prior.index("  phase-b:\n"):prior.index("\n  normal-ab:\n")]
+              need(sha(section)==SOURCE and len(section.encode())==150549)
+              pieces = {}
+              target = None
+              for line in section.split("\n"):
+                  if target is None:
+                      m = re.fullmatch(r"""          cat (>>?) "\$RUNNER_TEMP/phase-a/([a-z]+\.py)" <<'PY'""",line)
+                      if m:
+                          target = m[2]
+                          need((target in pieces)==(m[1]==">>"))
+                          pieces.setdefault(target,[])
+                  elif line=="          PY":
+                      target = None
+                  else:
+                      need(not line or line.startswith(" "*10))
+                      pieces[target].append(line[10:]+"\n")
+              need(target is None and len(pieces)==7)
+              return {k:"".join(v) for k,v in pieces.items()}
+
+          # Only these singleton source changes. Verify both input and resulting hashes.
+          CHANGES = {
+            "sanitizer.py": [
+              [
+                "7c4cc47968be0899e09c9b29914c6e859592b80b",
+                "45b813caf608326f6a931ab34eee104acd9e7914"
+              ],
+              [
+                "e1e2f082b92106ae92037d42279b0a0ad18ccc8cc56797902239e9055084e663",
+                "0ca3e8cf5a81a0d7ef0dbbd7f9837a61ffe4e5a51f7ba58c38d29f35533153e0"
+              ],
+              [
+                "    \"candidate_core\": \"252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203\",",
+                "    \"candidate_core\": \"252d355962e5497dd9203cef7b45e8eeea5d253544f7695a9ab4147a93481203\",\n    \"codec\": \"126233f31f26caaf95ba48197f4158ce88654a6c1e0356c70b8baa3be2f80ac9\",\n    \"sdk_example\": \"6db2998770c165108199449f3fce045c86d98c60ee8f99476e1fab4d2f85b1c6\",\n    \"sse_contract\": \"3ecea9b7a93d80c965bad5ac63aeac83fbec8f66ccac879939417ba009c08dd0\",\n    \"rustc\": \"4b5fa0c9e8728ad557ac46724cfeee63b8e5849dd3c3e93f9f21ff32967730df\","
+              ],
+              [
+                "    if gate_exit != 1 or doc[\"full_compatibility\"] is not False:",
+                "    complete = counts[\"pass\"] == len(ROWS)\n    if gate_exit != (0 if complete else 1) or doc[\"full_compatibility\"] is not complete:"
+              ],
+              [
+                "        ok=True, category=\"measured_incomplete\", full_compatibility=False,",
+                "        ok=True, category=\"measured_complete\" if complete else \"measured_incomplete\",\n        full_compatibility=complete,"
+              ],
+              [
+                "    if drift:\n        raise Drift(data, \"evidence_drift\", drift)",
+                "    if drift:\n        # Never promote an unrecognized witness. Report its measured status,\n        # count and digest while withholding acceptance pending review.\n        data.update(deviation_sha256={k:_digest(checks[k]) for k in drift},\n                    full_compatibility=False)\n        raise Drift(data, \"evidence_drift\", drift)"
+              ]
+            ],
+            "proxy.py": [
+              [
+                "def proxy(tmp,scratch,tools,official):",
+                "def proxy(tmp,scratch,tools,official,work,owner):"
+              ],
+              [
+                "        work = tmp/(\"metering.\"+os.urandom(4).hex())\n        work.mkdir(mode=0o700)",
+                "        need(work.parent==tmp and re.fullmatch(r\"metering[.][a-f0-9]{8}\",work.name))\n        owner.acquire(work)"
+              ],
+              [
+                "            lines = subprocess.run([binary,\"-Vv\"],env=env,cwd=src,stdin=subprocess.DEVNULL,\n                                   capture_output=True,timeout=10,check=True,text=True).stdout.splitlines()\n",
+                "            lines = owner.execute([binary,\"-Vv\"],env=env,cwd=src,timeout=10,collect=True).decode().splitlines()\n"
+              ],
+              [
+                "            subprocess.run([\"/usr/bin/timeout\",\"-k\",\"5s\",str(seconds)+\"s\",tools/\"cargo\",*args],\n                           cwd=src,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,\n                           stderr=subprocess.DEVNULL,timeout=seconds+10,check=True)\n",
+                "            owner.execute([\"/usr/bin/timeout\",\"-k\",\"5s\",str(seconds)+\"s\",tools/\"cargo\",*args],\n                          cwd=src,env=env,timeout=seconds+10)\n"
+              ]
+            ],
+            "image.py": [
+              [
+                "group(57,",
+                "group(59,"
+              ],
+              [
+                "len(plan)==4052",
+                "len(plan)==4054"
+              ],
+              [
+                "    need(len(known)==3119",
+                "    joined = {\"/port/adapters/python-compat/\"+k for k in (\"headroom_codec.py\",\"verify_codec.py\")}\n    existing = {k for k in plan if plan[k]==\"port\"}\n    need(len(existing)==59 and seal(existing)==\"81afcac83ee591a05f687fec76ca780d16b448efaa5fe40066069937d451cfcf\")\n    need(joined<=existing and joined<=known and joined<=extra)\n    need(len(known)==3121 and len(extra)==3059)\n    # Recheck every old name independently of the new live plan.\n    known,extra = known-joined,extra-joined\n    need(len(known)==3119"
+              ],
+              [
+                "len(plan)==4140",
+                "len(plan)==4142"
+              ],
+              [
+                "len(rows)==4140",
+                "len(rows)==4142"
+              ],
+              [
+                "Exact catalog 4140;",
+                "Exact catalog 4142;"
+              ],
+              [
+                "len(records)==4141",
+                "len(records)==4143"
+              ],
+              [
+                "def create(tmp,plan):",
+                "def create(tmp,plan,selector):"
+              ],
+              [
+                "[\"docker\",\"image\",\"import\",\"-\"]",
+                "[\"docker\",\"image\",\"import\",\"--change\",\"LABEL \"+selector,\"-\"]"
+              ]
+            ]
+          }
+          BIND = {
+            "sanitizer.py": [
+              11565,
+              "41eac363553b6c5fbed7488f6bf92800c7a7c76db150298987ab8bd034f90020"
+            ],
+            "proxy.py": [
+              7286,
+              "06a7a85bc7076e038d6c524277993d3f55ddf6893e59ce7358412bd16a5fd618"
+            ],
+            "image.py": [
+              33626,
+              "f91449fc57c1786e8222caefac4638039c35c53b08ba96dc730d61863c431ede"
+            ]
+          }
+          LIFECYCLE = r'''def session(tmp,plan,core,deadline,protect):
+              global stage
+              import time, uuid, subprocess as sp
+              nonce = "br046-"+uuid.uuid4().hex
+              selector = "br046="+nonce
+              labels = {"br046":nonce}
+              image = cid = None
+              importing = creating = False
+              until = None
+              class Transient(Exception):
+                  pass
+              def request(*args,seconds=10,limit=8192):
+                  if until is not None:
+                      seconds = min(seconds,until-time.monotonic())
+                      need(seconds>.05)
+                  return docker(tmp,*args,seconds=seconds,limit=limit)
+              def control(*args,seconds=10,limit=8192):
+                  result = request(*args,seconds=seconds,limit=limit)
+                  if result.returncode:
+                      raise Transient()
+                  need(not result.stderr)
+                  return result.stdout
+              def exact(kind,key):
+                  need(kind in ("container","image"))
+                  need(re.fullmatch(("sha256:" if kind=="image" else "")+"[0-9a-f]{64}",key))
+                  return key
+              def one(kind,query):
+                  raw = control(kind,"ls","-aq","--no-trunc","--filter",query,seconds=5)
+                  ids = raw.decode("ascii").splitlines()
+                  need(len(ids)<=1)
+                  return exact(kind,ids[0]) if ids else None
+              def locate(kind):
+                  return one(kind,"label="+selector)
+              def by_name():
+                  return one("container","name=^/"+nonce+"$")
+              def details(kind,key,*fields):
+                  fmt = "\n".join("{{json ."+field+"}}" for field in fields)
+                  raw = control(kind,"inspect","--format",fmt,exact(kind,key),seconds=6)
+                  items = [json.loads(x) for x in raw.splitlines()]
+                  need(len(items)==len(fields))
+                  return items
+              def inspect(*fields):
+                  return details("container",cid,*fields)
+              def owned_image(key):
+                  # An imported image is untagged and has exactly the newly chosen nonce.
+                  i,j,t,d = details("image",key,"Id","Config.Labels","RepoTags","RepoDigests")
+                  need((i,j)==(key,labels) and t in (None,[]) and d in (None,[]))
+              def owned_container(key):
+                  need(image and details("container",key,"Id","Name","Image","Config.Labels")==
+                       [key,"/"+nonce,image,labels])
+              def absent_image(key):
+                  # Docker has no image-ls ID filter. Only exact not-found is absence.
+                  result = request("image","inspect","--format","{{json .Id}}",exact("image",key),seconds=5)
+                  if result.returncode==0:
+                      need(not result.stderr and json.loads(result.stdout)==key)
+                      return False
+                  if (result.returncode==1 and result.stdout.strip() in (b"",b"[]") and
+                      re.fullmatch(rb"(?:Error response from daemon: |Error: )No such (?:image|object): "+
+                                   re.escape(key.encode()),result.stderr.strip())):
+                      return True
+                  raise Transient()
+              def purge():
+                  nonlocal until,cid,image
+                  if not importing:
+                      return
+                  start_cleanup = time.monotonic()
+                  until = min(start_cleanup+100,deadline+100)
+                  pending = image is None or (creating and cid is None)
+                  settled = start_cleanup+(30 if pending else 0)
+                  quiet = 0
+                  for _ in range(80):
+                      need(time.monotonic()<until)
+                      try:
+                          found = locate("container")
+                          if by_name()!=found:
+                              raise Transient()
+                          if found:
+                              need(creating and (cid is None or cid==found))
+                              owned_container(found)
+                              cid = found
+                              control("container","rm","--force",cid,seconds=10)
+                              quiet = 0
+                          elif cid and one("container","id="+cid) is not None:
+                              raise Transient()
+                          elif creating and cid is None and time.monotonic()<settled:
+                              # Do not discard the image while an interrupted create may complete.
+                              quiet = 0
+                          else:
+                              found = locate("image")
+                              if found:
+                                  need(image is None or image==found)
+                                  owned_image(found)
+                                  image = found
+                                  control("image","rm",image,seconds=15)
+                                  quiet = 0
+                              elif image and not absent_image(image):
+                                  raise Transient()
+                              elif time.monotonic()>=settled:
+                                  quiet += 1
+                                  if quiet==3:
+                                      return
+                      except (OSError,sp.TimeoutExpired,Transient):
+                          quiet = 0
+                      time.sleep(min(1,max(0,until-time.monotonic())))
+                  raise ValueError()
+              try:
+                  stage = "import"
+                  need(control("info","--format","{{.DockerRootDir}}").strip()==b"/var/lib/docker")
+                  need(P("/var/lib/docker").stat().st_dev==tmp.stat().st_dev)
+                  need(locate("image") is None and locate("container") is None and by_name() is None)
+                  importing = True
+                  image,seal = create(tmp,plan,selector)
+                  need(locate("image")==exact("image",image))
+                  owned_image(image)
+                  stage = "budget"
+                  need(tmp.resolve(strict=True)==tmp and time.monotonic()+1540 < deadline)
+                  argv = ["/usr/bin/python3.12","-IBS","/launch.py",seal,core]
+                  variables = ["PATH=/toolchain/bin:/bin:/usr/bin","HOME=/tmp","LANG=C.UTF-8",
+                               "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
+                  opts = "rw,exec,nodev,nosuid,size=3221225472,mode=1777"
+                  stage = "create"
+                  creating = True
+                  created = control("container","create","--name",nonce,"--label",selector,"--network=none","--pull=never","--read-only",
+                      "--user=65534:65534","--cap-drop=ALL","--security-opt=no-new-privileges","--log-driver=none",
+                      "--pids-limit=256","--cpus=3","--ipc=none","--memory=8g","--memory-swap=8g","--workdir=/tmp",
+                      "--tmpfs=/tmp:"+opts,*("--env="+v for v in variables),image,*argv,seconds=20)
+                  stage = "identity"
+                  cid = exact("container",created.strip().decode("ascii"))
+                  need(locate("container")==cid and by_name()==cid)
+                  owned_container(cid)
+                  stage = "restrictions"
+                  fields = ("Id","Name","Image","State.Status","Config.Cmd","Config.User","Config.OpenStdin",
+                            "Config.Tty","Config.WorkingDir","HostConfig.NetworkMode","HostConfig.ReadonlyRootfs",
+                            "HostConfig.Privileged","HostConfig.PidsLimit","HostConfig.Memory","HostConfig.MemorySwap",
+                            "HostConfig.NanoCpus","HostConfig.LogConfig.Type","HostConfig.AutoRemove","HostConfig.CapDrop",
+                            "HostConfig.SecurityOpt","HostConfig.IpcMode","HostConfig.Tmpfs","Config.Env","Config.Entrypoint",
+                            "HostConfig.CapAdd","HostConfig.Binds","HostConfig.VolumesFrom","HostConfig.Devices",
+                            "HostConfig.DeviceRequests","Mounts")
+                  got = inspect(*fields)
+                  expected = [cid,"/"+nonce,image,"created",argv,"65534:65534",False,False,"/tmp","none",
+                              True,False,256,8*G,8*G,3000000000,"none",False,["ALL"],["no-new-privileges"],
+                              "none",{"/tmp":opts}]
+                  need(len(got)==30 and encode(got[:22])==encode(expected))
+                  need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
+                  stage = "start"
+                  result = docker(tmp,"container","start","-a",cid,seconds=1440,limit=262144)
+                  code = result.returncode
+                  stage = "state"
+                  state,oom,exitcode = inspect("State.Status","State.OOMKilled","State.ExitCode")
+                  need(type(oom) is bool and type(exitcode) is int and state=="exited" and not oom and code==exitcode)
+                  need(time.monotonic()<deadline)
+              finally:
+                  protect()
+                  checkpoint = stage
+                  stage = "transport-cleanup"
+                  purge()
+                  stage = checkpoint
+          '''
+
+          def prepare_modules(host,prior):
+              blobs = originals(prior)
+              seals = host.modules|{"main.py":"98ddf1c073d828e354fae057e184ca66743e5463b9ae42cab17fd8cb20b01486"}
+              need(set(blobs)==set(seals))
+              for k,body in blobs.items():
+                  need(sha(body)==seals[k])
+              for name,edits in CHANGES.items():
+                  body = blobs[name]
+                  for old,new in edits:
+                      need(body.count(old)==1)
+                      body = body.replace(old,new)
+                  if name=="image.py":
+                      body = body[:body.index("def run(tmp,")]+LIFECYCLE+body[body.index('    stage = "output"\n'):]
+                  size,pin = BIND[name]
+                  need(len(body.encode())==size and sha(body)==pin)
+                  host.loaded[name] = module(name,body,pin)
+              host.loaded["wheels.py"] = module("wheels.py",blobs["wheels.py"],seals["wheels.py"])
+              for name in ("launch.py","probe.py"):
+                  path = B.S/name
+                  with path.open("xb") as f:
+                      f.write(blobs[name].encode())
+                  need(B.sha(path)==host.modules[name])
+
+          host = None
+          def perform(owner,end,protect):
+              global host
+              (B.S/"home").mkdir(mode=0o700)
+              need(shutil.disk_usage(B.T).free>=10<<30)
+              B.stage = "trial"
+              ci_files,workflow,prior = B.trial_source(owner)
+              evidence = dict(trial=B.trial,workflow=workflow,working=B.WORKING,tree=B.TREE,
+                              calibration=B.PARENT,graph=B.GRAPH_PIN,lock=B.LOCK)
+              B.stage = "bindings"
+              config = module("pinned_host",body,HOST,B=B,owner=owner,deadline=end,protect=protect,
+                              ci_files=ci_files,loaded={},evidence=evidence)
+              prepare_modules(config,prior)
+              B.stage = "product"
+              B.GRAPH.mkdir(mode=0o700)
+              B.product(owner,copy=True)
+              B.prepare(owner,ci_files)
+              cli = B.package(owner)
+              need(cli==config.cli)
+              files,manifest = B.witness(owner,ci_files[B.STAGER],cli)
+              B.product(owner,build=True)
+              evidence.update(manifest=manifest,payload=B.digest(json.dumps(files,sort_keys=True,separators=(",",":")).encode()),
+                              files=len(files),cli=cli,example=config.example)
+              owner.check()
+              host = config
+              receipt,status = host.measure(files)
+              owner.check()
+              need(type(status) is int and status in (0,1,2))
+              need((status in (0,1))==(receipt["ok"] is True))
+              if status!=2:
+                  need(receipt["gate_exit"]==status and receipt["full_compatibility"] is (status==0))
+              return dict(evidence=evidence,measurement=receipt),status
+
+          try:
+              need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+              need(sys.version_info[:3]==(3,12,3) and sys.executable=="/usr/bin/python3.12")
+              resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+              B = module("calibrated",os.environ.pop("BR_BUILD"),BUILD)
+              body = os.environ.pop("BR_HOST")
+              need(sha(body)==HOST and B.P.cwd()==B.W)
+              _,B.rustup = sys.argv
+              B.trial = os.environ["GITHUB_SHA"]
+              need(re.fullmatch("[a-f0-9]{40}",B.trial))
+              with contextlib.redirect_stdout(io.StringIO()) as log:
+                  receipt,status = B.guard(perform)
+              need(len(log.getvalue())<32768 and not os.path.lexists(B.X))
+              line = json.dumps(receipt,sort_keys=True,ensure_ascii=True,separators=(",",":"))
+              need(len(line)<8192 and re.fullmatch(r'[-A-Za-z0-9_,. {}":\[\]]+',line))
+          except BaseException:
+              stage = "bootstrap"
+              if "B" in globals():
+                  stage = B.stage if host is None or B.stage=="cleanup" else host.stage
+              if not re.fullmatch(r"[a-z-]{1,32}",stage):
+                  stage = "invalid"
+              print("BR046:stop:"+stage)
               sys.exit(2)
-          exec(compile(source,"calibrate","exec"),{"__name__":"__main__"})
-          BC_CONTROLLER
+          print("BR046:"+str(status)+":"+line)
+          sys.exit(status)
+          BR_CONTROLLER
           ) || rc=$?
           test "$(git rev-parse HEAD)" = 3e12c670b2811ae779a3e4f413f2f8750423af41 || exit 2
           test -z "$(git status --porcelain --untracked-files=all)" || exit 2
           for path in target "$RUNNER_TEMP"/{phase-a,dense-work,headroom-ci,strict-core,strict-inputs,strict-core.jsonl,strict-sse.jsonl}; do
-            test ! -e "$path" && test ! -L "$path" || { echo 'BC cleanup unverified'; exit 2; }
+            test ! -e "$path" && test ! -L "$path" || { echo 'BR cleanup unverified'; exit 2; }
           done
-          if [[ "$rc" == 2 && "$report" =~ ^stop:[a-z-]+:(invalid|timeout):[0-9a-f:]*$ ]]; then
+          if [[ "$rc" == 2 && "$report" =~ ^BR046:stop:[a-z-]+$ ]]; then
             printf '%s\n' "$report"
             exit 2
           fi
-          if [[ "$rc" == 0 && "$report" =~ ^BC046:[0-9a-f:]+$ ]]; then
+          if [[ "$rc" =~ ^[012]$ && "$report" == "BR046:$rc:{"*"}" && "$report" != *$'\n'* && "$report" != *$'\r'* ]]; then
             printf '%s\n' "$report"
-            exit 0
+            exit "$rc"
           fi
-          echo 'BC unverified'
+          echo 'BR unverified'
           exit 2
