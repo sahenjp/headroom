@@ -91,6 +91,38 @@ python3 -IBS verify_codec.py "$CASES" --candidate "$CLI" --sha256 "$TRUSTED_CLI_
 "$SDK_PY" -IB verify_codec.py "$CASES" --reference
 ```
 
+### Factor repeated strings only when the render shrinks
+
+On the same explicitly bound CLI, call `sdk.factor_if_smaller(text)` for an
+already rendered table, not a list of messages. For example:
+
+```python
+column = "x" * 20
+text = "[2]{k:string}\n" + (column + "\n") * 2
+smaller = sdk.factor_if_smaller(text)
+assert (len(text.encode()), len(smaller.encode())) == (56, 55)
+```
+
+The Rust core accepts a replacement only when its **UTF-8 bytes** are
+strictly fewer and strict decoding recovers the same rows, including
+object key order, JSON types and number tokens. Invalid renders, removal
+markers, ties and growth leave the original text intact. An unchanged
+result is **not** proof of decodability. Wrapping a render as a JSON
+string can eliminate the saving. This operation does not check token
+counts or message history, call a provider, or replace `RustSDK.densify`.
+
+`headroom factor-if-smaller-046` reads one UTF-8 render through EOF, with
+the same 64 KiB limit. The reply is one LF-terminated JSON record with
+format `headroom.csv-schema.factor/0.46.0:1` and a string field `render`.
+The comparison excludes framing. The Python method requires a plain
+`str` (otherwise `TypeError`) encodable as UTF-8 (otherwise
+`UnicodeEncodeError`). Limits and transport failures are errors, not
+unchanged replies. A pinned older CLI without this command fails with
+`CodecTransport`; there is no fallback.
+
+To run the 16 synthetic factoring checks in addition to the original
+193 decoder cases, add `--factor` to the native verification command above.
+
 ## Standalone counters and waste signals
 
 `headroom_local.py` is independent of the Python SDK. It implements the

@@ -18,6 +18,7 @@ __all__ = ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTra
 _INPUT = 64 * 1024
 _OUTPUT = 4 * 1024 * 1024
 _PREFIX = b'{"format":"headroom.csv-schema/0.46.0:1","rows":'
+_FACTOR_PREFIX = b'{"format":"headroom.csv-schema.factor/0.46.0:1","render":'
 
 
 class CodecError(RuntimeError):
@@ -76,6 +77,32 @@ def _rows(data):
     return rows
 
 
+def _factor_limit(size):
+    # At worst one JSON \u0000 escape per input byte, plus quotes, brace and LF.
+    return len(_FACTOR_PREFIX) + size * 6 + 4
+
+
+def _render(frame, source):
+    if (len(frame) > _factor_limit(len(source)) or not frame.startswith(_FACTOR_PREFIX)
+            or not frame.endswith(b'"}\n')):
+        raise CodecTransport()
+    body = frame[len(_FACTOR_PREFIX):-2]
+    if not body.startswith(b'"'):
+        raise CodecTransport()
+    try:
+        text = json.loads(body.decode("utf-8"))
+        raw = text.encode("utf-8")
+        if json.dumps(text, ensure_ascii=False).encode("utf-8") != body:
+            raise CodecTransport()
+    except (ValueError, RecursionError):
+        raise CodecTransport() from None
+    # Only the pinned Rust core decides semantic equivalence. A protocol
+    # violation must never be mistaken for an ordinary unchanged result.
+    if raw != source and not 0 < len(raw) < len(source):
+        raise CodecTransport()
+    return text
+
+
 def _remaining(deadline):
     seconds = deadline - time.monotonic()
     if seconds <= 0:
@@ -83,7 +110,8 @@ def _remaining(deadline):
     return seconds
 
 
-def _exchange(process, data, deadline):
+def _exchange(process, data, deadline, *, factor=False):
+    limit = _factor_limit(len(data)) if factor else _OUTPUT
     # A child may close early. Never block writing before draining both output pipes.
     source = memoryview(data)
     reply = bytearray()
@@ -108,13 +136,13 @@ def _exchange(process, data, deadline):
                             events.unregister(stream)
                             stream.close()
                         continue
-                    size = 4096 if stream is process.stderr else min(65536, _OUTPUT + 1 - len(reply))
+                    size = 4096 if stream is process.stderr else min(65536, limit + 1 - len(reply))
                     block = os.read(key.fd, size)
                 except BlockingIOError:
                     continue
                 if not block:
                     events.unregister(stream)
-                elif stream is process.stderr or len(reply) + len(block) > _OUTPUT:
+                elif stream is process.stderr or len(reply) + len(block) > limit:
                     raise CodecTransport()
                 else:
                     reply.extend(block)
@@ -123,7 +151,7 @@ def _exchange(process, data, deadline):
         raise CodecLimit()
     if status != 0:
         raise CodecTransport()
-    return _rows(bytes(reply))
+    return _render(bytes(reply), data) if factor else _rows(bytes(reply))
 
 
 def _open_binary(path, pin):
@@ -186,6 +214,25 @@ class _Codec:
         if size > _INPUT:
             raise CodecLimit()
 
+        return self._invoke(data, factor=False)
+
+    def factor_if_smaller(self, text: str) -> str:
+        """Factor repeated strings in one UTF-8 render, or preserve its exact text.
+
+        Unchanged text is not proof that the input was decodable. This checks
+        byte savings, not token savings. Transport failures raise CodecError.
+        """
+        if type(text) is not str:
+            raise TypeError("expected a UTF-8 string")
+        if len(text) > _INPUT:
+            raise CodecLimit()
+        data = text.encode("utf-8")
+        if len(data) > _INPUT:
+            raise CodecLimit()
+        return self._invoke(data, factor=True)
+
+    def _invoke(self, data, *, factor):
+        command = "factor-if-smaller-046" if factor else "expand-compacted-046"
         try:
             binary, proc_path, stamp = _open_binary(self.path, self.pin)
             with binary:
@@ -193,7 +240,7 @@ class _Codec:
                     raise CodecUnavailable()
                 deadline = time.monotonic() + 5.0
                 process = subprocess.Popen(
-                    [self.path, "expand-compacted-046"], executable=proc_path,
+                    [self.path, command], executable=proc_path,
                     shell=False, close_fds=True, pass_fds=(binary.fileno(),),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     cwd="/", env={"TOKIO_WORKER_THREADS": "1"}, bufsize=0,
@@ -203,7 +250,7 @@ class _Codec:
         try:
             with process:
                 try:
-                    return _exchange(process, data, deadline)
+                    return _exchange(process, data, deadline, factor=factor)
                 finally:
                     if process.poll() is None:
                         process.kill()

@@ -39,6 +39,9 @@ enum Commands {
     /// Decode one v0.46.0 csv-schema render from raw UTF-8 stdin (64 KiB).
     #[command(name = "expand-compacted-046")]
     ExpandCompacted046,
+    /// Factor a v0.46.0 csv-schema render only for reversible UTF-8 savings (64 KiB stdin).
+    #[command(name = "factor-if-smaller-046")]
+    FactorIfSmaller046,
     /// Relay HTTP and WebSockets to one trusted origin, without compression.
     NativeProxy(headroom_cli::native_proxy::Options),
     /// Start the optimization proxy server.
@@ -480,6 +483,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::ExpandCompacted046 => expand_046::run(),
+        Commands::FactorIfSmaller046 => expand_046::factor(),
         Commands::NativeProxy(options) => options.run().await,
         Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, lossless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
             run_proxy(ProxyOptions {

@@ -142,7 +142,102 @@ def native(args, cases):
     large = "[1600]{v:string} __dict:1\n@v=" + legend + "\n" + "0\n" * 1600
     expect(codec.CodecLimit, sdk.expand_compacted, large)
     check("headroom" not in sys.modules)
+    if getattr(args, "factor", False):
+        verify_factor(codec, sdk)
     return measured
+
+
+# Projection of the sixteen synthetic FACTOR046 inputs: id, old JSON,
+# exact render, strictly smaller replacement or None (meaning unchanged).
+FACTOR_FIXTURE = "d6d02a79ba2a4f98400214f4f36d247452abb6100987ae2911fb52a68087a873"
+
+
+def factor_cases():
+    def pretty(data):
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    cases = []
+    for name, n in (("a10", 10), ("a11", 11), ("a19", 19), ("a20", 20),
+                    ("quoted20", 20), ("quoted32", 32), ("cjk10", 10), ("cjk11", 11)):
+        v = ("界" if name.startswith("cjk") else "x") * n
+        raw = "[2]{k:string}\n" + (v + "\n") * 2
+        factored = '[2]{k:string} __dict:1\n@k=["' + v + '"]\n0\n0\n'
+        if name.startswith("quoted"):
+            raw, factored = json.dumps(raw), json.dumps(factored)
+        changed = name in ("a20", "quoted32", "cjk11")
+        cases.append((name, pretty([dict(k=v)] * 2), raw, factored if changed else None))
+
+    value = 'src/a,"repeat"\r\nmodule/main.py'
+    header = "[3]{k:string,n:int,ok:bool,v:float}"
+    fields = ["1,true,-0.0", "2,false,1.5", "3,true,2.5"]
+    old = [dict(k=value, n=i, ok=i != 2, v=v) for i, v in enumerate((-0.0, 1.5, 2.5), 1)]
+    cases.append(("quoted_cell", pretty(old),
+                  header + "\n" + "".join('"' + value.replace('"', '""') + '",' + u + "\n" for u in fields),
+                  header + " __dict:1\n@k=" + json.dumps([value]) + "\n" + "".join("0," + u + "\n" for u in fields)))
+    v = "x" * 32
+    cases.append(("nullable", pretty([dict(k=v), {}, dict(k=None), dict(k=""), dict(k="null")] + [dict(k=v)] * 3),
+                  "[8]{k:string?}\n" + v + '\n\nnull\n""\n"null"\n' + (v + "\n") * 3,
+                  '[8]{k:string?} __dict:1\n@k=["' + v + '","","null"]\n0\n\nnull\n1\n2\n0\n0\n0\n'))
+    z, a, y, b = (c * 20 for c in "zayb")
+    header = "[4]{z:string,a:string,step:int}"
+    pairs = [(z, y), (a, y), (z, b), (a, b)]
+    ordered = [dict(z=left, a=right, step=i) for i, (left, right) in enumerate(pairs)]
+    cases.append(("order", pretty(ordered),
+                  header + "\n" + "".join(f"{lft},{rgt},{i}\n" for i, (lft, rgt) in enumerate(pairs)),
+                  header + f' __dict:2\n@z=["{z}","{a}"]\n@a=["{y}","{b}"]\n0,0,0\n1,0,1\n0,1,2\n1,1,3\n'))
+    _, old, text, compact = cases[3]
+    cases.extend([
+        ("factored", old, compact, None),
+        ("equals", pretty([{"k=part": v}] * 2), "[2]{k=part:string}\n" + (v + "\n") * 2, None),
+        ("marker", old, text[:-1] + " __dropped:1\n", None),
+        ("missing_lf", old, text[:-1], None),
+        ("inflation", '[{"k":"x"}]', '[1]{k:string} __dict:1\n@k=["x"]\n0\n', None),
+    ])
+    raw = json.dumps(cases, ensure_ascii=False, separators=(",", ":")).encode()
+    check(len(raw) == 4808 and hashlib.sha256(raw).hexdigest() == FACTOR_FIXTURE)
+    return cases
+
+
+def verify_factor(codec, sdk):
+    factor = sdk.factor_if_smaller
+    check(str(inspect.signature(factor)) == "(text: 'str') -> 'str'")
+    cases = factor_cases()
+    changed = valid = 0
+    for i, (name, old, text, replacement) in enumerate(cases):
+        result = factor(text=text)
+        check(type(result) is str and result == (text if replacement is None else replacement))
+        check(factor(result) == result)
+        if result != text:
+            changed |= 1 << i
+            check(len(result.encode()) < len(text.encode()))
+        before, after = sdk.expand_compacted(text), sdk.expand_compacted(result)
+        if name in ("marker", "missing_lf"):
+            check(before is None and after is None and text == result)
+        else:
+            check(same(before, json.loads(old)) and same(after, before))
+            valid |= 1 << i
+    check(len(cases) == 16 and changed == 0x07A8 and valid == 0x9FFF)
+
+    for text in ("", "\x00" * 65536, 'not CSV\r\n', '<<ccr:broken>>', "[0]{k:string}\n"):
+        check(factor(text) == text)
+    with patch.object(codec.subprocess, "Popen", side_effect=AssertionError("unexpected exec")):
+        expect(TypeError, factor, None)
+        expect(UnicodeEncodeError, factor, "\ud800")
+        expect(codec.CodecLimit, factor, "x" * 65537)
+        expect(codec.CodecLimit, factor, "界" * 21846)
+        swapped = codec._Codec(sdk.path, sdk.pin, ())
+        expect(codec.CodecUnavailable, swapped.factor_if_smaller, "")
+
+    prefix = b'{"format":"headroom.csv-schema.factor/0.46.0:1","render":'
+    frame = prefix + b'"abc"}\n'
+    check(codec._render(frame, b"abc") == "abc")
+    for bad in (b"", frame[:-1], frame + frame, frame.replace(b":1", b":2"),
+                PREFIX + b'[]}\n', prefix + b'null}\n', prefix + b'""}\n',
+                prefix + b'"\\ud800"}\n', prefix + b'"\xff"}\n',
+                prefix + b'"ab","render":"abc"}\n', prefix + b'"cab"}\n', prefix + b'"abcd"}\n'):
+        expect(codec.CodecTransport, codec._render, bad, b"abc")
+    check("headroom" not in sys.modules)
+    print("factor", FACTOR_FIXTURE, f"cases={len(cases)} changed={changed:04x} valid={valid:04x}")
 
 
 def main():
@@ -153,7 +248,9 @@ def main():
     mode.add_argument("--reference", action="store_true")
     mode.add_argument("--candidate")
     parser.add_argument("--sha256")
+    parser.add_argument("--factor", action="store_true", help="also test native byte savings")
     args = parser.parse_args()
+    check(not args.factor or args.candidate)
     check(args.reference == (args.sha256 is None))
     with args.cases.open("rb") as source:
         sealed = source.read(498469)
