@@ -56,6 +56,17 @@ def _compare(check, name, requests, **config):
         check.assertEqual(asdict(a), asdict(b))
 
 
+def _shared_histories():
+    for shared_list in (False, True):
+        part = {"type": "text", "text": "日本語   example\nDate: 2026-02-05", "meta": {"id": 7}}
+        content = [part, {"type": "image_url"}, part]
+        yield [
+            {"role": "system", "content": content},
+            {"role": "user", "content": content if shared_list else [part]},
+            {"role": "assistant", "content": [part]},
+        ]
+
+
 class CachePolicyTests(unittest.TestCase):
     def test_config_isolation_and_inert_defaults(self):
         cfg = local.CacheConfig(min_cacheable_tokens=10, max_breakpoints=999)
@@ -105,6 +116,23 @@ class CachePolicyTests(unittest.TestCase):
         for length, expected in ((4095, 0), (4096, 1024), (4607, 1024), (4608, 1152)):
             source = [{"role": "system", "content": "x" * length}]
             self.assertEqual(policy.optimize(source, ctx).metrics.cacheable_tokens, expected)
+
+        # Normalizing system text must not rewrite aliased user or assistant blocks.
+        for source in _shared_histories():
+            shared_list = source[0]["content"] is source[1]["content"]
+            with self.subTest(system_alias="list" if shared_list else "block"):
+                original = deepcopy(source)
+                result = local.OpenAICacheOptimizer().optimize(source, local.OptimizationContext())
+                blocks = result.messages[0]["content"]
+                self.assertEqual(result.messages[1:], original[1:])
+                self.assertEqual(blocks[0]["text"],
+                                 "日本語 example\nDate:\n\n---\n\n[Current Context]\n2026-02-05\n")
+                self.assertEqual(blocks[0], blocks[2])
+                self.assertIsNot(blocks[0], blocks[2])
+                self.assertEqual(blocks[1], original[0]["content"][1])
+                self.assertEqual(blocks[0]["meta"], {"id": 7})
+                blocks[0]["meta"]["id"] = -1
+                self.assertEqual(source, original)
 
     def test_google_rejects_ambiguous_drafts_and_conflicting_ids(self):
         # New behavior is deliberately stricter than the SDK: a local draft
@@ -207,6 +235,7 @@ class PairedCachePolicyTests(unittest.TestCase):
             ]
             requests.extend([(history, None, None), (history, None, None),
                              (history, "new", {"dynamic_separator": "\n*-*\n", "normalize_whitespace": False})])
+        requests.extend((source, None, None) for source in _shared_histories())
         _compare(self, "OpenAICacheOptimizer", requests, collapse_blank_lines=False)
 
     def test_google_thresholds_mixed_content_and_explicit_drafts(self):

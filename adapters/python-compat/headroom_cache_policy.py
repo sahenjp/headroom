@@ -472,6 +472,14 @@ class OpenAICacheOptimizer(BaseCacheOptimizer):
             if message.get("role") != "system":
                 continue
             blocks = isinstance(message.get("content"), list)
+            if blocks:
+                # deepcopy preserves aliases. Give each system text occurrence
+                # its own slot so a shared user block isn't rewritten and a
+                # repeated date isn't extracted twice from the same object.
+                message["content"] = [
+                    dict(part) if isinstance(part, dict) and part.get("type") == "text" else part
+                    for part in message["content"]
+                ]
             for index, text in _text_parts(message):
                 static, dynamic = _split_dynamic(text)
                 if dynamic:
