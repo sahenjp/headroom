@@ -201,6 +201,79 @@ async fn upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1() {
 }
 
 #[tokio::test]
+async fn wrap_local_auth_is_separate_from_provider_authorization() {
+    let env = isolated_proxy_env().await;
+    env.set_var("HEADROOM_PROXY_TOKEN", "local-dummy");
+    let (addr, seen) = spawn_sequence(vec![json_response(); 3]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    for req in [
+        Request::builder().method("HEAD").uri("/health"),
+        Request::get("/v1/models").header("authorization", "Bearer provider-dummy"),
+        Request::get("/agy/v1/models").header("authorization", "Bearer local-dummy"),
+        Request::get("/agy/v1/models")
+            .header("x-headroom-token", "local-dummy")
+            .header("x-headroom-proxy-token", "local-dummy"),
+        Request::get("/v1/models")
+            .header("authorization", "Bearer local-dummy")
+            .header("x-headroom-token", "wrong"),
+    ] {
+        let res = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(!res.headers().contains_key("x-headroom-wrap"));
+    }
+    for value in ["Bearer local-dummy", "Bearer provider-dummy"] {
+        let req = Request::get("/v1/models")
+            .header("authorization", value)
+            .header("x-headroom-token", "local-dummy")
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+    // Ordinary Responses clients can authorize the listener without a
+    // provider header. That listener credential must stop at the proxy.
+    let legacy = Request::post("/v1/responses")
+        .header("authorization", "Bearer local-dummy")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(app.oneshot(legacy).await.unwrap().status(), StatusCode::OK);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].starts_with("POST /v1/responses "));
+    assert!(!seen[2].to_ascii_lowercase().contains("authorization:"));
+    assert!(!seen[2].to_ascii_lowercase().contains("x-headroom-"));
+    assert!(seen.iter().all(|r| !r.contains("local-dummy")));
+    assert!(!seen[0].to_ascii_lowercase().contains("authorization:"));
+    assert!(seen[1].to_ascii_lowercase().contains("authorization: bearer provider-dummy"));
+}
+
+#[tokio::test]
+async fn wrap_agy_refuses_a_different_listener_upstream() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response()]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let probe = || Request::builder().method("HEAD").uri("/health").body(Body::empty()).unwrap();
+    let res = app.clone().oneshot(probe()).await.unwrap();
+    assert_eq!(res.headers()["x-headroom-wrap"], "agents-v1");
+    for req in [
+        Request::post("/agy/v1/chat/completions"),
+        Request::get("/agy/v1/models"),
+        Request::get("/agy/v1/unsupported"),
+        Request::get("/agy?mode=list"),
+        Request::get("/p/example/agy/v1/models"),
+        Request::post("/p/example/agy/v1/chat/completions"),
+    ] {
+        let req = req.header("authorization", "Bearer dummy").body(Body::empty()).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(matches!(res.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND));
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    // Local HEAD handler only; no provider request.
+    let app = build_router(test_state("https://api.openai.com"));
+    let res = app.oneshot(probe()).await.unwrap();
+    assert_eq!(res.headers()["x-headroom-wrap"], "agents-openai-v1");
+}
+
+#[tokio::test]
 async fn security_favicon_compress_retrieve_and_stats_endpoints() {
     let _env = isolated_proxy_env().await;
     _env.set_var("HEADROOM_PROXY_TOKEN", "secret");
@@ -960,5 +1033,94 @@ async fn release_046_log_context_and_marker_require_a_retrievable_original() {
             .unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored["original_content"], *log);
+    }
+}
+
+#[tokio::test]
+async fn zstd_responses_are_decoded_before_transformation_and_forwarding() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response(), json_response()]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let input = br#"{"input":[{"type":"web_search_call"},{"type":"message","content":"keep"}]}"#;
+    for payload in [&input[..], b"malformed JSON"] {
+        let request = Request::post("/v1/responses")
+            .header("content-encoding", "ZSTD")
+            .header("authorization", "Bearer test")
+            .body(Body::from(zstd::encode_all(payload, 1).unwrap()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    let seen = seen.lock().unwrap();
+    for request in seen.iter() {
+        let headers = request.split_once("\r\n\r\n").unwrap().0.to_lowercase();
+        assert!(!headers.contains("content-encoding"));
+        assert!(headers.contains("authorization: bearer test"));
+    }
+    assert!(seen[1].ends_with("\r\n\r\nmalformed JSON"));
+    let body = seen[0].split_once("\r\n\r\n").unwrap().1;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"input":[{"type":"message","content":"keep"}]})
+    );
+}
+
+#[tokio::test]
+async fn responses_reject_oversized_or_corrupt_zstd_before_forwarding() {
+    let _env = isolated_proxy_env().await;
+    let app = build_router_with_body_limits(test_state("http://127.0.0.1:1"), 64, 128);
+    let oversized = zstd::encode_all(&[b'a'; 129][..], 1).unwrap();
+    assert!(oversized.len() < 128);
+    for path in [
+        "/v1/responses",
+        "/p/test/v1/codex/responses",
+        "/chatgpt/responses",
+        "/xai/v1/responses",
+        "/grok/v1/responses",
+    ] {
+        for (data, expected) in [
+            (oversized.clone(), StatusCode::PAYLOAD_TOO_LARGE),
+            (b"invalid".to_vec(), StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::post(path)
+                .header("content-encoding", "zstd")
+                .body(Body::from(data))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_zstd_preserves_project_queries_and_integrity_bound_bytes() {
+    let _env = isolated_proxy_env().await;
+    let (addr, seen) = spawn_sequence(vec![json_response(); 4]).await;
+    let app = build_router(test_state(&format!("http://{addr}")));
+    let uri = "/p/project/v1/codex/responses?mode=a%2Bb&mode=b";
+    for guard in [None, Some("x-headroom-bypass"), Some("content-digest"), Some("signature")] {
+        let mut request = Request::post(uri).header("content-encoding", "zstd");
+        let payload = if let Some(name) = guard {
+            request = request.header(name, "true");
+            // Deliberately not a zstd frame: a protected body is opaque.
+            b"opaque".to_vec()
+        } else {
+            zstd::encode_all(&b"non-JSON"[..], 1).unwrap()
+        };
+        let response = app.clone().oneshot(request.body(Body::from(payload)).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for (index, request) in seen.iter().enumerate() {
+        assert!(request.starts_with("POST /v1/responses?mode=a%2Bb&mode=b "));
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, if index == 0 { "non-JSON" } else { "opaque" });
+        assert_eq!(headers.to_lowercase().contains("content-encoding: zstd"), index != 0);
     }
 }

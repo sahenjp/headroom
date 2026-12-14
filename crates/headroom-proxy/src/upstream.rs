@@ -32,6 +32,7 @@ pub struct Upstream {
     client: Client,
     anthropic_base: String,
     openai_base: String,
+    fallback: bool,
     max_retries: u32,
     retry_max_delay_ms: u64,
 }
@@ -46,6 +47,7 @@ impl Upstream {
             client,
             anthropic_base,
             openai_base,
+            fallback: false,
             max_retries: env_u32("HEADROOM_UPSTREAM_MAX_RETRIES", 2),
             retry_max_delay_ms: env_u64("HEADROOM_RETRY_MAX_DELAY_MS", 5000),
         })
@@ -57,6 +59,20 @@ impl Upstream {
 
     pub(crate) fn client(&self) -> &Client {
         &self.client
+    }
+
+    pub(crate) fn into_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
+    pub(crate) fn allows_openai_gateway(&self) -> bool {
+        !self.fallback
+            && matches!(
+                self.openai_base.as_str(),
+                "https://api.openai.com" | "https://api.openai.com/"
+                    | "https://api.openai.com/v1" | "https://api.openai.com/v1/"
+            )
     }
 
     pub fn openai_base(&self) -> &str {
@@ -300,6 +316,20 @@ pub struct ValidatedUpstreamBaseUrl {
 }
 
 impl ValidatedUpstreamBaseUrl {
+    /// Keep auxiliary requests (models, compact, etc.) on the same host as
+    /// responses. Falling back to the default API would leak credentials.
+    pub(crate) fn agent_route(path: &str) -> Option<(Self, &str)> {
+        let path = path.strip_prefix('/')?;
+        let (prefix, rest) = path.split_at(path.find(['/', '?']).unwrap_or(path.len()));
+        let base = match prefix {
+            "xai" => "https://api.x.ai",
+            "grok" => "https://cli-chat-proxy.grok.com",
+            "chatgpt" => "https://chatgpt.com/backend-api/codex",
+            _ => return None,
+        };
+        Some((Self::new(base.into(), None), rest))
+    }
+
     fn new(base_url: String, dns_pin: Option<DnsPin>) -> Self {
         Self { base_url, dns_pin }
     }
@@ -542,6 +572,32 @@ mod tests {
             out,
             vec![("authorization".to_string(), "Bearer key".to_string())]
         );
+    }
+
+    #[test]
+    fn agent_routes_keep_responses_and_auxiliary_requests_on_their_provider() {
+        for (path, expected) in [
+            ("/chatgpt", "https://chatgpt.com/backend-api/codex/"),
+            ("/grok?check=1", "https://cli-chat-proxy.grok.com/?check=1"),
+            ("/xai/v1/responses", "https://api.x.ai/v1/responses"),
+            ("/xai/v1/api-key", "https://api.x.ai/v1/api-key"),
+            (
+                "/grok/v1/responses",
+                "https://cli-chat-proxy.grok.com/v1/responses",
+            ),
+            (
+                "/chatgpt/responses",
+                "https://chatgpt.com/backend-api/codex/responses",
+            ),
+            (
+                "/chatgpt/models?client_version=1",
+                "https://chatgpt.com/backend-api/codex/models?client_version=1",
+            ),
+        ] {
+            let (base, rest) = ValidatedUpstreamBaseUrl::agent_route(path).unwrap();
+            assert_eq!(join_base_and_path(base.as_str(), rest), expected);
+        }
+        assert!(ValidatedUpstreamBaseUrl::agent_route("/v1/responses").is_none());
     }
 
     #[test]

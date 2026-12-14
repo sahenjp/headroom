@@ -342,6 +342,53 @@ Client wiring (same as Python headroom):
     export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
     export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 
+### Run an agent through the proxy
+
+Start `headroom proxy` in one terminal. In another, choose a command for
+your login method. The overrides apply to the child process only.
+
+    headroom wrap grok                  # xAI API key or Grok login
+    headroom wrap codex                 # OpenAI API key
+    headroom wrap codex --chatgpt       # ChatGPT login over HTTP
+    headroom wrap agy                   # explicit OpenAI gateway only
+
+Use `--port 9000` to select another local listener and `--` to separate
+agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
+
+Grok, Codex and agy launches check the selected loopback listener with a
+credential-free `HEAD /health`. Use a trusted, updated local listener; this
+check detects configuration mismatches, not the identity of a local process.
+These wrappers cannot provide a separate `X-Headroom-Token` and do not
+support proxies requiring `HEADROOM_PROXY_TOKEN`. For those proxies use a
+client that can send the local token separately from provider authorization.
+Never use a proxy token as a provider API key.
+
+Codex uses a temporary HTTP provider. Run it through the wrapper directly.
+For Codex, `--print-env` only exports the legacy API base URL and cannot
+supply provider options. It is incompatible with `--chatgpt`.
+
+Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
+(`/grok/v1`). Codex with `--chatgpt` uses the ChatGPT Codex backend
+(`/chatgpt`). These HTTP routes have fixed destinations for model
+lookups and other auxiliary requests, too. They ignore `--openai-api-url` and
+`X-Headroom-Base-URL`. On eligible Responses requests, the proxy
+decodes a single zstd body before processing tool outputs. The body limit
+applies to both representations. A bypassed, signed or digest-bound body
+stays opaque. The three fixed agent routes reject other content codings
+except identity with HTTP 415; ordinary proxy routes still relay other
+codings unchanged. Grok's Chat Completions fallback is not compressed.
+Use the regular proxy, not a fixed-origin listener. Agent-specific routes
+do not support WebSocket upgrades or project prefixes.
+
+For Antigravity CLI, explicitly set `AGY_LLM_GATEWAY_URL=https://api.openai.com/v1`
+with its matching `AGY_LLM_GATEWAY_API_KEY` and `AGY_LLM_GATEWAY_MODELS`
+(comma-separated model IDs). Do not repurpose credentials from other gateways.
+The wrapper checks the listener even for `--print-env`. The dedicated
+`/agy/v1` route accepts only Chat Completions and model listing on the
+OpenAI upstream. Custom gateways and base URL overrides are unsupported.
+The wrapper uses the [OpenAI Chat Completions gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
+It does not use Google OAuth or the native Gemini protocol.
+
 ## Tests
 
     cargo test --workspace --locked # full unit + integration suite

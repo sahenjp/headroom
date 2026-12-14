@@ -127,6 +127,7 @@ impl ProxyState {
                 "https://api.openai.com".into(),
             )
             .expect("fallback upstream")
+            .into_fallback()
         });
         let store = match store {
             Some(shared) => match Arc::try_unwrap(shared) {
@@ -181,7 +182,7 @@ pub fn build_router_with_body_limits(
     let control_routes = Router::new()
         .route("/livez", get(livez))
         .route("/readyz", get(readyz))
-        .route("/health", get(livez))
+        .route("/health", get(livez).head(wrap_probe))
         .route("/favicon.ico", get(favicon))
         .route("/stats", get(stats))
         .route("/metrics", get(metrics_endpoint))
@@ -190,7 +191,15 @@ pub fn build_router_with_body_limits(
         .route("/v1/retrieve/{hash}", get(retrieve_get))
         .layer(DefaultBodyLimit::max(control_max_body_bytes));
 
+    // Both AGY entry points must pass the same request-time check. Unknown
+    // paths are refused in passthrough_inner, before any other dispatch.
+    let agy = Router::new()
+        .route("/agy/v1/chat/completions", post(openai_handler))
+        .route("/agy/v1/models", get(agy_models))
+        .route_layer(middleware::from_fn_with_state(state.clone(), agy_guard));
+
     Router::new()
+        .merge(agy)
         .route("/v1/compress", post(compress_endpoint))
         .route("/v1/messages", post(anthropic_handler))
         .route("/anthropic/v1/messages", post(anthropic_handler))
@@ -213,6 +222,9 @@ pub fn build_router_with_body_limits(
             post(responses_handler).get(websocket::upgrade),
         )
         .route("/responses", post(responses_handler))
+        .route("/xai/v1/responses", post(responses_handler))
+        .route("/grok/v1/responses", post(responses_handler))
+        .route("/chatgpt/responses", post(responses_handler))
         .route("/p/{project}/v1/messages", post(anthropic_project_handler))
         .route(
             "/p/{project}/anthropic/v1/messages",
@@ -256,11 +268,55 @@ pub fn build_router_with_body_limits(
         )))
         .layer(axum::Extension(bedrock_messages::Bridge::from_env()))
         .layer(middleware::from_fn(security_middleware))
+        .layer(axum::Extension(AgentRoutes { max_body_bytes }))
         .with_state(state)
 }
 
 async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+#[derive(Clone, Copy)]
+struct AgentRoutes {
+    max_body_bytes: usize,
+}
+
+fn agy_upstream(state: &ProxyState) -> bool {
+    state.upstream.allows_openai_gateway()
+}
+
+async fn wrap_probe(State(state): State<SharedState>) -> Response {
+    let routes = if agy_upstream(&state) {
+        "agents-openai-v1"
+    } else {
+        "agents-v1"
+    };
+    let mut response = livez(State(state)).await;
+    if configured_proxy_token().is_none() {
+        response
+            .headers_mut()
+            .insert("x-headroom-wrap", HeaderValue::from_static(routes));
+    }
+    response
+}
+
+fn agy_headers_allowed(headers: &HeaderMap) -> bool {
+    !["x-headroom-base-url", "x-bedrock-gateway-token", "x-headroom-bedrock", "upgrade"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+async fn agy_guard(State(state): State<SharedState>, req: Request, next: Next) -> Response {
+    if !agy_upstream(&state) || !agy_headers_allowed(req.headers()) {
+        return error_response(StatusCode::BAD_REQUEST, "agy requires the OpenAI upstream");
+    }
+    next.run(req).await
+}
+
+// Never send model discovery through the generic dispatcher's provider selection.
+async fn agy_models(State(state): State<SharedState>, req: Request) -> Response {
+    let path = provider_path("/v1/models", req.uri());
+    forward_passthrough(state, req, Api::OpenAi, &path, None).await
 }
 
 // A fixed listener may override the environment without mutating it. Only
@@ -319,6 +375,13 @@ async fn security_middleware(mut req: Request, next: Next) -> Response {
             if proxy_bearer(headers, &token)
                 || (explicit.is_some() && ambient.is_some_and(|k| proxy_bearer(headers, &k)))
             {
+                // Only the new HTTP agent prefixes need a separate provider
+                // credential. Existing routes still consume a local bearer here.
+                if req.extensions().get::<AgentRoutes>().is_some()
+                    && matches!(path.split('/').nth(1), Some("xai" | "grok" | "chatgpt" | "agy"))
+                {
+                    return error_response(StatusCode::UNAUTHORIZED, "separate proxy token required");
+                }
                 req.headers_mut().remove("authorization");
             }
         }
@@ -749,17 +812,23 @@ async fn openai_project_handler(
 async fn responses_handler(
     State(state): State<SharedState>,
     axum::Extension(native): axum::Extension<Native>,
+    axum::Extension(routes): axum::Extension<AgentRoutes>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let path = match uri.path() {
+        "/xai/v1/responses" | "/grok/v1/responses" | "/chatgpt/responses" => uri.path(),
+        _ => "/v1/responses",
+    };
     handle_responses_request(
         state,
         native,
         headers,
         body,
-        &provider_path("/v1/responses", &uri),
+        &provider_path(path, &uri),
         None,
+        routes.max_body_bytes,
     )
     .await
 }
@@ -767,6 +836,7 @@ async fn responses_project_handler(
     State(state): State<SharedState>,
     axum::Extension(native): axum::Extension<Native>,
     Path(project): Path<String>,
+    axum::Extension(routes): axum::Extension<AgentRoutes>,
     uri: Uri,
     headers: HeaderMap,
     body: axum::body::Bytes,
@@ -778,8 +848,20 @@ async fn responses_project_handler(
         body,
         &provider_path("/v1/responses", &uri),
         Some(project),
+        routes.max_body_bytes,
     )
     .await
+}
+
+fn decode_zstd(body: Bytes, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = zstd::Decoder::with_buffer(body.as_ref())?;
+    decoder.window_log_max(MAX_BODY_BYTES.ilog2())?;
+    let mut decoded = Vec::new();
+    decoder
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)?;
+    Ok(decoded)
 }
 
 fn now_ms() -> i64 {
@@ -970,8 +1052,11 @@ fn native_wire_enabled() -> bool {
 
 // Never alter a body that the client compressed, signed or checksummed.
 fn immutable_body(headers: &HeaderMap) -> bool {
+    headers.contains_key("content-encoding") || integrity_bound(headers)
+}
+
+fn integrity_bound(headers: &HeaderMap) -> bool {
     [
-        "content-encoding",
         "content-md5",
         "content-digest",
         "digest",
@@ -1005,10 +1090,11 @@ fn responses_config(state: &SharedState, parsed: &Value) -> RequestCompressConfi
 async fn handle_responses_request(
     state: SharedState,
     native: Native,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: axum::body::Bytes,
     path: &str,
     path_project: Option<String>,
+    limit: usize,
 ) -> Response {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     state
@@ -1020,13 +1106,49 @@ async fn handle_responses_request(
         .and_then(|v| v.to_str().ok())
         .map(sanitize_project)
         .or(path_project);
-    let base_override = match base_override_from_headers(&headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let agent = ValidatedUpstreamBaseUrl::agent_route(path);
+    let fixed_agent = agent.is_some();
+    let (base_override, path) = match agent {
+        Some((base, rest)) => (Some(base), rest),
+        None => match base_override_from_headers(&headers).await {
+            Ok(v) => (v, path),
+            Err(resp) => return *resp,
+        },
     };
-    if bypass(&headers) || immutable_body(&headers) {
+    if bypass(&headers) || integrity_bound(&headers) {
         return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     }
+    // Only a single zstd coding may be decoded. Preserve the existing
+    // transparent handling of other codings on the ordinary proxy.
+    let mut encodings = headers.get_all("content-encoding").iter();
+    let body = match (encodings.next(), encodings.next()) {
+        (None, _) => body,
+        (Some(v), None) if v.as_bytes().eq_ignore_ascii_case(b"zstd") => {
+            let decoded = match tokio::task::spawn_blocking(move || decode_zstd(body, limit)).await {
+                Ok(Ok(decoded)) if decoded.len() <= limit => decoded,
+                Ok(Ok(_)) => {
+                    return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large")
+                }
+                Ok(Err(_)) => return error_response(StatusCode::BAD_REQUEST, "invalid zstd body"),
+                Err(_) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "decoder failed")
+                }
+            };
+            // Decoded bytes may still take a raw path, e.g. non-JSON input.
+            headers.remove("content-encoding");
+            Bytes::from(decoded)
+        }
+        (Some(v), None) if fixed_agent && v.as_bytes().eq_ignore_ascii_case(b"identity") => body,
+        _ if !fixed_agent => {
+            return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
+        }
+        _ => {
+            return error_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported content encoding",
+            )
+        }
+    };
     let Some(mut parsed) = parse_provider_body(&body) else {
         return forward_raw(&state, headers, body, Api::OpenAi, path, base_override).await;
     };
@@ -1302,6 +1424,20 @@ async fn passthrough(State(state): State<SharedState>, req: Request) -> Response
 }
 
 async fn passthrough_inner(state: SharedState, req: Request, path_query: String) -> Response {
+    // No fallback for the gateway, including project-prefixed requests.
+    if path_query.split(['/', '?']).nth(1) == Some("agy") {
+        return error_response(StatusCode::NOT_FOUND, "unknown agy route");
+    }
+    // Handle auxiliary HTTP calls on the same origin as their Responses
+    // endpoint, before any WS upgrade or dynamic provider selection.
+    if let Some((base, rest)) = ValidatedUpstreamBaseUrl::agent_route(&path_query) {
+        if req.headers().contains_key("upgrade")
+            || req.uri().path().starts_with("/p/")
+        {
+            return error_response(StatusCode::BAD_REQUEST, "unsupported agent route");
+        }
+        return forward_passthrough(state, req, Api::OpenAi, rest, Some(base)).await;
+    }
     if req
         .headers()
         .get("upgrade")
@@ -1323,11 +1459,21 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
     } else {
         select_api(&path_query)
     };
-    let method = req.method().clone();
     let base_override = match base_override_from_headers(req.headers()).await {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    forward_passthrough(state, req, api, &path_query, base_override).await
+}
+
+async fn forward_passthrough(
+    state: SharedState,
+    req: Request,
+    api: Api,
+    path: &str,
+    base_override: Option<ValidatedUpstreamBaseUrl>,
+) -> Response {
+    let method = req.method().clone();
     let headers = header_vec(req.headers());
     // The extractor applies the route's limit and detects LengthLimitError
     // inside Axum's body error wrappers before selecting the rejection status.
@@ -1343,7 +1489,7 @@ async fn passthrough_inner(state: SharedState, req: Request, path_query: String)
         .forward_with_base(
             api,
             method,
-            &path_query,
+            path,
             &headers,
             body,
             ForwardOptions {
@@ -1486,6 +1632,33 @@ pub async fn run(state: SharedState, addr: std::net::SocketAddr) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_rejects_route_overrides() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer dummy"));
+        assert!(agy_headers_allowed(&headers));
+        for name in ["x-headroom-base-url", "x-bedrock-gateway-token", "x-headroom-bedrock", "upgrade"] {
+            headers.insert(name, HeaderValue::from_static("dummy"));
+            assert!(!agy_headers_allowed(&headers));
+            headers.remove(name);
+        }
+    }
+
+    #[test]
+    fn agy_requires_an_intentional_openai_upstream() {
+        for (url, accepted) in [
+            ("https://api.openai.com", true),
+            ("https://api.openai.com/v1/", true),
+            ("https://api.openai.com/v1//", false),
+            ("https://api.openai.com/other", false),
+            ("https://other.example/v1", false),
+        ] {
+            let upstream = Upstream::new("https://other.example".into(), url.into()).unwrap();
+            assert_eq!(upstream.allows_openai_gateway(), accepted);
+            assert!(!upstream.into_fallback().allows_openai_gateway());
+        }
+    }
 
     #[test]
     fn model_ids_are_sanitized() {

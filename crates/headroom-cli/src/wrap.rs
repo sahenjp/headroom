@@ -1,15 +1,6 @@
 //! wrap / unwrap — launch a CLI tool through the proxy.
-//!
-//! `headroom wrap claude` execs the tool with ANTHROPIC_BASE_URL /
-//! OPENAI_BASE_URL pointed at the proxy. `unwrap` prints the unset lines.
 
 use anyhow::Result;
-
-/// Tools whose API base env vars we know.
-const KNOWN_TOOLS: &[(&str, &str, &str)] = &[
-    ("claude", "ANTHROPIC_BASE_URL", "http://127.0.0.1:{port}"),
-    ("codex", "OPENAI_BASE_URL", "http://127.0.0.1:{port}/v1"),
-];
 
 /// Claude 1M-context beta gate (opt-in via `headroom wrap claude --1m`).
 const CLAUDE_1M_BETA: &str = "context-1m-2025-08-07";
@@ -23,14 +14,18 @@ const CLAUDE_1M_BETA: &str = "context-1m-2025-08-07";
 ///   name unless already set, so the proxy can group sessions per project.
 pub fn wrap_envs(tool: &str, port: u16, one_m: bool) -> Vec<(String, String)> {
     let tool_l = tool.to_lowercase();
-    let mut envs: Vec<(String, String)> = match KNOWN_TOOLS.iter().find(|(n, _, _)| *n == tool_l) {
-        Some((_, key, template)) => {
-            vec![(key.to_string(), template.replace("{port}", &port.to_string()))]
-        }
-        None => vec![(
-            "ANTHROPIC_BASE_URL".to_string(),
-            format!("http://127.0.0.1:{port}"),
-        )],
+    let base = format!("http://127.0.0.1:{port}");
+    let mut envs = match tool_l.as_str() {
+        "codex" => vec![("OPENAI_BASE_URL".to_string(), format!("{base}/v1"))],
+        "grok" => vec![
+            ("GROK_XAI_API_BASE_URL".to_string(), format!("{base}/xai/v1")),
+            ("GROK_CLI_CHAT_PROXY_BASE_URL".to_string(), format!("{base}/grok/v1")),
+        ],
+        "agy" => vec![
+            ("AGY_LLM_GATEWAY_URL".to_string(), format!("{base}/agy/v1")),
+            ("AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(), "openai".to_string()),
+        ],
+        _ => vec![("ANTHROPIC_BASE_URL".to_string(), base)],
     };
     if one_m && tool_l == "claude" {
         envs.push(("ANTHROPIC_BETAS".to_string(), CLAUDE_1M_BETA.to_string()));
@@ -66,9 +61,108 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn codex_args(port: u16, chatgpt: bool, args: &[String]) -> Vec<String> {
+    let path = if chatgpt { "chatgpt" } else { "v1" };
+    let mut overrides = vec![
+        "-c".into(),
+        r#"model_provider="headroom""#.into(),
+        "-c".into(),
+        format!(
+            r#"model_providers.headroom={{name="Headroom",base_url="http://127.0.0.1:{port}/{path}",wire_api="responses",requires_openai_auth=true,supports_websockets=false}}"#
+        ),
+    ];
+    overrides.extend_from_slice(args);
+    overrides
+}
+
+fn check_gateway(existing: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        matches!(existing, Some("https://api.openai.com/v1" | "https://api.openai.com/v1/")),
+        "agy requires explicit AGY_LLM_GATEWAY_URL=https://api.openai.com/v1; other gateways are not supported"
+    );
+    Ok(())
+}
+
+// Preserve the synchronous wrapper API even when called inside the CLI's Tokio runtime.
+// Never send a credential during discovery, follow a redirect, or use a system proxy.
+fn check_listener(port: u16, agy: bool) -> Result<()> {
+    std::thread::Builder::new()
+        .spawn(move || -> Result<()> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let response = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(std::time::Duration::from_secs(3))
+                        .build()?
+                        .head(format!("http://127.0.0.1:{port}/health"))
+                        .send()
+                        .await?;
+                    let routes = response.headers().get("x-headroom-wrap").and_then(|h| h.to_str().ok());
+                    anyhow::ensure!(
+                        response.status() == reqwest::StatusCode::OK
+                            && response.headers().get_all("x-headroom-wrap").iter().count() == 1
+                            && (routes == Some("agents-openai-v1")
+                                || (!agy && routes == Some("agents-v1"))),
+                        "requires an updated Headroom listener without proxy authentication; agy also requires the OpenAI upstream"
+                    );
+                    Ok(())
+                })
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Headroom listener check failed"))?
+}
+
 /// Print (or exec) the wrapped environment for a tool.
 pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool) -> Result<()> {
-    let envs = wrap_envs(tool, port, one_m);
+    wrap_with_auth(tool, port, args, print_env, one_m, false)
+}
+
+pub fn wrap_with_auth(
+    tool: &str,
+    port: u16,
+    args: &[String],
+    print_env: bool,
+    one_m: bool,
+    chatgpt: bool,
+) -> Result<()> {
+    let mut envs = wrap_envs(tool, port, one_m);
+    if chatgpt {
+        anyhow::ensure!(tool.eq_ignore_ascii_case("codex"), "--chatgpt requires codex");
+        anyhow::ensure!(!print_env, "--chatgpt requires command-line options");
+        envs.retain(|(key, _)| key != "OPENAI_BASE_URL");
+    }
+    let overrides;
+    let args = if tool.eq_ignore_ascii_case("codex") && !print_env {
+        overrides = codex_args(port, chatgpt, args);
+        &overrides
+    } else {
+        args
+    };
+    let agy = tool.eq_ignore_ascii_case("agy");
+    if agy {
+        check_gateway(std::env::var("AGY_LLM_GATEWAY_URL").ok().as_deref())?;
+        if !print_env {
+            for key in ["AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_MODELS"] {
+                anyhow::ensure!(
+                    std::env::var(key).is_ok_and(|v| !v.trim().is_empty()),
+                    "set {key} for the OpenAI gateway before running agy"
+                );
+            }
+        }
+    }
+    let agent = agy || tool.eq_ignore_ascii_case("codex") || tool.eq_ignore_ascii_case("grok");
+    if agent {
+        anyhow::ensure!(
+            std::env::var_os("HEADROOM_PROXY_TOKEN").is_none_or(|v| v.is_empty()),
+            "these wrappers do not support HEADROOM_PROXY_TOKEN; use a client with a separate X-Headroom-Token header"
+        );
+        if !print_env || agy {
+            check_listener(port, agy)?;
+        }
+    }
     if print_env {
         for (k, v) in &envs {
             println!("export {k}={}", shell_quote(v));
@@ -77,6 +171,12 @@ pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool
     }
     let program = which_or_fail(tool)?;
     let mut cmd = build_command(&program, args, &envs);
+    if agent {
+        cmd.env_remove("HEADROOM_PROXY_TOKEN");
+    }
+    if chatgpt {
+        cmd.env_remove("OPENAI_BASE_URL");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -91,7 +191,15 @@ pub fn wrap(tool: &str, port: u16, args: &[String], print_env: bool, one_m: bool
 }
 
 /// Remove proxy env overrides (prints the unset lines).
-pub fn unwrap(_tool: &str) -> Result<()> {
+pub fn unwrap(tool: &str) -> Result<()> {
+    if tool.eq_ignore_ascii_case("grok") || tool.eq_ignore_ascii_case("agy") {
+        for (key, _) in wrap_envs(tool, 0, false) {
+            if key != "HEADROOM_PROJECT" {
+                println!("unset {key}");
+            }
+        }
+        return Ok(());
+    }
     println!("unset ANTHROPIC_BASE_URL");
     println!("unset OPENAI_BASE_URL");
     println!("unset ANTHROPIC_BETAS");
@@ -203,6 +311,69 @@ mod tests {
             other[0],
             ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:1234".to_string())
         );
+    }
+
+    #[test]
+    fn grok_routes_api_keys_and_login_separately() {
+        let envs = wrap_envs("Grok", 9090, false);
+        assert!(envs.contains(&("GROK_XAI_API_BASE_URL".into(), "http://127.0.0.1:9090/xai/v1".into())));
+        assert!(envs.contains(&("GROK_CLI_CHAT_PROXY_BASE_URL".into(), "http://127.0.0.1:9090/grok/v1".into())));
+    }
+
+    #[test]
+    fn agy_selects_openai_without_exporting_credentials() {
+        let envs = wrap_envs("agy", 9090, false);
+        assert!(envs.contains(&("AGY_LLM_GATEWAY_URL".into(), "http://127.0.0.1:9090/agy/v1".into())));
+        assert!(envs.contains(&("AGY_LLM_GATEWAY_WIRE_PROTOCOL".into(), "openai".into())));
+        assert!(!envs.iter().any(|(key, _)| key.contains("KEY")));
+        assert!(check_gateway(None).is_err());
+        assert!(check_gateway(Some("")).is_err());
+        assert!(check_gateway(Some("https://other.example/v1")).is_err());
+        assert!(check_gateway(Some("https://api.openai.com/v1/")).is_ok());
+        assert!(check_gateway(Some("https://api.openai.com/v1")).is_ok());
+        assert!(check_gateway(Some("http://127.0.0.1:9090/v1")).is_err());
+    }
+
+    #[tokio::test]
+    async fn wrap_listener_probe_checks_the_selected_route_without_credentials() {
+        use std::io::{BufRead, BufReader, Write};
+        for (status, routes, agy, ok) in [
+            ("200 OK", "agents-openai-v1", true, true),
+            ("200 OK", "agents-v1", true, false),
+            ("200 OK", "agents-v1", false, true),
+            ("200 OK", "", false, false),
+            ("401 Unauthorized", "agents-v1", false, false),
+            ("200 OK", "agents-v1\r\nx-headroom-wrap: agents-v1", false, false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let reader = BufReader::new(&stream);
+                let mut lines = reader.lines().map(std::io::Result::unwrap);
+                assert_eq!(lines.next().unwrap(), "HEAD /health HTTP/1.1");
+                for line in lines.take_while(|line| !line.is_empty()) {
+                    let name = line.split_once(':').unwrap().0.to_ascii_lowercase();
+                    assert!(!matches!(name.as_str(), "authorization" | "x-headroom-token"));
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nx-headroom-wrap: {routes}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            assert_eq!(check_listener(port, agy).is_ok(), ok);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn chatgpt_uses_http_provider_and_preserves_user_arguments() {
+        assert!(codex_args(9090, false, &[])[3].contains("http://127.0.0.1:9090/v1"));
+        let args = codex_args(9090, true, &["exec".into(), "hello".into()]);
+        assert_eq!(&args[..3], &["-c", r#"model_provider="headroom""#, "-c"]);
+        assert!(args[3].contains("http://127.0.0.1:9090/chatgpt"));
+        assert!(args[3].contains("requires_openai_auth=true"));
+        assert!(args[3].contains("supports_websockets=false"));
+        assert_eq!(&args[4..], &["exec", "hello"]);
+        assert!(wrap_with_auth("grok", 9090, &[], false, false, true).is_err());
+        assert!(wrap_with_auth("codex", 9090, &[], true, false, true).is_err());
     }
 
     #[test]
