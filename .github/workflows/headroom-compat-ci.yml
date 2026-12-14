@@ -18,8 +18,8 @@ jobs:
             github.event.head_commit.message == 'ci: measure FS046 SDK post-transport guard ab80f4d3 cfd66186') &&
          !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
            github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') &&
-         !(github.event.before == 'adf8949c95119c3e9f55b1f45a2fe35725b303f9' &&
-           github.event.head_commit.message == 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d') &&
+         !(github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
+           github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555') &&
          !(github.event.before == '19930cb3ce57fe9f190bca252ea0527246faacdd' &&
            github.event.head_commit.message == 'ci: trial FACTOR046 primitive vs core 16 cases 19930cb3') &&
          !(github.event.before == '0f55e47b4db85e4e496ef6d58729188368f7b1a5' &&
@@ -4199,13 +4199,13 @@ jobs:
           test ! -e "$tmp" && test ! -L "$tmp" || exit 2
           case "$rc" in 0|1) exit "$rc";; *) exit 2;; esac
 
-  fn046_a:
-    name: FN046 A / 1.100.1 dev CLI and 805 workspace tests
+  sd046_a:
+    name: SD046 A / 1.100.1 dev CLI and 808 workspace tests
     outputs:
       receipt: ${{ steps.trust.outputs.receipt }}
     if: >-
-      github.event.before == 'adf8949c95119c3e9f55b1f45a2fe35725b303f9' &&
-      github.event.head_commit.message == 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
+      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -4250,17 +4250,17 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=adf8949c95119c3e9f55b1f45a2fe35725b303f9
+          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 8e72da5e886c8b1cfde083297b375217539f1d3e
+          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 48199e103fd3a9b0e0b959565426941fabe12faf
+          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 9cb91a84eacb3c084f0b81a112f50978057f27f9cf189f15292360efb3235436
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
@@ -4269,452 +4269,354 @@ jobs:
         run: |
           set -euo pipefail
           : <<'FN_PATCH'
-          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
-          index 5c4e22ffa428c2898e629190c1b6689cb84fbcc5..4d7345e6436ff9c920e394e452086034afba02b8 100644
-          --- a/adapters/python-compat/README.md
-          +++ b/adapters/python-compat/README.md
-          @@ -91,6 +91,38 @@
-           "$SDK_PY" -IB verify_codec.py "$CASES" --reference
-           ```
-          =ctx=
-          +### Factor repeated strings only when the render shrinks
-          +
-          +On the same explicitly bound CLI, call `sdk.factor_if_smaller(text)` for an
-          +already rendered table, not a list of messages. For example:
-          +
-          +```python
-          +column = "x" * 20
-          +text = "[2]{k:string}\n" + (column + "\n") * 2
-          +smaller = sdk.factor_if_smaller(text)
-          +assert (len(text.encode()), len(smaller.encode())) == (56, 55)
-          +```
-          +
-          +The Rust core accepts a replacement only when its **UTF-8 bytes** are
-          +strictly fewer and strict decoding recovers the same rows, including
-          +object key order, JSON types and number tokens. Invalid renders, removal
-          +markers, ties and growth leave the original text intact. An unchanged
-          +result is **not** proof of decodability. Wrapping a render as a JSON
-          +string can eliminate the saving. This operation does not check token
-          +counts or message history, call a provider, or replace `RustSDK.densify`.
-          +
-          +`headroom factor-if-smaller-046` reads one UTF-8 render through EOF, with
-          +the same 64 KiB limit. The reply is one LF-terminated JSON record with
-          +format `headroom.csv-schema.factor/0.46.0:1` and a string field `render`.
-          +The comparison excludes framing. The Python method requires a plain
-          +`str` (otherwise `TypeError`) encodable as UTF-8 (otherwise
-          +`UnicodeEncodeError`). Limits and transport failures are errors, not
-          +unchanged replies. A pinned older CLI without this command fails with
-          +`CodecTransport`; there is no fallback.
-          +
-          +To run the 16 synthetic factoring checks in addition to the original
-          +193 decoder cases, add `--factor` to the native verification command above.
-          +
-           ## Standalone counters and waste signals
-          =ctx=
-           `headroom_local.py` is independent of the Python SDK. It implements the
-          diff --git a/adapters/python-compat/headroom_codec.py b/adapters/python-compat/headroom_codec.py
-          index 2aeca5dcc8108c71e14db23e7186230a628aa212..be74190f4d3880adf355836d5a5d4ca287af16f3 100644
-          --- a/adapters/python-compat/headroom_codec.py
-          +++ b/adapters/python-compat/headroom_codec.py
-          @@ -18,6 +18,7 @@
-           _INPUT = 64 * 1024
-           _OUTPUT = 4 * 1024 * 1024
-           _PREFIX = b'{"format":"headroom.csv-schema/0.46.0:1","rows":'
-          +_FACTOR_PREFIX = b'{"format":"headroom.csv-schema.factor/0.46.0:1","render":'
-          =ctx=
-          =ctx=
-           class CodecError(RuntimeError):
-          @@ -76,6 +77,32 @@
-               return rows
-          =ctx=
-          =ctx=
-          +def _factor_limit(size):
-          +    # At worst one JSON \u0000 escape per input byte, plus quotes, brace and LF.
-          +    return len(_FACTOR_PREFIX) + size * 6 + 4
-          +
-          +
-          +def _render(frame, source):
-          +    if (len(frame) > _factor_limit(len(source)) or not frame.startswith(_FACTOR_PREFIX)
-          +            or not frame.endswith(b'"}\n')):
-          +        raise CodecTransport()
-          +    body = frame[len(_FACTOR_PREFIX):-2]
-          +    if not body.startswith(b'"'):
-          +        raise CodecTransport()
-          +    try:
-          +        text = json.loads(body.decode("utf-8"))
-          +        raw = text.encode("utf-8")
-          +        if json.dumps(text, ensure_ascii=False).encode("utf-8") != body:
-          +            raise CodecTransport()
-          +    except (ValueError, RecursionError):
-          +        raise CodecTransport() from None
-          +    # Only the pinned Rust core decides semantic equivalence. A protocol
-          +    # violation must never be mistaken for an ordinary unchanged result.
-          +    if raw != source and not 0 < len(raw) < len(source):
-          +        raise CodecTransport()
-          +    return text
-          +
-          +
-           def _remaining(deadline):
-               seconds = deadline - time.monotonic()
-               if seconds <= 0:
-          @@ -83,7 +110,8 @@
-               return seconds
-          =ctx=
-          =ctx=
-          -def _exchange(process, data, deadline):
-          +def _exchange(process, data, deadline, *, factor=False):
-          +    limit = _factor_limit(len(data)) if factor else _OUTPUT
-               # A child may close early. Never block writing before draining both output pipes.
-               source = memoryview(data)
-               reply = bytearray()
-          @@ -108,13 +136,13 @@
-                                       events.unregister(stream)
-                                       stream.close()
-                                   continue
-          -                    size = 4096 if stream is process.stderr else min(65536, _OUTPUT + 1 - len(reply))
-          +                    size = 4096 if stream is process.stderr else min(65536, limit + 1 - len(reply))
-                               block = os.read(key.fd, size)
-                           except BlockingIOError:
-                               continue
-                           if not block:
-                               events.unregister(stream)
-          -                elif stream is process.stderr or len(reply) + len(block) > _OUTPUT:
-          +                elif stream is process.stderr or len(reply) + len(block) > limit:
-                               raise CodecTransport()
-                           else:
-                               reply.extend(block)
-          @@ -123,7 +151,7 @@
-                   raise CodecLimit()
-               if status != 0:
-                   raise CodecTransport()
-          -    return _rows(bytes(reply))
-          +    return _render(bytes(reply), data) if factor else _rows(bytes(reply))
-          =ctx=
-          =ctx=
-           def _open_binary(path, pin):
-          @@ -186,6 +214,25 @@
-                   if size > _INPUT:
-                       raise CodecLimit()
-          =ctx=
-          +        return self._invoke(data, factor=False)
-          +
-          +    def factor_if_smaller(self, text: str) -> str:
-          +        """Factor repeated strings in one UTF-8 render, or preserve its exact text.
-          +
-          +        Unchanged text is not proof that the input was decodable. This checks
-          +        byte savings, not token savings. Transport failures raise CodecError.
-          +        """
-          +        if type(text) is not str:
-          +            raise TypeError("expected a UTF-8 string")
-          +        if len(text) > _INPUT:
-          +            raise CodecLimit()
-          +        data = text.encode("utf-8")
-          +        if len(data) > _INPUT:
-          +            raise CodecLimit()
-          +        return self._invoke(data, factor=True)
-          +
-          +    def _invoke(self, data, *, factor):
-          +        command = "factor-if-smaller-046" if factor else "expand-compacted-046"
-                   try:
-                       binary, proc_path, stamp = _open_binary(self.path, self.pin)
-                       with binary:
-          @@ -193,7 +240,7 @@
-                               raise CodecUnavailable()
-                           deadline = time.monotonic() + 5.0
-                           process = subprocess.Popen(
-          -                    [self.path, "expand-compacted-046"], executable=proc_path,
-          +                    [self.path, command], executable=proc_path,
-                               shell=False, close_fds=True, pass_fds=(binary.fileno(),),
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               cwd="/", env={"TOKIO_WORKER_THREADS": "1"}, bufsize=0,
-          @@ -203,7 +250,7 @@
-                   try:
-                       with process:
-                           try:
-          -                    return _exchange(process, data, deadline)
-          +                    return _exchange(process, data, deadline, factor=factor)
-                           finally:
-                               if process.poll() is None:
-                                   process.kill()
-          diff --git a/adapters/python-compat/verify_codec.py b/adapters/python-compat/verify_codec.py
-          index ec382a3f1587aad6cb24268bf0dbd90e22924841..c81a5520dc3be2c0b846da984afe9b0b0b926f5f 100644
-          --- a/adapters/python-compat/verify_codec.py
-          +++ b/adapters/python-compat/verify_codec.py
-          @@ -142,9 +142,104 @@
-               large = "[1600]{v:string} __dict:1\n@v=" + legend + "\n" + "0\n" * 1600
-               expect(codec.CodecLimit, sdk.expand_compacted, large)
-               check("headroom" not in sys.modules)
-          +    if getattr(args, "factor", False):
-          +        verify_factor(codec, sdk)
-               return measured
-          =ctx=
-          =ctx=
-          +# Projection of the sixteen synthetic FACTOR046 inputs: id, old JSON,
-          +# exact render, strictly smaller replacement or None (meaning unchanged).
-          +FACTOR_FIXTURE = "d6d02a79ba2a4f98400214f4f36d247452abb6100987ae2911fb52a68087a873"
-          +
-          +
-          +def factor_cases():
-          +    def pretty(data):
-          +        return json.dumps(data, ensure_ascii=False, indent=2)
-          +
-          +    cases = []
-          +    for name, n in (("a10", 10), ("a11", 11), ("a19", 19), ("a20", 20),
-          +                    ("quoted20", 20), ("quoted32", 32), ("cjk10", 10), ("cjk11", 11)):
-          +        v = ("界" if name.startswith("cjk") else "x") * n
-          +        raw = "[2]{k:string}\n" + (v + "\n") * 2
-          +        factored = '[2]{k:string} __dict:1\n@k=["' + v + '"]\n0\n0\n'
-          +        if name.startswith("quoted"):
-          +            raw, factored = json.dumps(raw), json.dumps(factored)
-          +        changed = name in ("a20", "quoted32", "cjk11")
-          +        cases.append((name, pretty([dict(k=v)] * 2), raw, factored if changed else None))
-          +
-          +    value = 'src/a,"repeat"\r\nmodule/main.py'
-          +    header = "[3]{k:string,n:int,ok:bool,v:float}"
-          +    fields = ["1,true,-0.0", "2,false,1.5", "3,true,2.5"]
-          +    old = [dict(k=value, n=i, ok=i != 2, v=v) for i, v in enumerate((-0.0, 1.5, 2.5), 1)]
-          +    cases.append(("quoted_cell", pretty(old),
-          +                  header + "\n" + "".join('"' + value.replace('"', '""') + '",' + u + "\n" for u in fields),
-          +                  header + " __dict:1\n@k=" + json.dumps([value]) + "\n" + "".join("0," + u + "\n" for u in fields)))
-          +    v = "x" * 32
-          +    cases.append(("nullable", pretty([dict(k=v), {}, dict(k=None), dict(k=""), dict(k="null")] + [dict(k=v)] * 3),
-          +                  "[8]{k:string?}\n" + v + '\n\nnull\n""\n"null"\n' + (v + "\n") * 3,
-          +                  '[8]{k:string?} __dict:1\n@k=["' + v + '","","null"]\n0\n\nnull\n1\n2\n0\n0\n0\n'))
-          +    z, a, y, b = (c * 20 for c in "zayb")
-          +    header = "[4]{z:string,a:string,step:int}"
-          +    pairs = [(z, y), (a, y), (z, b), (a, b)]
-          +    ordered = [dict(z=left, a=right, step=i) for i, (left, right) in enumerate(pairs)]
-          +    cases.append(("order", pretty(ordered),
-          +                  header + "\n" + "".join(f"{lft},{rgt},{i}\n" for i, (lft, rgt) in enumerate(pairs)),
-          +                  header + f' __dict:2\n@z=["{z}","{a}"]\n@a=["{y}","{b}"]\n0,0,0\n1,0,1\n0,1,2\n1,1,3\n'))
-          +    _, old, text, compact = cases[3]
-          +    cases.extend([
-          +        ("factored", old, compact, None),
-          +        ("equals", pretty([{"k=part": v}] * 2), "[2]{k=part:string}\n" + (v + "\n") * 2, None),
-          +        ("marker", old, text[:-1] + " __dropped:1\n", None),
-          +        ("missing_lf", old, text[:-1], None),
-          +        ("inflation", '[{"k":"x"}]', '[1]{k:string} __dict:1\n@k=["x"]\n0\n', None),
-          +    ])
-          +    raw = json.dumps(cases, ensure_ascii=False, separators=(",", ":")).encode()
-          +    check(len(raw) == 4808 and hashlib.sha256(raw).hexdigest() == FACTOR_FIXTURE)
-          +    return cases
-          +
-          +
-          +def verify_factor(codec, sdk):
-          +    factor = sdk.factor_if_smaller
-          +    check(str(inspect.signature(factor)) == "(text: 'str') -> 'str'")
-          +    cases = factor_cases()
-          +    changed = valid = 0
-          +    for i, (name, old, text, replacement) in enumerate(cases):
-          +        result = factor(text=text)
-          +        check(type(result) is str and result == (text if replacement is None else replacement))
-          +        check(factor(result) == result)
-          +        if result != text:
-          +            changed |= 1 << i
-          +            check(len(result.encode()) < len(text.encode()))
-          +        before, after = sdk.expand_compacted(text), sdk.expand_compacted(result)
-          +        if name in ("marker", "missing_lf"):
-          +            check(before is None and after is None and text == result)
-          +        else:
-          +            check(same(before, json.loads(old)) and same(after, before))
-          +            valid |= 1 << i
-          +    check(len(cases) == 16 and changed == 0x07A8 and valid == 0x9FFF)
-          +
-          +    for text in ("", "\x00" * 65536, 'not CSV\r\n', '<<ccr:broken>>', "[0]{k:string}\n"):
-          +        check(factor(text) == text)
-          +    with patch.object(codec.subprocess, "Popen", side_effect=AssertionError("unexpected exec")):
-          +        expect(TypeError, factor, None)
-          +        expect(UnicodeEncodeError, factor, "\ud800")
-          +        expect(codec.CodecLimit, factor, "x" * 65537)
-          +        expect(codec.CodecLimit, factor, "界" * 21846)
-          +        swapped = codec._Codec(sdk.path, sdk.pin, ())
-          +        expect(codec.CodecUnavailable, swapped.factor_if_smaller, "")
-          +
-          +    prefix = b'{"format":"headroom.csv-schema.factor/0.46.0:1","render":'
-          +    frame = prefix + b'"abc"}\n'
-          +    check(codec._render(frame, b"abc") == "abc")
-          +    for bad in (b"", frame[:-1], frame + frame, frame.replace(b":1", b":2"),
-          +                PREFIX + b'[]}\n', prefix + b'null}\n', prefix + b'""}\n',
-          +                prefix + b'"\\ud800"}\n', prefix + b'"\xff"}\n',
-          +                prefix + b'"ab","render":"abc"}\n', prefix + b'"cab"}\n', prefix + b'"abcd"}\n'):
-          +        expect(codec.CodecTransport, codec._render, bad, b"abc")
-          +    check("headroom" not in sys.modules)
-          +    print("factor", FACTOR_FIXTURE, f"cases={len(cases)} changed={changed:04x} valid={valid:04x}")
-          +
-          +
-           def main():
-               check(sys.flags.isolated and sys.dont_write_bytecode)
-               parser = argparse.ArgumentParser()
-          @@ -153,7 +248,9 @@
-               mode.add_argument("--reference", action="store_true")
-               mode.add_argument("--candidate")
-               parser.add_argument("--sha256")
-          +    parser.add_argument("--factor", action="store_true", help="also test native byte savings")
-               args = parser.parse_args()
-          +    check(not args.factor or args.candidate)
-               check(args.reference == (args.sha256 is None))
-               with args.cases.open("rb") as source:
-                   sealed = source.read(498469)
-          diff --git a/crates/headroom-cli/src/expand_046.rs b/crates/headroom-cli/src/expand_046.rs
-          index 5c6cb361f8f93f12362f969a60a0bb11308e72dc..0ec7abd3a56aa00f7bfb95c7fc639538c36f4320 100644
-          --- a/crates/headroom-cli/src/expand_046.rs
-          +++ b/crates/headroom-cli/src/expand_046.rs
-          @@ -1,10 +1,11 @@
-           //! One render per process. No store, marker resolution, or alternate decoder.
-          -use headroom_core::compaction::expand_compacted;
-          +use headroom_core::compaction::{expand_compacted, factor_values};
-           use std::io::{self, Read, Write};
-          =ctx=
-           const INPUT: usize = 64 * 1024;
-           const OUTPUT: usize = 4 * 1024 * 1024;
-           const PREFIX: &[u8] = b"{\"format\":\"headroom.csv-schema/0.46.0:1\",\"rows\":";
-          +const FACTOR_PREFIX: &[u8] = b"{\"format\":\"headroom.csv-schema.factor/0.46.0:1\",\"render\":";
-          =ctx=
-           #[derive(Debug, PartialEq)]
-           enum Failure {
-          @@ -29,7 +30,7 @@
-               }
-           }
-          =ctx=
-          -fn reply(input: impl Read) -> Result<Vec<u8>, Failure> {
-          +fn read_render(input: impl Read) -> Result<String, Failure> {
-               let mut bytes = Vec::new();
-               input
-                   .take(INPUT as u64 + 1)
-          @@ -38,11 +39,29 @@
-               if bytes.len() > INPUT {
-                   return Err(Failure::Limit);
-               }
-          -    let text = std::str::from_utf8(&bytes).map_err(|_| Failure::Invalid)?;
-          -    let rows = expand_compacted(text);
-          -    let mut out = Reply(PREFIX.to_vec());
-          +    String::from_utf8(bytes).map_err(|_| Failure::Invalid)
-          +}
-          +
-          +fn reply(input: impl Read) -> Result<Vec<u8>, Failure> {
-               // The workspace's ordered, arbitrary-precision Value must not pass through f64.
-          -    serde_json::to_writer(&mut out, &rows).map_err(|e| {
-          +    let rows = expand_compacted(&read_render(input)?);
-          +    frame(PREFIX, |out| serde_json::to_writer(out, &rows))
-          +}
-          +
-          +fn factor_reply(input: impl Read) -> Result<Vec<u8>, Failure> {
-          +    let text = read_render(input)?;
-          +    // The core already requires a strict decode, smaller UTF-8 result and
-          +    // verify::decodes_to against the original rows. No intermediate Python JSON.
-          +    let render = factor_values(&text);
-          +    frame(FACTOR_PREFIX, |out| serde_json::to_writer(out, &render))
-          +}
-          +
-          +fn frame(
-          +    prefix: &[u8],
-          +    encode: impl FnOnce(&mut Reply) -> serde_json::Result<()>,
-          +) -> Result<Vec<u8>, Failure> {
-          +    let mut out = Reply(prefix.to_vec());
-          +    encode(&mut out).map_err(|e| {
-                   if e.is_io() {
-                       Failure::Limit
-                   } else {
-          @@ -54,7 +73,15 @@
-           }
-          =ctx=
-           pub(crate) fn run() -> anyhow::Result<()> {
-          -    let bytes = match reply(io::stdin().lock()) {
-          +    send(reply(io::stdin().lock()))
-          +}
-          +
-          +pub(crate) fn factor() -> anyhow::Result<()> {
-          +    send(factor_reply(io::stdin().lock()))
-          +}
-          +
-          +fn send(result: Result<Vec<u8>, Failure>) -> anyhow::Result<()> {
-          +    let bytes = match result {
-                   Ok(bytes) => bytes,
-                   Err(Failure::Limit) => std::process::exit(3),
-                   Err(Failure::Invalid) => anyhow::bail!("invalid codec input or encoding"),
-          @@ -93,4 +120,60 @@
-                   assert!(out.write_all(b"x").is_err());
-                   assert_eq!(out.0.len(), OUTPUT);
-               }
-          +
-          +    fn factored(text: &str) -> String {
-          +        let bytes = factor_reply(text.as_bytes()).unwrap();
-          +        let field = bytes.strip_prefix(FACTOR_PREFIX).unwrap();
-          +        let body = field.strip_suffix(b"}\n").unwrap();
-          +        serde_json::from_slice(body).unwrap()
-          +    }
-          +
-          +    #[test]
-          +    fn factor_preserves_rejected_tied_and_larger_inputs() {
-          +        for text in ["", "prose\r\n", "[1]{a:int}\n1", "[0]{a:int}\n", "<<ccr:"] {
-          +            assert_eq!(factored(text), text);
-          +        }
-          +        for n in [11, 19, 20] {
-          +            let x = "x".repeat(n);
-          +            let text = format!("[2]{{k:string}}\n{x}\n{x}\n");
-          +            let quoted = serde_json::to_string(&text).unwrap();
-          +            assert_eq!(factored(&quoted), quoted);
-          +            if n < 20 {
-          +                assert_eq!(factored(&text), text);
-          +            } else {
-          +                let result = factored(&text);
-          +                assert_eq!(result, format!("[2]{{k:string}} __dict:1\n@k=[\"{x}\"]\n0\n0\n"));
-          +                assert_eq!(result.len() + 1, text.len());
-          +                assert_eq!(factored(&result), result);
-          +            }
-          +        }
-          +        assert_eq!(factor_reply(&[0xff][..]), Err(Failure::Invalid));
-          +        assert_eq!(factor_reply(vec![0; INPUT + 1].as_slice()), Err(Failure::Limit));
-          +    }
-          +
-          +    #[test]
-          +    fn factor_keeps_order_and_number_tokens() {
-          +        use headroom_core::compaction::verify;
-          +        let v = "x".repeat(40);
-          +        let text = format!(
-          +            "[2]{{z:string,a:float,n:int}}\n{v},-0.0,18446744073709551616\n{v},1e+400,1\n"
-          +        );
-          +        let decoded = expand_compacted(&text).unwrap();
-          +        let compact = factored(&text);
-          +        assert!(compact.len() < text.len());
-          +        assert!(verify::decodes_to(&compact, &decoded));
-          +        for changed in [
-          +            compact.replace("-0.0", "0.0"),
-          +            compact.replace(",1\n", ",1.0\n"),
-          +            compact.replace("n:int", "n:string"),
-          +        ] {
-          +            assert!(expand_compacted(&changed).is_some());
-          +            assert!(!verify::decodes_to(&changed, &decoded));
-          +        }
-          +        let reordered = format!(
-          +            "[2]{{a:float,z:string,n:int}} __dict:1\n@z=[\"{v}\"]\n-0.0,0,18446744073709551616\n1e+400,0,1\n"
-          +        );
-          +        assert!(expand_compacted(&reordered).is_some());
-          +        assert!(!verify::decodes_to(&reordered, &decoded));
-          +    }
-           }
           diff --git a/crates/headroom-cli/src/main.rs b/crates/headroom-cli/src/main.rs
-          index 4c69d056d56b96b6d31d3bd838007bc2953af3f4..7cd1c505da9ea19af827309be249b931380b6291 100644
+          index 7cd1c505da9ea19af827309be249b931380b6291..3b69950b6ff0a01928b7d8e1011db5945e31d7f2 100644
           --- a/crates/headroom-cli/src/main.rs
           +++ b/crates/headroom-cli/src/main.rs
-          @@ -39,6 +39,9 @@
-               /// Decode one v0.46.0 csv-schema render from raw UTF-8 stdin (64 KiB).
-               #[command(name = "expand-compacted-046")]
-               ExpandCompacted046,
-          +    /// Factor a v0.46.0 csv-schema render only for reversible UTF-8 savings (64 KiB stdin).
-          +    #[command(name = "factor-if-smaller-046")]
-          +    FactorIfSmaller046,
-               /// Relay HTTP and WebSockets to one trusted origin, without compression.
-               NativeProxy(headroom_cli::native_proxy::Options),
-               /// Start the optimization proxy server.
-          @@ -480,6 +483,7 @@
-               let cli = Cli::parse();
-               match cli.command {
-                   Commands::ExpandCompacted046 => expand_046::run(),
-          +        Commands::FactorIfSmaller046 => expand_046::factor(),
-                   Commands::NativeProxy(options) => options.run().await,
-                   Commands::Proxy { host, port, mcp_port, routes, anthropic_api_url, openai_api_url, stateless, lossless, rpm, tpm, budget, budget_period, mode, no_rate_limit, protect_tool_results } => {
-                       run_proxy(ProxyOptions {
+          @@ -113,6 +113,13 @@ enum Commands {
+                   /// Emit machine-readable JSON.
+                   #[arg(long)]
+                   json: bool,
+          +        /// Limit all report sections to the last 1-30 days. Today uses 24h, not local midnight.
+          +        #[arg(
+          +            long,
+          +            value_parser = clap::value_parser!(u8).range(1..=30),
+          +            conflicts_with = "reset"
+          +        )]
+          +        days: Option<u8>,
+                   /// Reset (delete) the ledger.
+                   #[arg(long)]
+                   reset: bool,
+          @@ -505,7 +512,7 @@ async fn main() -> Result<()> {
+                       }).await
+                   }
+                   Commands::Doctor { port } => doctor(port).await,
+          -        Commands::Savings { json, reset } => savings(json, reset),
+          +        Commands::Savings { json, days, reset } => savings(json, days, reset),
+                   Commands::Retrieve { hash } => retrieve(&hash),
+                   Commands::Mcp { command, proxy_url } => {
+                       if command != "serve" {
+          @@ -895,15 +902,26 @@ fn is_loopback_host(host: &str) -> bool {
+                   || h.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+           }
+          =ctx=
+          -fn savings(json_output: bool, reset: bool) -> Result<()> {
+          +fn savings_report(
+          +    ledger: &SavingsLedger,
+          +    days: Option<u8>,
+          +    now: std::time::SystemTime,
+          +) -> Result<serde_json::Value> {
+          +    match days {
+          +        Some(days) => Ok(ledger.report_days(days, now)?),
+          +        None => Ok(headroom_store::ledger::aggregate(&ledger.read_all())),
+          +    }
+          +}
+          +
+          +fn savings(json_output: bool, days: Option<u8>, reset: bool) -> Result<()> {
+               let ledger = SavingsLedger::open_default();
+               if reset {
+          +        anyhow::ensure!(days.is_none(), "--days is for reports only");
+                   ledger.reset()?;
+                   println!("ledger reset");
+                   return Ok(());
+               }
+          -    let events = ledger.read_all();
+          -    let aggregated = headroom_store::ledger::aggregate(&events);
+          +    let aggregated = savings_report(&ledger, days, std::time::SystemTime::now())?;
+               if json_output {
+                   println!("{}", serde_json::to_string_pretty(&aggregated)?);
+                   return Ok(());
+          @@ -1009,6 +1027,110 @@ mod tests {
+          =ctx=
+               const DEFAULT_ANTHROPIC: &str = "https://api.anthropic.com";
+          =ctx=
+          +    #[test]
+          +    fn savings_days_is_bounded_and_never_combines_with_reset() {
+          +        let parse = |args: &[&str]| {
+          +            Cli::try_parse_from(["headroom", "savings"].into_iter().chain(args.iter().copied()))
+          +        };
+          +        assert!(matches!(
+          +            parse(&["--json"]).unwrap().command,
+          +            Commands::Savings { json: true, days: None, reset: false }
+          +        ));
+          +        assert!(matches!(
+          +            parse(&["--reset"]).unwrap().command,
+          +            Commands::Savings { days: None, reset: true, .. }
+          +        ));
+          +        for value in ["0", "31", "256", "-1", "", "1.5", "x", "--reset"] {
+          +            assert!(parse(&["--days", value]).is_err());
+          +            assert!(parse(&["--reset", "--days", value]).is_err());
+          +        }
+          +        assert!(parse(&["--days"]).is_err());
+          +        assert!(parse(&["--days", "2", "--days", "1"]).is_err());
+          +        assert!(parse(&["--reset", "--days=1"]).is_err());
+          +        assert!(parse(&["--days", "30", "--json", "--reset"]).is_err());
+          +    }
+          +
+          +    #[test]
+          +    fn savings_days_bounds_all_sections_at_one_instant() {
+          +        use headroom_store::ledger::SavingsEvent;
+          +        use std::io::Write;
+          +        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+          +
+          +        // 2026-11-05 12:00:20.123456 UTC. Keep exact inclusive boundaries
+          +        // distinct from a row one microsecond earlier, including offsets.
+          +        let now = UNIX_EPOCH + Duration::from_micros(1_793_880_020_123_456);
+          +        let mut raw = Vec::new();
+          +        for (name, tokens, ts) in [
+          +            ("today", 1, "2026-11-05T10:00:20Z"),
+          +            ("yesterday", 2, "2026-11-04T23:00:20.000+00:00"),
+          +            ("edge", 4, "2026-11-03T21:00:20.123456+09:00"),
+          +            ("older", 8, "2026-11-03T06:30:20.123455-05:30"),
+          +            ("week", 16, "2026-10-29T12:00:20.123456Z"),
+          +            ("month", 32, "2026-10-06T12:00:20.123456Z"),
+          +            ("expired", 64, "2026-10-06T12:00:20.123455Z"),
+          +            ("invalid", 128, "2026-11-05T11:00:20+25:00"),
+          +        ] {
+          +            let mut event = SavingsEvent::new_proxy(name, name, tokens, 0).with_project(name);
+          +            event.ts = ts.to_owned();
+          +            event.cost_usd = tokens as f64;
+          +            writeln!(raw, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+          +        }
+          +        raw.extend_from_slice(b"not JSON\n");
+          +        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+          +        let path =
+          +            std::env::temp_dir().join(format!("headroom-days-{}-{nonce}", std::process::id()));
+          +        let mut file = std::fs::File::create_new(&path).unwrap();
+          +        file.write_all(&raw).unwrap();
+          +        drop(file);
+          +        let ledger = SavingsLedger::open(path.clone());
+          +        let report = |n: &str, at| {
+          +            let cli =
+          +                Cli::try_parse_from(["headroom", "savings", "--days", n, "--json"]).unwrap();
+          +            let Commands::Savings { days: Some(days), json: true, reset: false } = cli.command
+          +            else {
+          +                panic!("unexpected savings arguments");
+          +            };
+          +            savings_report(&ledger, Some(days), at).unwrap()
+          +        };
+          +        for (days, count, sum, week) in [
+          +            ("1", 2_usize, 3_i64, 3),
+          +            ("2", 3, 7, 7),
+          +            ("7", 5, 31, 31),
+          +            ("30", 6, 63, 31),
+          +        ] {
+          +            let result = report(days, now);
+          +            assert_eq!(result["lifetime"]["calls"], count);
+          +            for section in [&result["lifetime"], &result["windows"]["last_30_days"]] {
+          +                assert_eq!(section["tokens_before"], sum);
+          +                assert_eq!(section["tokens_saved"], sum);
+          +                assert_eq!(section["cost_usd"], sum as f64);
+          +            }
+          +            // Native Today is the last 24h (3), not UTC midnight (1).
+          +            assert_eq!(result["windows"]["today"]["tokens_saved"], 3);
+          +            assert_eq!(result["windows"]["last_7_days"]["tokens_saved"], week);
+          +            for group in ["by_model", "by_client", "by_project"] {
+          +                let rows = &result[group];
+          +                let values: Vec<_> = match rows {
+          +                    serde_json::Value::Array(a) => a.iter().collect(),
+          +                    serde_json::Value::Object(o) => o.values().collect(),
+          +                    _ => panic!("unexpected {group} shape"),
+          +                };
+          +                assert_eq!(values.len(), count);
+          +                let total: i64 = values.iter().map(|r| r["tokens_saved"].as_i64().unwrap()).sum();
+          +                assert_eq!(total, sum);
+          +            }
+          +        }
+          +        let empty = report("1", now + Duration::from_secs(172_800));
+          +        assert_eq!(empty["lifetime"]["calls"], 0);
+          +        assert_eq!(empty["by_model"], serde_json::json!([]));
+          +        assert_eq!(empty["by_client"], serde_json::json!([]));
+          +        assert_eq!(empty["by_project"], serde_json::json!({}));
+          +        assert!(ledger.report_days(0, now).is_err());
+          +        assert!(ledger.report_days(31, now).is_err());
+          +        assert_eq!(std::fs::read(&path).unwrap(), raw);
+          +        std::fs::remove_file(path).unwrap();
+          +    }
+          +
+               #[test]
+               fn parses_route_with_default_anthropic_url() {
+                   let route = parse_route_spec("8787=https://api.example.com/provider", DEFAULT_ANTHROPIC)
+          diff --git a/crates/headroom-store/src/ledger.rs b/crates/headroom-store/src/ledger.rs
+          index 4f73d82be604d1c7553011058c32253fe9f6761d..749d54c17be70f2d1285a38c1487302d155dd81d 100644
+          --- a/crates/headroom-store/src/ledger.rs
+          +++ b/crates/headroom-store/src/ledger.rs
+          @@ -21,6 +21,8 @@ pub const MAX_RETENTION_DAYS: i64 = 30;
+           /// Compact the ledger when it exceeds this size (Python compaction threshold).
+           pub const COMPACTION_BYTES: u64 = 1024 * 1024;
+          =ctx=
+          +const DAY_US: i128 = 86_400_000_000;
+          +
+           /// Clamp non-finite floats (NaN / ±Infinity) to 0.0 so a corrupted counter
+           /// can never poison the JSONL ledger or the stats aggregates (#47, #269).
+           pub fn sanitize_finite(v: f64) -> f64 {
+          @@ -273,6 +275,59 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+               era * 146_097 + doe - 719_468
+           }
+          =ctx=
+          +// Explicit lookbacks need UTC instants, not the legacy second-resolution
+          +// parser used for compaction. Accept the ledger writers' ISO dates with
+          +// optional subseconds and Z, ±HH:MM or implicit UTC. Never guess a bad zone.
+          +fn report_timestamp_us(ts: &str) -> Option<i128> {
+          +    let (base, mut tail) = ts.split_at_checked(19)?;
+          +    if !base.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+          +        4 | 7 => b == b'-',
+          +        10 => b == b'T' || b == b' ',
+          +        13 | 16 => b == b':',
+          +        _ => b.is_ascii_digit(),
+          +    }) {
+          +        return None;
+          +    }
+          +    let year = base[..4].parse::<i64>().ok()?;
+          +    let month = base[5..7].parse::<u32>().ok()?;
+          +    let day = base[8..10].parse::<u32>().ok()?;
+          +    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+          +        return None;
+          +    }
+          +    let days = days_from_civil(year, month, day);
+          +    if civil_from_days(days) != (year, month, day)
+          +        || &base[11..13] > "23"
+          +        || &base[14..16] > "59"
+          +        || &base[17..19] > "59"
+          +    {
+          +        return None;
+          +    }
+          +    let mut fraction = 0;
+          +    if let Some(rest) = tail.strip_prefix('.') {
+          +        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+          +        let digits = n.min(6);
+          +        // Match datetime's microsecond precision, truncating extra digits.
+          +        fraction = rest[..digits].parse::<i128>().ok()? * 10_i128.pow((6 - digits) as u32);
+          +        tail = &rest[n..];
+          +    }
+          +    let offset_minutes = match tail.as_bytes() {
+          +        [] | [b'Z'] => 0,
+          +        [b'+' | b'-', h1, h2, b':', m1, m2]
+          +            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
+          +        {
+          +            let h = tail[1..3].parse::<i128>().ok()?;
+          +            let m = tail[4..6].parse::<i128>().ok()?;
+          +            if h > 23 || m > 59 {
+          +                return None;
+          +            }
+          +            let sign = if tail.starts_with('-') { -1 } else { 1 };
+          +            sign * (h * 60 + m)
+          +        }
+          +        _ => return None,
+          +    };
+          +    Some(i128::from(parse_ts_ms(base)?) * 1_000 + fraction - offset_minutes * 60_000_000)
+          +}
+          +
+           /// Append-only JSONL ledger.
+           pub struct SavingsLedger {
+               path: PathBuf,
+          @@ -336,6 +391,27 @@ impl SavingsLedger {
+                       .collect()
+               }
+          =ctx=
+          +    /// Read-only report over an inclusive rolling lookback. Apply one clock
+          +    /// to every bucket and ranking; never trim the underlying ledger. The
+          +    /// native Today bucket remains a rolling 24h, not local midnight.
+          +    pub fn report_days(
+          +        &self,
+          +        days: u8,
+          +        now: std::time::SystemTime,
+          +    ) -> std::io::Result<serde_json::Value> {
+          +        if !(1..=MAX_RETENTION_DAYS).contains(&i64::from(days)) {
+          +            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid lookback"));
+          +        }
+          +        let now_us = now
+          +            .duration_since(std::time::UNIX_EPOCH)
+          +            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid time"))?
+          +            .as_micros() as i128;
+          +        Ok(aggregate_with_age(&self.read_all_raw(), |ts| {
+          +            let age = now_us - report_timestamp_us(ts)?;
+          +            (age <= i128::from(days) * DAY_US).then_some(age)
+          +        }))
+          +    }
+          +
+               fn read_all_raw(&self) -> Vec<SavingsEvent> {
+                   let Ok(content) = std::fs::read_to_string(&self.path) else {
+                       return Vec::new();
+          @@ -451,7 +527,13 @@ pub fn aggregate(events: &[SavingsEvent]) -> serde_json::Value {
+                   .duration_since(std::time::UNIX_EPOCH)
+                   .map(|d| d.as_millis() as i64)
+                   .unwrap_or(0);
+          +    aggregate_with_age(events, |ts| Some(i128::from(now_ms - parse_ts_ms(ts)?) * 1_000))
+          +}
+          =ctx=
+          +fn aggregate_with_age(
+          +    events: &[SavingsEvent],
+          +    age_us: impl Fn(&str) -> Option<i128>,
+          +) -> serde_json::Value {
+               let mut today = SavingsBucket::default();
+               let mut week = SavingsBucket::default();
+               let mut month = SavingsBucket::default();
+          @@ -463,18 +545,17 @@ pub fn aggregate(events: &[SavingsEvent]) -> serde_json::Value {
+               // "Today" uses a rolling 24h window (documented deviation: the Python
+               // ledger aggregates from local midnight).
+               for e in events {
+          -        let Some(ts_ms) = parse_ts_ms(&e.ts) else {
+          +        let Some(age) = age_us(&e.ts) else {
+                       continue;
+                   };
+          -        let age = now_ms - ts_ms;
+                   bucket_add(&mut lifetime, e);
+          -        if age <= 86_400_000 {
+          +        if age <= DAY_US {
+                       bucket_add(&mut today, e);
+                   }
+          -        if age <= 7 * 86_400_000 {
+          +        if age <= 7 * DAY_US {
+                       bucket_add(&mut week, e);
+                   }
+          -        if age <= 30 * 86_400_000 {
+          +        if age <= 30 * DAY_US {
+                       bucket_add(&mut month, e);
+                   }
+                   if let Some(project) = &e.project {
+          @@ -580,6 +661,41 @@ mod tests {
+                   );
+               }
+          =ctx=
+          +    #[test]
+          +    fn explicit_report_dates_respect_offsets_and_reject_malformed_values() {
+          +        for stamp in [
+          +            "2026-11-05T12:00:20.123456Z",
+          +            "2026-11-05 12:00:20.123456",
+          +            "2026-11-05T21:00:20.123456789+09:00",
+          +            "2026-11-05T06:30:20.123456-05:30",
+          +            "2026-11-06T01:00:20.123456+13:00",
+          +        ] {
+          +            assert_eq!(report_timestamp_us(stamp), Some(1_793_880_020_123_456));
+          +        }
+          +        assert!(report_timestamp_us("2024-02-29T13:00:20.1Z").is_some());
+          +        for invalid in [
+          +            "",
+          +            "not a date",
+          +            "2026-02-29T12:00:20Z",
+          +            "2026-04-31T12:00:20Z",
+          +            "0000-01-01T00:00:00Z",
+          +            "2026-00-01T00:00:00Z",
+          +            "2026-11-05T24:00:00Z",
+          +            "2026-11-05T12:60:00Z",
+          +            "2026-11-05T12:00:60Z",
+          +            "2026-11-05T12:00:20.Z",
+          +            "2026-11-05T12:00:20+24:00",
+          +            "2026-11-05T12:00:20-05:60",
+          +            "2026-11-05T12:00:20+01:0x",
+          +            "2026-11-05T12:00:20.1+01",
+          +            "2026-11-05T12:00:20Zx",
+          +            "2026-11-05T12:00:2日",
+          +            "2026-11-05T12:00:20+あ:0",
+          +        ] {
+          +            assert_eq!(report_timestamp_us(invalid), None, "{invalid}");
+          +        }
+          +    }
+          +
+               #[test]
+               fn pricing_fallbacks() {
+                   assert!(input_cost_per_token("claude-sonnet-4-5") > 0.0);
           FN_PATCH
       - name: Owner and exact transport cleanup
         run: |
@@ -5075,17 +4977,14 @@ jobs:
           S,D = T/"phase-a",T/"dense-work"
           R = S/"product"
           PY = P("/usr/bin/python3.12")
-          WORKING = "3a870a2097b92e33d2f07365337c15161bfcb3f2"
-          BASE = "ab80f4d3c40e6b49c1eed3dc2b5598505bba971d"
-          TREE = "967e956bdc4d37e9e2a4b22030fb9cdc4f6cb2e1"
-          PATCH = "82062c7d7382c068adcbf47b3838b2226b9dfe3002b29a13568e5d5b6d267fe0"
+          WORKING = "c0b15c23715ff69fcd598a2a02f370b26b4a86de"
+          BASE = "967e956bdc4d37e9e2a4b22030fb9cdc4f6cb2e1"
+          TREE = "865219713ba5d056924ca3989c35a0ab630ee1eb"
+          PATCH = "a3ff5555f9b6fe37168840233a3f98c676abf104655d4d961cebd4ab47516bcb"
           LOCK = "85fe8ed50e9f6c77f7439e1144a82298ff51e8017c4d3d66d197daf938600251"
           CHANGES = {
-              "adapters/python-compat/README.md":"4d7345e6436ff9c920e394e452086034afba02b8",
-              "adapters/python-compat/headroom_codec.py":"be74190f4d3880adf355836d5a5d4ca287af16f3",
-              "adapters/python-compat/verify_codec.py":"c81a5520dc3be2c0b846da984afe9b0b0b926f5f",
-              "crates/headroom-cli/src/expand_046.rs":"0ec7abd3a56aa00f7bfb95c7fc639538c36f4320",
-              "crates/headroom-cli/src/main.rs":"7cd1c505da9ea19af827309be249b931380b6291",
+              "crates/headroom-cli/src/main.rs":"3b69950b6ff0a01928b7d8e1011db5945e31d7f2",
+              "crates/headroom-store/src/ledger.rs":"749d54c17be70f2d1285a38c1487302d155dd81d",
           }
           CI = {
               "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
@@ -5145,8 +5044,8 @@ jobs:
               git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
                   "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
               need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "66d6458aa713529c7dd0ff32e7d4d060c9e3f817"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"7c4cc47968be0899e09c9b29914c6e859592b80b\n")
+                   "3a870a2097b92e33d2f07365337c15161bfcb3f2"])
+              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"ab80f4d3c40e6b49c1eed3dc2b5598505bba971d\n")
               git("read-tree",WORKING)
               need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
               git("checkout-index","--all")
@@ -5187,8 +5086,7 @@ jobs:
               need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==LOCK)
               need(ci==(CI if base==S/"graph" else {}))
               need(len(seen)==303 and len(proof)==59)
-              expected = ("226bc87f8c65e3f72f0f9c6568631d1a163831021830c2297c71e1c72e2d5bb5" if patched else
-                          "3a08de44048c05cbff19653a201f0f44067852e6e18f53f1a56277b3911557ed")
+              expected = "226bc87f8c65e3f72f0f9c6568631d1a163831021830c2297c71e1c72e2d5bb5"
               need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
               return seen
 
@@ -5219,10 +5117,10 @@ jobs:
               stage = "patch"
               old = source(False)
               lines = encoded.split(b"\n")
-              need(len(encoded)==19920 and lines.count(b"=ctx=")==17 and not lines[-1])
+              need(len(encoded)==14709 and lines.count(b"=ctx=")==8 and not lines[-1])
               data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==19852 and hashlib.sha256(data).hexdigest()==PATCH)
-              patch = S/"codec.patch"
+              need(len(data)==14677 and hashlib.sha256(data).hexdigest()==PATCH)
+              patch = S/"days.patch"
               with patch.open("xb") as f:
                   f.write(data)
               for flags in (["--check"],[]):
@@ -5276,7 +5174,7 @@ jobs:
                   magic = f.read(20)
                   need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
               sha = digest(binary)
-              receipt = ":".join(("fn046",run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,*REVS[rust],str(st.st_size),sha))
+              receipt = ":".join(("sd046",run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,*REVS[rust],str(st.st_size),sha))
               if mode=="measure":
                   need(pin==receipt and pin.rsplit(":",1)[1]==sha)
               else:
@@ -5288,7 +5186,7 @@ jobs:
         run: |
           set -euo pipefail
           : <<'FN_REGRESS'
-          """Require unmodified import defaults and the entire exact 803-name set plus two factoring tests."""
+          """Require unmodified import defaults and the entire exact 805-name set plus three savings tests."""
           import hashlib, os, re, shutil, stat, time
 
           OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
@@ -5322,13 +5220,22 @@ jobs:
                   all_names.extend(names)
                   pos = m.end()
               need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              need(len(all_names)==len(set(all_names))==805)
+              need(len(all_names)==len(set(all_names))==808)
+              cli_added = {"tests::savings_days_is_bounded_and_never_combines_with_reset",
+                           "tests::savings_days_bounds_all_sections_at_one_instant"}
+              store_added = {"ledger::tests::explicit_report_dates_respect_offsets_and_reject_malformed_values"}
+              extras = cli_added|store_added
+              need(extras<=set(all_names))
+              previous = set(all_names)-extras
+              need(len(previous)==805 and names_pin(previous)=="cdf99a9e719c73b4794019eabf15b4dda2a2d13456e612aaeb16763534fcdc29")
+              store, = [g for g in groups if "ledger::tests::iso8601_roundtrip" in g]
+              need(store_added<=store)
               four = EXTRA|FACTOR
               cli, = [g for g in groups if g & four]
-              need(len(cli)==21 and four<=cli and names_pin(cli-four)==CLI)
+              need(len(cli)==23 and (four|cli_added)<=cli and names_pin(cli-four-cli_added)==CLI and not cli&store)
               need(len(FACTOR)==2 and names_pin(FACTOR)=="77b7b24436e9c3035139dfd7328a0f60e569d32567000895ce0cba7f3f18e00c")
               need(len(four)==4 and names_pin(four)=="76dbc1123c4e734164d2a65b39fadf29e85565ef768ae11ce9a5d88059887f46")
-              original = set(all_names)-FACTOR
+              original = previous-FACTOR
               need(len(original)==803 and names_pin(original)==ORIGINAL)
               kept = original-EXTRA
               need(len(kept)==801 and names_pin(kept)==OLD)
@@ -5466,7 +5373,7 @@ jobs:
               roots.both()
               if calibrated:
                   unchanged()
-              return ":".join(("fnreg046",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
+              return ":".join(("sdreg046",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
                                str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode())))
           FN_REGRESS
       - name: Read-only native verification capsule
@@ -5485,10 +5392,8 @@ jobs:
           PRE = "6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f"
           CODE = "07a2b10f16d136f08e4645f03ba150ab0721625a41d4dfd38d6e35e3e0f8c4df"
           HOST = "5c95af2937850890930156df03445d18d9aaefa3c32e73b1797cf2bb7d3f9e6b"
-          RELEASE = "af9f752c802aa9f249aa5be89e10f3f6bccb5623"
-          FIX = "0605811eeb3e36438feb816002300158c1adbb4a723d6d9c7163d25230fc0ba7"
-          PORT = {"headroom_codec.py":"dde9de01a893aa3bd1ff1d78e559fd303da0a70d2e7ac75b8f0663814b626674",
-                  "verify_codec.py":"43e249f7a019f268e5a3e7fd342c32bc7575fc7b1051333195ad677086fd7b30"}
+          FIX = "0fae04d3128dcb7cd595556d6eb933261d751732e33fbe98732d3e6b18b64e33"
+          PROBE = '"""Synthetic CLI comparison only; run inside an isolated offline CI container."""\nimport hashlib\nimport json\nimport os\nfrom datetime import datetime, timedelta, timezone\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport tempfile\nimport time\n\nUTC = timezone.utc\n\ndef need(ok):\n    if not ok:\n        raise AssertionError("savings fixture mismatch")\n\ndef event(name, saved, stamp):\n    return dict(v=2, ts=stamp, before=saved, after=0, saved=saved, cost_usd=float(saved),\n                model=name, client=name, source="proxy", pid=1, project=name)\n\ndef write(path, events):\n    path.write_bytes(b"".join((json.dumps(e) + "\\n").encode() for e in events) + b"not JSON\\n")\n\ndef check(data, count, total, week, today, *, native):\n    for k in (data["lifetime"], data["windows"]["last_30_days"]):\n        need((k["calls"], k["tokens_before"], k["tokens_saved"], k["cost_usd"]) ==\n             (count, total, total, float(total)))\n    need(data["windows"]["last_7_days"]["tokens_saved"] == week)\n    if today is not None:\n        need(data["windows"]["today"]["tokens_saved"] == today)\n    for dimension in ("model", "client"):\n        rows = data["by_" + dimension]\n        need(len(rows) == count and len(set(r[dimension] for r in rows)) == count)\n        need(all(r["calls"] == 1 for r in rows))\n        need([r["tokens_saved"] for r in rows] == [1 << i for i in reversed(range(count))])\n        need(sum(r["cost_usd"] for r in rows) == total)\n    if native:\n        projects = data["by_project"]\n        need(len(projects) == count and sum(r["tokens_saved"] for r in projects.values()) == total)\n    else:\n        need("routing" not in data)\n\ndef check_command(path, prefix, native):\n    def run(args, status=0):\n        before = path.read_bytes()\n        st = path.lstat()\n        need(path.resolve(strict=True)==path and path.is_file() and st.st_nlink==1)\n        p = subprocess.run([*prefix, "savings", *args], cwd=path.parent, stdin=subprocess.DEVNULL,\n                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25, check=False)\n        need(p.returncode == status and path.read_bytes() == before)\n        after = path.lstat()\n        need(os.path.samestat(st,after) and st.st_mtime_ns==after.st_mtime_ns and st.st_ctime_ns==after.st_ctime_ns)\n        need(len(p.stdout) <= 65536 and len(p.stderr) <= 65536)\n        if status != 0:\n            need(b"--days" in p.stderr)\n        return p.stdout.decode("utf-8")\n    def report(*args):\n        return json.loads(run([*args, "--json"]))\n    start = datetime.now(UTC)\n    def rows(zones):\n        values = []\n        for i, age in enumerate([2, 23, 25, 49, 167, 169, 719, 721]):\n            instant = start - timedelta(hours=age)\n            if zones and i in (1, 2):\n                zone = timezone(timedelta(minutes=-330 if i == 1 else 540))\n                instant = instant.astimezone(zone)\n            values.append(event("fixture_" + str(i), 1 << i, instant.isoformat()))\n        return values\n    write(path, rows(False))\n    default = report()\n    check(default, 7, 127, 31, 3 if native else None, native=native)\n    if native:\n        need(default == report("--days=30"))\n    write(path, rows(True))\n    observed = []\n    for days, count, total, week in [(1, 2, 3, 3), (2, 3, 7, 7), (7, 5, 31, 31), (30, 7, 127, 31)]:\n        data = report("--days", str(days))\n        check(data, count, total, week, 3 if native else None, native=native)\n        observed.append(data["lifetime"]["tokens_saved"])\n    rendered = run(["--days=2"])\n    for i in range(8):\n        need((("fixture_" + str(i)) in rendered) == (i <= 2))\n    if native:\n        need("saved 7 / 7 tokens" in rendered and "saved 3 / 3 tokens" in rendered)\n    write(path, rows(True)[3:])\n    empty = report("--days=1")\n    check(empty, 0, 0, 0, 0, native=native)\n    observed.append(empty["lifetime"]["tokens_saved"])\n    invalid = 0\n    for value in ["0", "31", "1.5", "abc"]:\n        run(["--days", value], status=2)\n        invalid += 1\n    conflicts = 0\n    for args in (["--reset","--days=2"],["--days","1","--reset"]):\n        need(not run(args,status=2))\n        conflicts += 1\n    need(abs((datetime.now(UTC) - start).total_seconds()) < 900)\n    return {"cli_totals":observed, "default_total":default["lifetime"]["tokens_saved"],\n            "text":bool(rendered), "bad_args":invalid, "conflicts":conflicts}\n\ndef main():\n    need(__debug__ and sys.flags.isolated and sys.flags.dont_write_bytecode)\n    need(sys.flags.no_site and len(sys.argv)==3 and sys.argv[1]=="/usr/bin/headroom")\n    binary = Path(sys.argv[1])\n    need(binary.is_file() and binary.resolve(strict=True)==binary)\n    with binary.open("rb") as f:\n        need(hashlib.file_digest(f,"sha256").hexdigest()==sys.argv[2])\n    with tempfile.TemporaryDirectory(prefix="savings-") as root:\n        path = Path(root) / "savings_events.jsonl"\n        os.environ.clear()\n        os.environ.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", TZ="UTC", HOME=root,\n                          HEADROOM_WORKSPACE_DIR=root, HEADROOM_SAVINGS_EVENTS_PATH=str(path),\n                          HEADROOM_PORT="1", HEADROOM_UPDATE_CHECK="off", HEADROOM_OFFLINE="1",\n                          NO_PROXY="*", DO_NOT_TRACK="1", HF_HUB_OFFLINE="1")\n        time.tzset()\n        result = check_command(path,[str(binary)],True)\n        need(list(Path(root).iterdir())==[path])\n        print(json.dumps({"mode":"native", **result}, separators=(",", ":"), sort_keys=True))\n\nif __name__ == "__main__":\n    main()\n'
           stage = "identity"
 
           def need(ok):
@@ -5516,16 +5421,12 @@ jobs:
               return img
 
           def fixture(b):
-              url = ("https://raw.githubusercontent.com/headroomlabs-ai/headroom/"+RELEASE+
-                     "/tests/parity/fixtures/compaction_codec/cases.json")
-              path = S/"cases.json"
-              need(not os.path.lexists(path))
-              out = b.invoke("/usr/bin/curl","--disable","--noproxy","*","--proto","=https","--max-redirs","0",
-                             "--connect-timeout","8","--max-time","27","--fail","--silent","--max-filesize","498468",
-                             "--write-out","%{http_code}","--output",path,url,collect=True,timeout=30)
-              need(out==b"200" and path.resolve(strict=True)==path and path.is_file() and path.stat().st_size==498468)
-              raw = path.read_bytes()
-              need(sha(raw)==FIX and b.gitobj(b"blob",raw).hex()=="16db5d9690417b6f3a4cfbc2b4583de7123a127a")
+              path = S/"verify_days.py"
+              need(not os.path.lexists(path) and sha(PROBE.encode("ascii"))==FIX)
+              with path.open("xb") as f:
+                  f.write(PROBE.encode("ascii"))
+              path.chmod(0o444)
+              need(path.resolve(strict=True)==path and path.is_file() and b.digest(path)==FIX)
               return path
 
           def capsule(b,img,pin,fixtures):
@@ -5558,12 +5459,10 @@ jobs:
               need(len(scripts)>100 and extensions)
               for key in sorted(scripts|extensions|{py,loader}):
                   apt(key)
-              fixed = {exe,"/codec/cases.json",*("/codec/"+n for n in PORT)}
-              need(len(fixed)==4 and not files.keys()&fixed)
+              fixed = {exe,"/probe/verify_days.py"}
+              need(len(fixed)==2 and not files.keys()&fixed)
               take(exe,b.R/"target/debug/headroom",0o555,pin)
-              take("/codec/cases.json",fixtures,0o444,FIX)
-              for leaf,h in PORT.items():
-                  take("/codec/"+leaf,b.R/"adapters/python-compat"/leaf,0o444,h)
+              take("/probe/verify_days.py",fixtures,0o444,FIX)
               pending = list(sorted(extensions|{py,exe,loader}))
               seen = set()
               while pending:
@@ -5590,7 +5489,7 @@ jobs:
                   need(key not in seen)
                   seen.add(key)
               plan = scripts|fixed|seen
-              need(files.keys()==plan and len(plan)==len(scripts)+len(seen)+3 and len(files)<=664)
+              need(files.keys()==plan and len(plan)==len(scripts)+len(seen)+1 and len(files)<=664)
               stage = "archive"
               inventory = [[key,files[key][1],files[key][2]] for key in sorted(files)]
               seal = sha(img.encode(inventory))
@@ -5598,7 +5497,7 @@ jobs:
               need(not dirs.intersection(files) and "/lib" not in dirs|files.keys())
               total = sum(p.stat().st_size for p,_,_ in files.values())
               need(total<=480*1024**2 and shutil.disk_usage(S).free>=3*G)
-              tar = S/"codec.tar"
+              tar = S/"days.tar"
               with tarfile.open(tar,"x",format=tarfile.GNU_FORMAT) as archive:
                   for key in sorted(dirs|files.keys()|{"/lib"}):
                       t = tarfile.TarInfo(key[1:])
@@ -5623,7 +5522,7 @@ jobs:
               need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
               need(S==b.S and P.cwd()==b.W and S.resolve(strict=True)==S)
               fields = receipt.split(":")
-              need(fields[:-2]==["fn046",run_id,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS["1.100.1"]])
+              need(fields[:-2]==["sd046",run_id,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS["1.100.1"]])
               pin = fields[-1]
               binary = b.R/"target/debug/headroom"
               need(re.fullmatch("[a-f0-9]{64}",pin) and b.digest(binary)==pin and str(binary.stat().st_size)==fields[-2])
@@ -5638,8 +5537,7 @@ jobs:
               stage = "import"
               image = transport.import_tar(archive)
               stage = "create"
-              argv = ["/usr/bin/python3.12","-IBS","/codec/verify_codec.py","/codec/cases.json",
-                      "--candidate","/usr/bin/headroom","--sha256",pin,"--factor"]
+              argv = ["/usr/bin/python3.12","-IBS","/probe/verify_days.py","/usr/bin/headroom",pin]
               variables = ["PATH=/usr/bin","HOME=/tmp","LANG=C.UTF-8",
                            "HEADROOM_OFFLINE=1","HF_HUB_OFFLINE=1","AWS_EC2_METADATA_DISABLED=true"]
               opts = "rw,noexec,nodev,nosuid,size=33554432,mode=1777"
@@ -5664,15 +5562,14 @@ jobs:
                   need(len(got)==30 and runtime.encode(got[:22])==runtime.encode(expected))
                   need(sorted(got[22])==sorted(variables) and all(v in (None,[]) for v in got[23:]))
               stage = "transport"
-              expected = ("factor d6d02a79ba2a4f98400214f4f36d247452abb6100987ae2911fb52a68087a873 cases=16 changed=07a8 valid=9fff\n"
-                          f"native {FIX} cases=193 arrays=109 null=84 exact=43\n")
+              expected = '{"bad_args":4,"cli_totals":[3,7,31,127,0],"conflicts":2,"default_total":127,"mode":"native","text":true}\n'
               transport.start(secure,expected.encode("ascii"))
               stage = "post"
               b.source(built=True)
               b.checked(commit)
               b.roots.both()
               need(b.digest(binary)==pin and b.digest(cases)==FIX)
-              return " ".join(("FN046/1",expected.rstrip("\n").replace("\n"," "),"trial",commit,
+              return " ".join(("SD046/1","native",sha(expected.encode("ascii")),"probe",FIX,"trial",commit,
                                "working",b.WORKING,"scratch",b.TREE,"patch",b.PATCH,
                                "cli",pin,"inventory",seal,"image",image))
           FN_MEASURE
@@ -5698,11 +5595,11 @@ jobs:
           role = "calibrate"
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH":"ec8e269d80cfb00dc0842ff493ca9bb29f6709e2289fc6b0294290094867e92c",
+              "FN_PATCH":"fe8b4998a134bab66b74c98d456ba9f3fb187f45dea62791c3601f871198b6b5",
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
-              "FN_BUILD":"3c2a2b9430ca5f6b2415d1e9ad4b3d60ceaf957e05c9b2711f8415897acb9d35",
-              "FN_REGRESS":"212f194576d27ba6df580425d8a58325c41540a54b84404bb2dc6a4f0d8cc60d",
-              "FN_MEASURE":"a42ef516b457cb2b45f402b39f1461a7cd6664be1c60a4094ba20104ff1bf0a2",
+              "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
+              "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
+              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
           }
           stage = "preflight"
           driver = owner = None
@@ -5742,7 +5639,7 @@ jobs:
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
               need((role in ("calibrate","previous") and not previous and transport is None) or
                    (role=="measure" and transport is not None and 300<len(previous)<1024 and
-                    re.fullmatch(r"fn046:[a-f0-9:]+",previous)))
+                    re.fullmatch(r"sd046:[a-f0-9:]+",previous)))
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
@@ -5751,16 +5648,16 @@ jobs:
               if role=="previous":
                   need(not receipt)
               else:
-                  need(300<len(receipt)<1024 and re.fullmatch(r"fn046:[a-f0-9:]+",receipt))
+                  need(300<len(receipt)<1024 and re.fullmatch(r"sd046:[a-f0-9:]+",receipt))
               if role=="measure":
                   need(previous==receipt)
                   driver = module("FN_MEASURE",data["FN_MEASURE"])
                   report = driver.measure(build,transport,commit,runid,previous)
-                  need(len(report)<1024 and re.fullmatch(r"FN046/1 [a-z0-9:= ]+",report))
+                  need(len(report)<1024 and re.fullmatch(r"SD046/1 [a-z0-9:= ]+",report))
                   return report
               driver = module("FN_REGRESS",data["FN_REGRESS"])
               suite = driver.regress(build,roots,commit,runid,receipt,end)
-              need(len(suite)<1024 and re.fullmatch(r"fnreg046:[0-9a-f:.]+",suite))
+              need(len(suite)<1024 and re.fullmatch(r"sdreg046:[0-9a-f:.]+",suite))
               return (receipt+" " if receipt else "")+suite
 
           try:
@@ -5782,16 +5679,16 @@ jobs:
                                "snapshot","imports","workspace","names"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("FN046 stop:"+label+":"+kind)
+              print("SD046 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^FN046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^SD046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'FN046 guard failed'
+              echo 'SD046 guard failed'
             fi
             exit 2
           fi
@@ -5799,15 +5696,15 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^fn046:[a-f0-9:]+\ fnreg046:[a-f0-9:.]+$ ]] || exit 2
+          [[ "$report" =~ ^sd046:[a-f0-9:]+\ sdreg046:[a-f0-9:.]+$ ]] || exit 2
           printf '%s\n' "$report"
           printf 'receipt=%s\n' "${report%% *}" >> "$GITHUB_OUTPUT"
 
-  fn046_c:
-    name: FN046 C / 1.89.0 and 805 workspace tests
+  sd046_c:
+    name: SD046 C / 1.89.0 and 808 workspace tests
     if: >-
-      github.event.before == 'adf8949c95119c3e9f55b1f45a2fe35725b303f9' &&
-      github.event.head_commit.message == 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
+      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -5852,22 +5749,22 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=adf8949c95119c3e9f55b1f45a2fe35725b303f9
+          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 8e72da5e886c8b1cfde083297b375217539f1d3e
+          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 48199e103fd3a9b0e0b959565426941fabe12faf
+          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 9cb91a84eacb3c084f0b81a112f50978057f27f9cf189f15292360efb3235436
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
-      - name: Check the prior compiler with all 805 names and both imports
+      - name: Check the prior compiler with all 808 names and both imports
         timeout-minutes: 34
         run: |
           set -euo pipefail
@@ -5888,11 +5785,11 @@ jobs:
           role = "previous"
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH":"ec8e269d80cfb00dc0842ff493ca9bb29f6709e2289fc6b0294290094867e92c",
+              "FN_PATCH":"fe8b4998a134bab66b74c98d456ba9f3fb187f45dea62791c3601f871198b6b5",
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
-              "FN_BUILD":"3c2a2b9430ca5f6b2415d1e9ad4b3d60ceaf957e05c9b2711f8415897acb9d35",
-              "FN_REGRESS":"212f194576d27ba6df580425d8a58325c41540a54b84404bb2dc6a4f0d8cc60d",
-              "FN_MEASURE":"a42ef516b457cb2b45f402b39f1461a7cd6664be1c60a4094ba20104ff1bf0a2",
+              "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
+              "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
+              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
           }
           stage = "preflight"
           driver = owner = None
@@ -5932,7 +5829,7 @@ jobs:
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
               need((role in ("calibrate","previous") and not previous and transport is None) or
                    (role=="measure" and transport is not None and 300<len(previous)<1024 and
-                    re.fullmatch(r"fn046:[a-f0-9:]+",previous)))
+                    re.fullmatch(r"sd046:[a-f0-9:]+",previous)))
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
@@ -5941,16 +5838,16 @@ jobs:
               if role=="previous":
                   need(not receipt)
               else:
-                  need(300<len(receipt)<1024 and re.fullmatch(r"fn046:[a-f0-9:]+",receipt))
+                  need(300<len(receipt)<1024 and re.fullmatch(r"sd046:[a-f0-9:]+",receipt))
               if role=="measure":
                   need(previous==receipt)
                   driver = module("FN_MEASURE",data["FN_MEASURE"])
                   report = driver.measure(build,transport,commit,runid,previous)
-                  need(len(report)<1024 and re.fullmatch(r"FN046/1 [a-z0-9:= ]+",report))
+                  need(len(report)<1024 and re.fullmatch(r"SD046/1 [a-z0-9:= ]+",report))
                   return report
               driver = module("FN_REGRESS",data["FN_REGRESS"])
               suite = driver.regress(build,roots,commit,runid,receipt,end)
-              need(len(suite)<1024 and re.fullmatch(r"fnreg046:[0-9a-f:.]+",suite))
+              need(len(suite)<1024 and re.fullmatch(r"sdreg046:[0-9a-f:.]+",suite))
               return (receipt+" " if receipt else "")+suite
 
           try:
@@ -5972,16 +5869,16 @@ jobs:
                                "snapshot","imports","workspace","names"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("FN046 stop:"+label+":"+kind)
+              print("SD046 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^FN046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^SD046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'FN046 guard failed'
+              echo 'SD046 guard failed'
             fi
             exit 2
           fi
@@ -5989,15 +5886,15 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^fnreg046:[a-f0-9:.]+$ ]] || exit 2
+          [[ "$report" =~ ^sdreg046:[a-f0-9:.]+$ ]] || exit 2
           printf '%s\n' "$report"
 
-  fn046_b:
-    name: FN046 B / independent CLI and offline native 193 + 16
-    needs: fn046_a
+  sd046_b:
+    name: SD046 B / independent CLI and offline savings CLI
+    needs: sd046_a
     if: >-
-      github.event.before == 'adf8949c95119c3e9f55b1f45a2fe35725b303f9' &&
-      github.event.head_commit.message == 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
+      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -6005,7 +5902,7 @@ jobs:
         github.event.forced == false && github.run_attempt == '1' &&
         github.repository == 'sahenjp/headroom' && github.actor == 'sahenjp' &&
         github.ref == 'refs/heads/uhen/headroom-compat-ci' }}
-      REFERENCE_RECEIPT: ${{ needs.fn046_a.outputs.receipt }}
+      REFERENCE_RECEIPT: ${{ needs.sd046_a.outputs.receipt }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -6032,7 +5929,7 @@ jobs:
         with:
           persist-credentials: false
           set-safe-directory: false
-          fetch-depth: 4
+          fetch-depth: 5
           ref: ${{ github.sha }}
       - name: Require exactly one workflow-only child; preserve the public product
         run: |
@@ -6043,24 +5940,29 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=adf8949c95119c3e9f55b1f45a2fe35725b303f9
+          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = 8e72da5e886c8b1cfde083297b375217539f1d3e
+          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: test codec factor 967e956b ab80f4d3 adf8949c 82062c7d'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 48199e103fd3a9b0e0b959565426941fabe12faf
+          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 9cb91a84eacb3c084f0b81a112f50978057f27f9cf189f15292360efb3235436
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
           br=cfd66186a5a507bdcf4eece12630b4f535e37515
           bc=38fb3874c3e0baad422fd10401561a0c06bcc87d
-          test "$(git show -s --format=%P "$parent")" = "$br"
+          prev=adf8949c95119c3e9f55b1f45a2fe35725b303f9
+          test "$(git show -s --format=%P "$parent")" = "$prev"
+          test "$(git rev-parse "$prev^{tree}")" = 48199e103fd3a9b0e0b959565426941fabe12faf
+          test "$(git rev-parse "$prev:$workflow")" = 8e72da5e886c8b1cfde083297b375217539f1d3e
+          test "$(git show "$prev:$workflow" | sha256sum | cut -d' ' -f1)" = 9cb91a84eacb3c084f0b81a112f50978057f27f9cf189f15292360efb3235436
+          test "$(git show -s --format=%P "$prev")" = "$br"
           test "$(git show -s --format=%P "$br")" = "$bc"
           test "$(git rev-parse "$br^{tree}")" = 99e6b36aa33dfdeaaf0183ce4796f6ffe57c66ca
           test "$(git rev-parse "$br:$workflow")" = 52ed8d0489268a3dd2c22caef9f27a7af727fc0d
@@ -6068,7 +5970,7 @@ jobs:
           test "$(git rev-parse "$bc^{tree}")" = 346cb9052480e49cb82123e7458475dfce6543a3
           test "$(git rev-parse "$bc:$workflow")" = 148a317b88651df83eb743fa2ec2adcf5fa333dc
           test "$(git show "$bc:$workflow" | sha256sum | cut -d' ' -f1)" = 6ffbc536c7b8e660efef556d02cb8cc219bb6c5f50bafba236f2f9f6878b859f
-      - name: Rebuild independently and require both exact native reports
+      - name: Rebuild independently and require the exact savings report
         timeout-minutes: 44
         run: |
           set -euo pipefail
@@ -6089,11 +5991,11 @@ jobs:
           role = "measure"
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH":"ec8e269d80cfb00dc0842ff493ca9bb29f6709e2289fc6b0294290094867e92c",
+              "FN_PATCH":"fe8b4998a134bab66b74c98d456ba9f3fb187f45dea62791c3601f871198b6b5",
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
-              "FN_BUILD":"3c2a2b9430ca5f6b2415d1e9ad4b3d60ceaf957e05c9b2711f8415897acb9d35",
-              "FN_REGRESS":"212f194576d27ba6df580425d8a58325c41540a54b84404bb2dc6a4f0d8cc60d",
-              "FN_MEASURE":"a42ef516b457cb2b45f402b39f1461a7cd6664be1c60a4094ba20104ff1bf0a2",
+              "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
+              "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
+              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
           }
           stage = "preflight"
           driver = owner = None
@@ -6133,7 +6035,7 @@ jobs:
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
               need((role in ("calibrate","previous") and not previous and transport is None) or
                    (role=="measure" and transport is not None and 300<len(previous)<1024 and
-                    re.fullmatch(r"fn046:[a-f0-9:]+",previous)))
+                    re.fullmatch(r"sd046:[a-f0-9:]+",previous)))
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
@@ -6142,16 +6044,16 @@ jobs:
               if role=="previous":
                   need(not receipt)
               else:
-                  need(300<len(receipt)<1024 and re.fullmatch(r"fn046:[a-f0-9:]+",receipt))
+                  need(300<len(receipt)<1024 and re.fullmatch(r"sd046:[a-f0-9:]+",receipt))
               if role=="measure":
                   need(previous==receipt)
                   driver = module("FN_MEASURE",data["FN_MEASURE"])
                   report = driver.measure(build,transport,commit,runid,previous)
-                  need(len(report)<1024 and re.fullmatch(r"FN046/1 [a-z0-9:= ]+",report))
+                  need(len(report)<1024 and re.fullmatch(r"SD046/1 [a-z0-9:= ]+",report))
                   return report
               driver = module("FN_REGRESS",data["FN_REGRESS"])
               suite = driver.regress(build,roots,commit,runid,receipt,end)
-              need(len(suite)<1024 and re.fullmatch(r"fnreg046:[0-9a-f:.]+",suite))
+              need(len(suite)<1024 and re.fullmatch(r"sdreg046:[0-9a-f:.]+",suite))
               return (receipt+" " if receipt else "")+suite
 
           try:
@@ -6173,16 +6075,16 @@ jobs:
                                "snapshot","imports","workspace","names"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("FN046 stop:"+label+":"+kind)
+              print("SD046 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^FN046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^SD046\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'FN046 guard failed'
+              echo 'SD046 guard failed'
             fi
             exit 2
           fi
@@ -6190,7 +6092,7 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          [[ "$report" =~ ^FN046/1\ [a-z0-9:=\ ]+$ ]] || exit 2
+          [[ "$report" =~ ^SD046/1\ [a-z0-9:=\ ]+$ ]] || exit 2
           printf '%s\n' "$report"
 
   factor046:
