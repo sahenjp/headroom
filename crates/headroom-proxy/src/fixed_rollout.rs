@@ -123,7 +123,9 @@ impl Rollout {
         Self {
             channel: RolloutChannel::Stable,
             requested: RolloutFeatures {
-                responses: requested || enabled,
+                // Library callers may inherit the stable default without
+                // explicitly requesting streaming. Preserve that distinction.
+                responses: requested,
                 ..Default::default()
             },
             disabled: RolloutFeatures {
@@ -159,6 +161,8 @@ impl Rollout {
         {
             let (enabled, decision) = if disabled {
                 (false, "disabled")
+            } else if !requested && feature["default_enabled_in"] == "stable" {
+                (true, "default")
             } else if !requested {
                 (false, "not_requested")
             } else if available {
@@ -255,6 +259,32 @@ mod tests {
             }
             assert_eq!(policy["features"][2]["requested"], requested);
             assert_eq!(policy["features"][2]["enabled"], enabled);
+        }
+    }
+
+    #[test]
+    fn library_default_keeps_the_stream_on_without_inventing_a_request() {
+        for (requested, enabled, decision) in [
+            (false, true, "default"),
+            (true, true, "explicit"),
+            (false, false, "disabled"),
+            (true, false, "disabled"),
+        ] {
+            let rollout = Rollout::for_streaming(requested, enabled);
+            let snapshot = rollout.snapshot();
+            let feature = &snapshot["features"][2];
+            assert_eq!(feature["requested"], requested);
+            assert_eq!(feature["disabled"], !enabled);
+            assert_eq!(feature["enabled"], rollout.responses_enabled());
+            assert_eq!(rollout.responses_enabled(), enabled);
+            assert_eq!(feature["decision"], decision);
+            if !requested && enabled {
+                // Stable v0.46 registry with no requests or vetoes.
+                assert_eq!(
+                    snapshot["snapshot_digest"],
+                    "sha256:96a0f640534ee4b1e19cc537db711ed27cede4464a9764f91c0fcf5105ea9345"
+                );
+            }
         }
     }
 

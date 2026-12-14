@@ -173,10 +173,13 @@ cost/decision vectors byte for byte. It never prints header values.
 
 ### Dedicated Vertex caller profile
 
-For Anthropic on Vertex, `--vertex-caller-project PROJECT` and
-`--vertex-region REGION` together restrict **one** listener to the
-corresponding `https://REGION-aiplatform.googleapis.com` origin. Do not
-reuse this listener for generic forwarding. It accepts only JSON POSTs to
+For Anthropic on Vertex, `--vertex-caller-project PROJECT` requires an
+explicit location. Use `--vertex-region REGION` or set
+`HEADROOM_PROXY_VERTEX_REGION`. A flag takes precedence, and the environment
+variable alone does not activate Vertex. The selected project and region restrict
+**one** listener to the corresponding `https://REGION-aiplatform.googleapis.com`
+origin. Do not reuse this listener for generic forwarding. It accepts only
+JSON POSTs to
 `/v1beta1/projects/PROJECT/locations/REGION/publishers/anthropic/models/MODEL:rawPredict`
 and `:streamRawPredict`, optionally `alt=json` or `alt=sse` respectively.
 Use a plain Claude identifier, optionally suffixed with `@YYYYMMDD`.
@@ -392,6 +395,17 @@ generation request. A separate, **non-default** array profile requires
 `HEADROOM_GEMINI_BATCH_USER_ARRAYS=1`. Each additional request may be
 billable. The limit is one per eligible row unless the operator sets
 `HEADROOM_GEMINI_BATCH_MAX_ROUNDS=2` or `3`.
+
+For **formatting only**, set `HEADROOM_GEMINI_BATCH_WIRE_046=format`.
+This separate profile fills an omitted user role, joins plain text parts
+with LF and normalizes a textual `systemInstruction` to one part without a
+role. Joining parts can change the prompt. It accepts a bare
+`batch.input_config.requests.requests` envelope of up to 32 uniquely
+keyed rows, each with a single user turn. Unsupported rows leave the
+whole body unchanged, as do file inputs, lossless and frozen-prefix mode.
+This profile never starts a continuation, even with the two switches
+above. It adds no tools, compression or retrieval storage. It does not
+change the default or reproduce unsolicited upstream generation.
 
 With those two switches and `HEADROOM_GEMINI_BATCH_WIRE_046` unset, a
 supported single-part user-array batch now uses the release's 12-hex

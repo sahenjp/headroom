@@ -837,3 +837,124 @@ async fn release_threshold_updates_only_the_sample_and_reuses_one_replay() {
     );
     server.abort();
 }
+
+// af9f752c handlers/gemini.py text round trip, then handlers/batch.py
+// request + metadata, compact UTF-8. Check bytes, not unordered JSON.
+const FORMAT_IN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"parts":[{"text":"棚卸"},{"text":"B."}]}],"tools":[],"systemInstruction":{"role":"system","parts":[{"text":"A."},{"text":"B."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
+const FORMAT_GOLDEN: &str = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"role":"user","parts":[{"text":"棚卸\nB."}]}],"tools":[],"systemInstruction":{"parts":[{"text":"A.\nB."}]}},"metadata":{"key":"fixture"}}]}}}}"#;
+
+async fn format_pair(app: &Proxy, provider: &Provider, wire: &str, input: &str, expected: &str) {
+    assert_eq!(app.create(input).await, ACCEPTED);
+    assert_eq!(start_poll(app).await.unwrap(), wire);
+    let calls = take(provider);
+    assert_eq!(calls.len(), 2, "only the caller's create and poll");
+    assert_eq!(calls[0].method, Method::POST);
+    assert_eq!(
+        calls[0].uri,
+        "/operator/v1beta/models/gemini-2.5-flash:batchGenerateContent"
+    );
+    assert!(calls[0].data.as_ref() == expected.as_bytes());
+    assert_eq!(calls[1].method, Method::GET);
+    assert_eq!(calls[1].uri, "/operator/v1beta/batches/run-1");
+    assert!(calls[1].data.is_empty());
+}
+
+#[tokio::test]
+async fn format_only_matches_pinned_inline_bytes_without_retrieval_or_savings() {
+    let _settings = SETTINGS.lock().await;
+    let (row, text, compact) = fixture();
+    // Even a completed poll naming the right compact content must not start a turn.
+    let wire = status(&ccr_hash12(&compact)).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "3");
+    std::env::set_var(WIRE, "format");
+    std::env::set_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1");
+    let app = Proxy::start(false, false, None).await;
+    std::env::remove_var(WIRE);
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_USER_ARRAYS");
+    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
+
+    let mut omitted = row.clone();
+    omitted["request"]["contents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("role");
+    let mut multipart = row.clone();
+    let parts: Vec<_> = text.lines().map(|line| json!({"text":line})).collect();
+    multipart["request"]["contents"][0]["parts"] = Value::Array(parts);
+    let mut system = row.clone();
+    system["request"]["systemInstruction"] =
+        json!({"role":"system","parts":[{"text":"A."},{"text":"B."}]});
+    let mut target = json!({"request":row["request"],"metadata":row["metadata"]});
+    let expected = create(json!([target]));
+    for input in [omitted, multipart] {
+        format_pair(&app, &provider, &wire, &create(json!([input])), &expected).await;
+    }
+    target["request"]["systemInstruction"] = json!({"parts":[{"text":"A.\nB."}]});
+    format_pair(
+        &app,
+        &provider,
+        &wire,
+        &create(json!([system])),
+        &create(json!([target])),
+    )
+    .await;
+    assert_eq!(
+        app.state
+            .requests_compressed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let store = app.state.store.as_ref().unwrap();
+    assert!(store.retrieve(&ccr_hash(&text)).is_none());
+    assert!(store.retrieve(&ccr_hash12(&compact)).is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless() {
+    let _settings = SETTINGS.lock().await;
+    let wire = status("0123456789ab").to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    std::env::remove_var("HEADROOM_GEMINI_BATCH_CONTINUATION");
+    let ordinary = Proxy::start(false, false, None).await;
+    std::env::set_var(WIRE, "format");
+    let lossless = Proxy::start(false, true, None).await;
+    let app = Proxy::start(true, false, None).await;
+    std::env::remove_var(WIRE);
+    for untouched in [ordinary, lossless] {
+        format_pair(&untouched, &provider, &wire, FORMAT_IN, FORMAT_IN).await;
+    }
+    format_pair(&app, &provider, &wire, FORMAT_IN, FORMAT_GOLDEN).await;
+    let body: Value = serde_json::from_str(FORMAT_IN).unwrap();
+    let first = &body["batch"]["input_config"]["requests"]["requests"][0];
+    let opaque = json!({"metadata":{"key":"second"},"request":{
+        "contents":[{"parts":[{"text":"Keep.","thoughtSignature":"opaque"}]}]
+    }});
+    for original in [
+        create(json!([first, opaque])),
+        create(json!([first, first])),
+        FORMAT_IN.replace("input_config", "inputConfig"),
+        FORMAT_IN.replace("棚卸", "<<ccr:abcdef123456>>"),
+        FORMAT_IN.replace("棚卸", "  ").replace("B.", "  "),
+        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_owned(),
+    ] {
+        format_pair(&app, &provider, &wire, &original, &original).await;
+    }
+    for (header, value) in [("x-headroom-bypass", "1"), ("x-headroom-mode", "passthrough")] {
+        let response = app
+            .request(Method::POST, CREATE)
+            .header("x-goog-api-key", KEY)
+            .header(header, value)
+            .body(FORMAT_IN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), ACCEPTED);
+        let calls = take(&provider);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].data, FORMAT_IN.as_bytes());
+    }
+    server.abort();
+}

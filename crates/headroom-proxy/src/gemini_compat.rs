@@ -478,6 +478,7 @@ struct Preparation {
     model: Option<String>,
     daily: bool,
     replacement: Option<(Bytes, CompressionSummary)>,
+    formatted: Option<Bytes>,
     batch: Option<batch_runtime::Transaction>,
     inline_batch: bool,
 }
@@ -534,7 +535,7 @@ async fn prepare(
     headers: &HeaderMap,
     body: &Bytes,
     candidate: Option<batch_runtime::Candidate>,
-    strict_batch: bool,
+    fallback: batch_runtime::Fallback,
 ) -> Result<Preparation, PrepareError> {
     let cloud = route.provider == Provider::CloudCode;
     if route.op == Operation::Passthrough {
@@ -610,15 +611,21 @@ async fn prepare(
         let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
         // Rejected opt-in wire fixtures must remain byte-identical, even
         // when they would otherwise qualify for ordinary lossless rewriting.
-        let replacement = if skip || strict_batch {
-            None
-        } else {
+        let replacement = if !skip && fallback == batch_runtime::Fallback::Optimize {
             optimize(&state, &mut value, &model, op, cloud, body.len())
+        } else {
+            None
+        };
+        let formatted = if !skip && inline_batch && fallback == batch_runtime::Fallback::Format {
+            batch_runtime::format_inline(value, body.len())
+        } else {
+            None
         };
         Ok(Preparation {
             model: Some(model),
             daily,
             replacement,
+            formatted,
             batch: None,
             inline_batch,
         })
@@ -660,7 +667,7 @@ pub(super) async fn forward(
         Ok(value) => value,
         Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid upstream override"),
     };
-    let strict_batch = route.op == Operation::Batch && BatchRuntime::requires_wire(&req);
+    let fallback = BatchRuntime::fallback(&req, path_query, route);
     let candidate = BatchRuntime::capture(&req, path_query, route);
     let body = match Bytes::from_request(req, &state).await {
         Ok(raw) => raw,
@@ -669,7 +676,7 @@ pub(super) async fn forward(
     if let Some(response) = quota(&state, route.op, body.len()) {
         return response;
     }
-    let prepared = match prepare(&state, route, &headers, &body, candidate, strict_batch).await {
+    let prepared = match prepare(&state, route, &headers, &body, candidate, fallback).await {
         Ok(p) => p,
         Err(PrepareError::CloudCode) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid Cloud Code request")
@@ -704,7 +711,7 @@ pub(super) async fn forward(
     }
     let (body, mut summary) = match prepared.replacement {
         Some((bytes, summary)) => (bytes, Some(summary)),
-        None => (body, None),
+        None => (prepared.formatted.unwrap_or(body), None),
     };
     let options = ForwardOptions {
         base_override: base_override.as_ref(),

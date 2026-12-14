@@ -126,6 +126,17 @@ impl EventStreamParser {
     /// Validate the prelude before waiting for the whole message. A CRC
     /// or length error is terminal; discard this parser on such an error.
     pub fn next_message(&mut self) -> Result<Option<EventStreamMessage>, ParseError> {
+        let Some((message, middle)) = self.next_frame()? else {
+            return Ok(None);
+        };
+        let headers = parse_headers(message.slice(12..middle))?;
+        let payload = message.slice(middle..message.len() - 4);
+        Ok(Some(EventStreamMessage { headers, payload }))
+    }
+
+    /// Return the original wire frame and payload offset after checking
+    /// lengths and configured CRCs. Typed decoding is left to next_message.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, usize)>, ParseError> {
         if self.buf.len() < 12 {
             return Ok(None);
         }
@@ -170,11 +181,8 @@ impl EventStreamParser {
                 return Err(ParseError::MessageCrcMismatch { expected, got });
             }
         }
-        let message = self.buf.split_to(len).freeze();
-        let middle = 12 + headers_length as usize;
-        let headers = parse_headers(message.slice(12..middle))?;
-        let payload = message.slice(middle..end);
-        Ok(Some(EventStreamMessage { headers, payload }))
+        let frame = self.buf.split_to(len).freeze();
+        Ok(Some((frame, 12 + headers_length as usize)))
     }
 }
 

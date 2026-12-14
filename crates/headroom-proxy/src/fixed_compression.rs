@@ -294,10 +294,8 @@ impl Policy {
                 }
             }
         };
-        let transformed = live_tail
-            && self.local_tables
-            && original.len() <= 196_608
-            && fixed_tables::apply(lane, &mut body);
+        let local_table = live_tail && self.local_tables && original.len() <= 196_608;
+        let transformed = local_table && fixed_tables::apply(lane, &mut body);
         let model = body
             .get("model")
             .and_then(Value::as_str)
@@ -307,6 +305,11 @@ impl Policy {
                 Ok(wire) if wire.len() <= self.ceiling => Bytes::from(wire),
                 _ => return (original, None, false),
             }
+        } else if local_table && lane == Lane::Anthropic {
+            fixed_tables::paired_table(&original, &body)
+                .filter(|wire| wire.len() <= self.ceiling)
+                .map(Bytes::from)
+                .unwrap_or(original)
         } else {
             original
         };
@@ -513,6 +516,110 @@ mod tests {
             b"[]",
         ] {
             assert_eq!(&apply(&p, Lane::Chat, &h, value).0[..], value);
+        }
+    }
+
+    fn paired_table_fixture() -> Value {
+        let rows: Vec<Value> = (0..10)
+            .map(|i| json!({"id":i,"kind":"row","value":format!("repeat-{}", i % 5),"status":"ok"}))
+            .collect();
+        json!({"model":"claude-3-5-sonnet-20241022","max_tokens":128,"messages":[
+            {"role":"user","content":"first prompt"},
+            {"role":"assistant","content":"previous answer"},
+            {"role":"user","content":"show rows"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","name":"get_rows","id":"t1","input":{"key":"value"}}
+            ]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":serde_json::to_string(&rows).unwrap()}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn local_tables_change_only_the_unmarked_paired_result_string() {
+        let body = paired_table_fixture();
+        let text = body["messages"][4]["content"][0]["content"].as_str().unwrap();
+        let encoded = serde_json::to_string(text).unwrap();
+        let compact = serde_json::to_string(&fixed_tables::table(text).unwrap()).unwrap();
+        let raw = serde_json::to_string_pretty(&body)
+            .unwrap()
+            .replace("first prompt", r"first\u0020prompt")
+            .replace(r#""value""#, r#""valu\u0065""#)
+            .replace('\n', "\r\n");
+        let expected = raw.replacen(&encoded, &compact, 1);
+        assert!(expected.len() < raw.len());
+        let h = sample();
+        let mut p = policy(false);
+        assert_eq!(
+            apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
+            raw.as_bytes()
+        );
+        for auto_frozen in [true, false] {
+            p.configure_local(true, auto_frozen, "off");
+            let wire = apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0;
+            assert_eq!(wire.as_ref(), expected.as_bytes());
+            assert_eq!(apply(&p, Lane::Anthropic, &h, &wire).0, wire);
+            p.configure_local(false, auto_frozen, "off");
+            assert_eq!(
+                apply(&p, Lane::Anthropic, &h, raw.as_bytes()).0.as_ref(),
+                raw.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn paired_tables_decline_protected_ambiguous_and_unmatched_turns() {
+        let base = paired_table_fixture();
+        let h = sample();
+        let mut p = policy(false);
+        for auto_frozen in [true, false] {
+            p.configure_local(true, auto_frozen, "off");
+            let unchanged = |wire: &str| {
+                assert_eq!(
+                    apply(&p, Lane::Anthropic, &h, wire.as_bytes()).0.as_ref(),
+                    wire.as_bytes()
+                );
+            };
+            for (path, value) in [
+                ("/messages/0/role", json!("assistant")),
+                ("/messages/0/content", json!([{"type":"text","text":"prefix","cache_control":{}}])),
+                ("/messages/3/content/0/name", json!("local_HEADROOM_RETRIEVE")),
+                ("/messages/3/content/0/id", json!("other")),
+                ("/messages/3/content/0/input", json!(null)),
+                ("/messages/4/content/0/tool_use_id", json!("")),
+                ("/messages/4/content/0/content", json!("short")),
+                ("/messages/0/content", base["messages"][4]["content"][0]["content"].clone()),
+            ] {
+                let mut body = base.clone();
+                *body.pointer_mut(path).unwrap() = value;
+                unchanged(&body.to_string());
+            }
+            for path in ["", "/messages/0", "/messages/3/content/0", "/messages/4/content/0"] {
+                let mut body = base.clone();
+                body.pointer_mut(path).unwrap()["cache_control"] = Value::Null;
+                unchanged(&body.to_string());
+            }
+            for i in [3, 4] {
+                let mut body = base.clone();
+                let blocks = body["messages"][i]["content"].as_array_mut().unwrap();
+                blocks.push(blocks[0].clone());
+                unchanged(&body.to_string());
+            }
+            let raw = base.to_string();
+            unchanged(&raw.replace("get_rows", "get_rows\",\"name\":\"get_rows"));
+            unchanged(&raw.replace("repeat-", r"r\u0065peat-"));
+            let other = &base["messages"][4]["content"][0]["content"];
+            let shadow = raw
+                .replace("repeat-", r"r\u0065peat-")
+                .replace(r#""first prompt""#, &other.to_string());
+            unchanged(&shadow);
+            for key in ["content-digest", "x-headroom-bypass"] {
+                let mut protected = h.clone();
+                protected.insert(key, HeaderValue::from_static("true"));
+                let wire = apply(&p, Lane::Anthropic, &protected, raw.as_bytes()).0;
+                assert_eq!(wire.as_ref(), raw.as_bytes());
+            }
         }
     }
 

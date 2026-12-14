@@ -1,9 +1,26 @@
-# EventStream library checks for v0.46.0
+# EventStream checks for v0.46.0
 
-This change adds pure Rust helpers under `headroom_proxy::bedrock`. It
-does not install a service, enable a signing mode or convert the gateway's
-responses. Existing raw forwarding and protected defaults remain in place.
-There is no new listener flag. No cloud account is involved.
+The default relay still forwards bytes unchanged. No gateway credentials,
+provider routing or signing are enabled by these checks.
+
+## Fixed-origin binary validation
+
+On `headroom native-proxy` or the standalone `headroom-proxy` example,
+`--bedrock-validate-eventstream-crc true` opts into checking the prelude,
+declared frame lengths and both CRCs before forwarding each original frame.
+The flag overrides `HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC`;
+omit both for the original relay. Explicit `false` is refused. This option
+cannot be combined with the dedicated Vertex caller profile.
+
+The check covers successful POSTs to `/model/ID/invoke-with-response-stream`
+and `/model/ID/converse-stream` on the existing fixed origin. Expect HTTP
+200 and a single `application/vnd.amazon.eventstream` content type with
+identity encoding. No SSE conversion or typed header decoding occurs here.
+The limit per frame is the smaller of 32 MiB and `--max-body-bytes`. A
+missing or invalid first frame returns HTTP 502; a later error interrupts
+the stream without emitting the invalid frame. Non-success HTTP responses
+keep the existing error path. These checks do not guarantee that an entire
+reply will arrive or that the provider's application payload is valid.
 
 ## Caller contract
 

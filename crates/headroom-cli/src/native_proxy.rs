@@ -34,6 +34,15 @@ pub struct Options {
     /// False vetoes native Bedrock; an effective enablement fails before binding.
     #[arg(long, env = "HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE", action = clap::ArgAction::Set)]
     enable_bedrock_native: Option<bool>,
+    /// Require binary EventStream framing and both CRCs on Bedrock streaming POSTs.
+    /// Omit for the original relay. Explicit false is rejected. No native signing.
+    #[arg(
+        long,
+        env = "HEADROOM_PROXY_BEDROCK_VALIDATE_EVENTSTREAM_CRC",
+        hide_env_values = true,
+        action = clap::ArgAction::Set
+    )]
+    bedrock_validate_eventstream_crc: Option<bool>,
     /// Bind a loopback IPv4 or IPv6 socket.
     #[arg(long, env = "HEADROOM_PROXY_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
@@ -84,9 +93,10 @@ pub struct Options {
     #[arg(long, env = "HEADROOM_PROXY_ENABLE_VERTEX_NATIVE", default_value_t = false, action = clap::ArgAction::Set)]
     enable_vertex_native: bool,
     /// Dedicated Vertex Claude listener: one project, exact regional origin, caller Bearer.
-    #[arg(long, requires = "vertex_region")]
+    #[arg(long)]
     vertex_caller_project: Option<String>,
     /// Location for the dedicated Vertex listener, e.g. us-central1.
+    /// Overrides HEADROOM_PROXY_VERTEX_REGION for an explicit caller project.
     #[arg(long, requires = "vertex_caller_project")]
     vertex_region: Option<String>,
     /// Require a literal HTTP loopback endpoint and fixture-only.* synthetic tokens.
@@ -207,10 +217,31 @@ impl Options {
         )
     }
 
+    // Reading the region must never opt an ordinary listener into Vertex.
+    // An explicit CLI value wins even if the ambient value is invalid.
+    fn resolve_vertex_region(
+        &mut self,
+        from_env: impl FnOnce() -> Option<std::ffi::OsString>,
+    ) -> anyhow::Result<()> {
+        if self.vertex_caller_project.is_some() && self.vertex_region.is_none() {
+            let region = from_env()
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Vertex requires --vertex-region or HEADROOM_PROXY_VERTEX_REGION"
+                    )
+                })?;
+            self.vertex_region = Some(region);
+        }
+        Ok(())
+    }
+
     pub async fn run(mut self) -> anyhow::Result<()> {
         if self.enable_vertex_native {
             anyhow::bail!("Vertex ADC is unsupported; use --vertex-caller-project and --vertex-region for caller authorization");
         }
+        self.resolve_vertex_region(|| std::env::var_os("HEADROOM_PROXY_VERTEX_REGION"))?;
         let rollout = self.rollout()?;
         if self.unsafe_allow_unstable_features {
             eprintln!(
@@ -238,6 +269,11 @@ impl Options {
                 Toggle::Enabled
             ))
             .with_auth_mode_policy(matches!(self.auth_mode_policy_enforcement, Toggle::Enabled));
+        match self.bedrock_validate_eventstream_crc {
+            Some(true) => profile = profile.with_bedrock_crc_validation(),
+            Some(false) => anyhow::bail!("Bedrock CRC validation must be true when specified"),
+            None => {}
+        }
         if let Some(raw) = self.proxy_token.take() {
             let token = raw
                 .to_str()
@@ -355,6 +391,29 @@ mod tests {
         assert!(!policy.responses_enabled());
     }
 
+    #[tokio::test]
+    async fn bedrock_crc_is_explicit_and_cannot_disable_verification() {
+        let parse = |value: &str| {
+            Options::try_parse_from([
+                "headroom-proxy",
+                "--upstream",
+                "http://127.0.0.1:8888",
+                "--bedrock-validate-eventstream-crc",
+                value,
+            ])
+        };
+        assert_eq!(
+            parse("true").unwrap().bedrock_validate_eventstream_crc,
+            Some(true)
+        );
+        assert!(parse("ignored").is_err());
+        let error = tokio::time::timeout(Duration::from_secs(2), parse("false").unwrap().run())
+            .await
+            .expect("explicit false must fail before serving")
+            .unwrap_err();
+        assert!(error.to_string().contains("CRC validation must be true"));
+    }
+
     #[test]
     fn metadata_only_requires_the_master_switch_and_rejects_live_zone() {
         let parse = |extra: &[&str]| {
@@ -390,6 +449,44 @@ mod tests {
         ));
         assert!(parsed.interceptor().is_some());
         assert!(parse(&["--compression", "--compression-max-body-bytes", "0B"]).is_err());
+    }
+
+    #[test]
+    fn vertex_region_is_scoped_to_an_explicit_project_and_cli_wins() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                ["headroom-proxy", "--upstream", "http://127.0.0.1:8888"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let mut ordinary = parse(&[]).unwrap();
+        ordinary
+            .resolve_vertex_region(|| panic!("ambient read"))
+            .unwrap();
+        assert!(ordinary.vertex_region.is_none());
+        assert!(parse(&["--vertex-region", "us-central1"]).is_err());
+
+        let mut caller = parse(&["--vertex-caller-project", "demo-project"]).unwrap();
+        assert!(caller.resolve_vertex_region(|| None).is_err());
+        assert!(caller.resolve_vertex_region(|| Some("".into())).is_err());
+        assert!(caller.vertex_region.is_none());
+        caller
+            .resolve_vertex_region(|| Some("us-central1".into()))
+            .unwrap();
+        assert_eq!(caller.vertex_region.as_deref(), Some("us-central1"));
+
+        let mut explicit = parse(&[
+            "--vertex-caller-project",
+            "demo-project",
+            "--vertex-region",
+            "europe-west2",
+        ])
+        .unwrap();
+        explicit
+            .resolve_vertex_region(|| panic!("ambient value must not override CLI"))
+            .unwrap();
+        assert_eq!(explicit.vertex_region.as_deref(), Some("europe-west2"));
     }
 
     #[test]

@@ -153,6 +153,71 @@ pub(super) fn apply(lane: Lane, body: &mut Value) -> bool {
     true
 }
 
+/// Handle an unmarked Anthropic tool pair after ordinary text turns.
+/// Keep this separate from slot(): other profiles use that validator too.
+/// The caller has already admitted the original, duplicate-free JSON body.
+pub(super) fn paired_table(raw: &[u8], body: &Value) -> Option<Vec<u8>> {
+    let messages = body.get("messages")?.as_array()?;
+    let [prefix @ .., invocation, output] = messages.as_slice() else {
+        return None;
+    };
+    if prefix.len() > 31
+        || (!prefix.is_empty() && prefix.len().is_multiple_of(2))
+        || !prefix.iter().enumerate().all(|(index, message)| {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            keys(message, &["role", "content"])
+                && message["role"] == role
+                && message["content"].is_string()
+        })
+        || !keys(invocation, &["role", "content"])
+        || invocation["role"] != "assistant"
+    {
+        return None;
+    }
+    let [call] = invocation.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if !keys(call, &["type", "id", "name", "input"])
+        || call["type"] != "tool_use"
+        || !id(&call["name"])
+        || call["name"]
+            .as_str()?
+            .to_ascii_lowercase()
+            .ends_with("headroom_retrieve")
+        || !call["input"].is_object()
+        || call["id"] != output["content"][0]["tool_use_id"]
+    {
+        return None;
+    }
+
+    // Validate the single result with the same envelope, id and marker
+    // checks as the single-message path. Never normalize the original.
+    let mut probe = body.clone();
+    let last = messages.len() - 1;
+    probe["messages"].as_array_mut()?.drain(..last);
+    let text = slot(Lane::Anthropic, &mut probe)?.as_str()?;
+    let encoded = serde_json::to_string(text).ok()?;
+    let (start, end) = std::str::from_utf8(raw).ok()?.split_once(&encoded)?;
+    if end.contains(&encoded) {
+        return None;
+    }
+    let preview = table(text)?;
+    let replacement = serde_json::to_string(&preview).ok()?;
+    if replacement.len() >= encoded.len() {
+        return None;
+    }
+    let wire = [start, &replacement, end].concat();
+    // A literal elsewhere in the request must never be mistaken for the
+    // result, including when the result uses alternate JSON escapes.
+    let mut check: Value = serde_json::from_str(&wire).ok()?;
+    let field = check.pointer_mut(&format!("/messages/{last}/content/0/content"))?;
+    if field.as_str()? != preview.as_str() {
+        return None;
+    }
+    *field = Value::String(text.to_owned());
+    (check == *body).then(|| wire.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

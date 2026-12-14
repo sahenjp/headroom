@@ -36,7 +36,17 @@ type Headers = Vec<(String, String)>;
 #[derive(Clone, Default)]
 pub(in crate::server) struct BatchRuntime {
     pool: Option<Arc<Pool>>,
-    wire_only: bool,
+    fallback: Fallback,
+}
+
+// Formatting never creates a continuation pool or a cache entry. A
+// rejected explicit profile must not fall through to regular optimization.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Fallback {
+    #[default]
+    Optimize,
+    Preserve,
+    Format,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,23 +196,43 @@ impl BatchRuntime {
             Ok("" | "0") => WireProfile::Off,
             Ok("1") => WireProfile::Single,
             Ok("extended") => WireProfile::Extended,
+            Ok("format") if !state.config.lossless && state.config.frozen_message_count == 0 => {
+                return Self {
+                    pool: None,
+                    fallback: Fallback::Format,
+                }
+            }
             _ => {
                 return Self {
                     pool: None,
-                    wire_only: true,
+                    fallback: Fallback::Preserve,
                 }
             }
         };
         Self {
             pool: Self::enable(state, wire),
-            wire_only: wire.explicit(),
+            fallback: if wire.explicit() {
+                Fallback::Preserve
+            } else {
+                Fallback::Optimize
+            },
         }
     }
 
-    pub(super) fn requires_wire(req: &Request) -> bool {
-        req.extensions()
+    pub(super) fn fallback(req: &Request, path_query: &str, route: Route<'_>) -> Fallback {
+        if route.op != Operation::Batch {
+            return Fallback::Optimize;
+        }
+        let mode = req
+            .extensions()
             .get::<Self>()
-            .is_some_and(|runtime| runtime.wire_only)
+            .map(|s| s.fallback)
+            .unwrap_or_default();
+        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+        if mode == Fallback::Format && !Self::plain(path, req.headers()) {
+            return Fallback::Preserve;
+        }
+        mode
     }
 
     fn enable(state: &ProxyState, wire: WireProfile) -> Option<Arc<Pool>> {
@@ -240,15 +270,7 @@ impl BatchRuntime {
         Some(Arc::new(pool))
     }
 
-    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
-        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
-        if route.provider != Provider::Gemini
-            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
-        {
-            return None;
-        }
-        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
-        let headers = req.headers();
+    fn plain(path: &str, headers: &HeaderMap) -> bool {
         if path.contains('?')
             || !can_parse(headers)
             || headers.get_all("content-type").iter().count() > 1
@@ -274,6 +296,21 @@ impl BatchRuntime {
             .iter()
             .any(|k| headers.contains_key(*k))
         {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn capture(req: &Request, path_query: &str, route: Route<'_>) -> Option<Candidate> {
+        let pool = req.extensions().get::<Self>()?.pool.as_ref()?;
+        if route.provider != Provider::Gemini
+            || (route.op != Operation::Batch && !path_query.starts_with("/v1beta/batches/"))
+        {
+            return None;
+        }
+        let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
+        let headers = req.headers();
+        if !Self::plain(path, headers) {
             return None;
         }
         let project_prefix = req.uri().path().strip_suffix(path)?;
@@ -309,6 +346,44 @@ impl BatchRuntime {
             action,
         })
     }
+}
+
+// Mirrors the af9f752 text-only message round trip, independently of
+// SmartCrusher. Validate the whole envelope before emitting any change.
+// No synthetic tool, storage key, savings claim, or extra upstream call.
+pub(super) fn format_inline(mut body: Value, len: usize) -> Option<Bytes> {
+    if len > CREATE_LIMIT || body.as_object()?.len() != 1 || body["batch"].as_object()?.len() != 1 {
+        return None;
+    }
+    requests(&body)?;
+    let rows = body
+        .get_mut("batch")?
+        .get_mut("input_config")?
+        .get_mut("requests")?
+        .get_mut("requests")?
+        .as_array_mut()?;
+    let mut changed = false;
+    for row in rows {
+        let id = key(row)?;
+        if row.as_object()?.len() != 2
+            || !Wire046::valid_annotations(&row["metadata"])
+            || id.len() > 256
+            || id.trim() != id
+            || id.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let request = row.get("request")?;
+        let normalized = Wire046::format_text(request)?;
+        changed |= *request != normalized;
+        // Match batch.py's row field order when rewriting a batch.
+        *row = json!({"request":normalized,"metadata":row["metadata"]});
+    }
+    if !changed {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&body).ok()?;
+    (bytes.len() <= CREATE_LIMIT).then(|| Bytes::from(bytes))
 }
 
 // Authenticate against exactly the header channel used on both requests.

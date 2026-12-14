@@ -5,6 +5,8 @@
 mod fixed_compression;
 pub use fixed_compression::Interceptor;
 use fixed_compression::{fixed_tool_text::Archive, Policy};
+#[path = "fixed_eventstream.rs"]
+mod fixed_eventstream;
 #[path = "fixed_observability.rs"]
 mod fixed_observability;
 #[path = "fixed_rollout.rs"]
@@ -54,6 +56,7 @@ pub struct FixedProfile {
     tables: bool,
     tools: Option<std::path::PathBuf>,
     vertex: Option<VertexCaller>,
+    validate_bedrock_crc: bool,
     preserve_host: bool,
     enforce_auth_mode_policy: bool,
     cache_control_auto_frozen: bool,
@@ -69,6 +72,7 @@ impl FixedProfile {
             tables: false,
             tools: None,
             vertex: None,
+            validate_bedrock_crc: false,
             preserve_host: false,
             enforce_auth_mode_policy: true,
             cache_control_auto_frozen: true,
@@ -126,6 +130,13 @@ impl FixedProfile {
         self
     }
 
+    /// Verify raw Bedrock streaming responses before forwarding each frame.
+    /// Does not activate native signing or alter the destination.
+    pub fn with_bedrock_crc_validation(mut self) -> Self {
+        self.validate_bedrock_crc = true;
+        self
+    }
+
     /// Dedicated caller-bearer scope; no generic relay or ADC. Only
     /// synthetic loopback fixtures can opt in to reversible tables.
     pub fn with_vertex_caller(mut self, config: VertexCaller) -> Self {
@@ -143,6 +154,7 @@ struct Target {
     interceptor: Option<Policy>,
     tool_archive: Option<Archive>,
     vertex: Option<fixed_vertex::Scope>,
+    validate_bedrock_crc: bool,
     preserve_host: bool,
     enforce_auth_mode_policy: bool,
     listen: SocketAddr,
@@ -230,6 +242,7 @@ impl FixedOrigin {
             tables,
             tools,
             vertex,
+            validate_bedrock_crc,
             preserve_host,
             enforce_auth_mode_policy,
             cache_control_auto_frozen,
@@ -249,6 +262,9 @@ impl FixedOrigin {
             .map(|config| fixed_vertex::Scope::new(config, &self.upstream, self.max_body_bytes))
             .transpose()?;
         if let Some(scope) = &vertex {
+            if validate_bedrock_crc {
+                return Err(invalid("Bedrock CRC validation is incompatible with Vertex"));
+            }
             let local_tables = tables
                 && interceptor.is_some()
                 && scope.is_fixture()
@@ -381,6 +397,7 @@ impl FixedOrigin {
             interceptor,
             tool_archive: tools.map(Archive::create).transpose()?,
             vertex,
+            validate_bedrock_crc,
             preserve_host,
             enforce_auth_mode_policy,
             metrics_require_loopback: self.metrics_require_loopback,
@@ -675,6 +692,7 @@ async fn forward(
         return error_response(StatusCode::BAD_REQUEST, "upstream path cannot be preserved");
     }
     let responses = path == "/v1/responses";
+    let check_crc = t.validate_bedrock_crc && fixed_eventstream::selected(req.method(), path);
     let selected = t.interceptor.as_ref().and_then(|policy| {
         Policy::select(req.method(), path, req.headers()).map(|lane| {
             let mode = req
@@ -791,6 +809,9 @@ async fn forward(
         .send()
         .await;
     let mut response = match response {
+        Ok(r) if check_crc && r.status().is_success() => {
+            fixed_eventstream::relay(r, t.max_body).await
+        }
         Ok(r) if responses && !t.enable_responses_streaming => {
             let status = r.status();
             let headers = r.headers().clone();

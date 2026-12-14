@@ -115,11 +115,7 @@ impl Binding {
         })
     }
 
-    // Mirrors the release's _gemini_contents_to_messages and inverse for
-    // plain text only. Non-text parts (including signatures) never get
-    // dropped. A short plain sibling may receive the default role only,
-    // and is never authorized for retrieval.
-    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
+    fn user_text(request: &Value) -> Option<String> {
         if !request
             .as_object()?
             .keys()
@@ -146,16 +142,10 @@ impl Binding {
         if source.trim().is_empty() || source.len() > 128 * 1024 || contains_ccr_marker(&source) {
             return None;
         }
-        if !source.trim_start().starts_with('[') {
-            if source.len() > 256
-                || turn["parts"].as_array()?.len() != 1
-                || request.get("systemInstruction").is_some()
-            {
-                return None;
-            }
-            request["contents"][0]["role"] = json!("user");
-            return Some(false);
-        }
+        Some(source)
+    }
+
+    fn normalize_system(request: &mut Value) -> Option<()> {
         if let Some(system) = request.get_mut("systemInstruction") {
             let joined = text(system)?;
             if system.get("role").is_some_and(|v| v != "system")
@@ -171,6 +161,41 @@ impl Binding {
             }
             *system = json!({"parts":[{"text":joined}]});
         }
+        Some(())
+    }
+
+    // The format profile never compresses, stores or authorizes retrieval.
+    // Keep this separate from the eligibility checks on the array profiles.
+    pub(crate) fn format_text(request: &Value) -> Option<Value> {
+        let source = Self::user_text(request)?;
+        if let Some(system) = request.get("systemInstruction") {
+            if system["parts"].as_array()?.len() > 512 {
+                return None;
+            }
+        }
+        let mut normalized = request.clone();
+        Self::normalize_system(&mut normalized)?;
+        normalized["contents"] = json!([{"role":"user","parts":[{"text":source}]}]);
+        Some(normalized)
+    }
+
+    // Mirrors the release's _gemini_contents_to_messages and inverse for
+    // plain text only. Non-text parts (including signatures) never get
+    // dropped. A short plain sibling may receive the default role only,
+    // and is never authorized for retrieval.
+    pub(crate) fn normalize(request: &mut Value) -> Option<bool> {
+        let source = Self::user_text(request)?;
+        if !source.trim_start().starts_with('[') {
+            if source.len() > 256
+                || request["contents"][0]["parts"].as_array()?.len() != 1
+                || request.get("systemInstruction").is_some()
+            {
+                return None;
+            }
+            request["contents"][0]["role"] = json!("user");
+            return Some(false);
+        }
+        Self::normalize_system(request)?;
         // The release's batch example omits role, which defaults to user.
         request["contents"][0]["role"] = json!("user");
         request["contents"][0]["parts"] = json!([{"text":source}]);
