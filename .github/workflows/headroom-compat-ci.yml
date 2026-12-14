@@ -18,8 +18,8 @@ jobs:
             github.event.head_commit.message == 'ci: measure FS046 SDK post-transport guard ab80f4d3 cfd66186') &&
          !(github.event.before == '0c147971ab35ea38ba764fa18c11df04c5ab4dc6' &&
            github.event.head_commit.message == 'ci: trial release AB stock oracle 7c4cc479 0c147971') &&
-         !(github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
-           github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555') &&
+         !(github.event.before == 'da47d48acc113c190e0dcb092192c09de09147f8' &&
+           github.event.head_commit.message == 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555') &&
          !(github.event.before == '19930cb3ce57fe9f190bca252ea0527246faacdd' &&
            github.event.head_commit.message == 'ci: trial FACTOR046 primitive vs core 16 cases 19930cb3') &&
          !(github.event.before == '0f55e47b4db85e4e496ef6d58729188368f7b1a5' &&
@@ -4204,8 +4204,8 @@ jobs:
     outputs:
       receipt: ${{ steps.trust.outputs.receipt }}
     if: >-
-      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
-      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+      github.event.before == 'da47d48acc113c190e0dcb092192c09de09147f8' &&
+      github.event.head_commit.message == 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -4250,17 +4250,17 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
+          parent=da47d48acc113c190e0dcb092192c09de09147f8
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
+          test "$(git rev-parse "$parent:$workflow")" = 87716ab881e7323293a903328e62a8f538718a94
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+          test "$(git show -s --format=%B HEAD)" = 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
+          test "$(git rev-parse "$parent^{tree}")" = 54869b8d63a9852a76d612d4d87ad3365d8ad069
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a02c2209cdc854331d3026b1b5814b79b6116099f958f9a0b3b2beee3bd7525d
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
@@ -5497,7 +5497,7 @@ jobs:
               need(not dirs.intersection(files) and "/lib" not in dirs|files.keys())
               total = sum(p.stat().st_size for p,_,_ in files.values())
               need(total<=480*1024**2 and shutil.disk_usage(S).free>=3*G)
-              tar = S/"days.tar"
+              tar = S/"codec.tar"
               with tarfile.open(tar,"x",format=tarfile.GNU_FORMAT) as archive:
                   for key in sorted(dirs|files.keys()|{"/lib"}):
                       t = tarfile.TarInfo(key[1:])
@@ -5599,7 +5599,7 @@ jobs:
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
               "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
               "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
-              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
+              "FN_MEASURE":"3b09e748aba66a748752ab87ddaeeaa89b8f02fb9a235215fe234d5e25ec9441",
           }
           stage = "preflight"
           driver = owner = None
@@ -5703,8 +5703,8 @@ jobs:
   sd046_c:
     name: SD046 C / 1.89.0 and 808 workspace tests
     if: >-
-      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
-      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+      github.event.before == 'da47d48acc113c190e0dcb092192c09de09147f8' &&
+      github.event.head_commit.message == 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -5749,17 +5749,17 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
+          parent=da47d48acc113c190e0dcb092192c09de09147f8
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
+          test "$(git rev-parse "$parent:$workflow")" = 87716ab881e7323293a903328e62a8f538718a94
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+          test "$(git show -s --format=%B HEAD)" = 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
+          test "$(git rev-parse "$parent^{tree}")" = 54869b8d63a9852a76d612d4d87ad3365d8ad069
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a02c2209cdc854331d3026b1b5814b79b6116099f958f9a0b3b2beee3bd7525d
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
@@ -5789,7 +5789,7 @@ jobs:
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
               "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
               "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
-              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
+              "FN_MEASURE":"3b09e748aba66a748752ab87ddaeeaa89b8f02fb9a235215fe234d5e25ec9441",
           }
           stage = "preflight"
           driver = owner = None
@@ -5893,8 +5893,8 @@ jobs:
     name: SD046 B / independent CLI and offline savings CLI
     needs: sd046_a
     if: >-
-      github.event.before == '2d73710ce9544cb7c71310ab3195f789dc7a86d4' &&
-      github.event.head_commit.message == 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+      github.event.before == 'da47d48acc113c190e0dcb092192c09de09147f8' &&
+      github.event.head_commit.message == 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -5929,7 +5929,7 @@ jobs:
         with:
           persist-credentials: false
           set-safe-directory: false
-          fetch-depth: 5
+          fetch-depth: 6
           ref: ${{ github.sha }}
       - name: Require exactly one workflow-only child; preserve the public product
         run: |
@@ -5940,17 +5940,17 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=2d73710ce9544cb7c71310ab3195f789dc7a86d4
+          parent=da47d48acc113c190e0dcb092192c09de09147f8
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
+          test "$(git rev-parse "$parent:$workflow")" = 87716ab881e7323293a903328e62a8f538718a94
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify savings days 86521971 c0b15c23 2d73710c a3ff5555'
+          test "$(git show -s --format=%B HEAD)" = 'ci: align savings archive 86521971 c0b15c23 da47d48a a3ff5555'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
+          test "$(git rev-parse "$parent^{tree}")" = 54869b8d63a9852a76d612d4d87ad3365d8ad069
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = a02c2209cdc854331d3026b1b5814b79b6116099f958f9a0b3b2beee3bd7525d
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
@@ -5958,7 +5958,12 @@ jobs:
           br=cfd66186a5a507bdcf4eece12630b4f535e37515
           bc=38fb3874c3e0baad422fd10401561a0c06bcc87d
           prev=adf8949c95119c3e9f55b1f45a2fe35725b303f9
-          test "$(git show -s --format=%P "$parent")" = "$prev"
+          fn=2d73710ce9544cb7c71310ab3195f789dc7a86d4
+          test "$(git show -s --format=%P "$parent")" = "$fn"
+          test "$(git rev-parse "$fn^{tree}")" = 783ffe8d4086b42f07681d8b06f549ec8e0b8297
+          test "$(git rev-parse "$fn:$workflow")" = d9909c1d4b656a48feca30ddabd2ace84845b493
+          test "$(git show "$fn:$workflow" | sha256sum | cut -d' ' -f1)" = fde29daf706ce77e82d77f1a97e3eca1c43be42e9e9dc9e5e63034319d1c64c3
+          test "$(git show -s --format=%P "$fn")" = "$prev"
           test "$(git rev-parse "$prev^{tree}")" = 48199e103fd3a9b0e0b959565426941fabe12faf
           test "$(git rev-parse "$prev:$workflow")" = 8e72da5e886c8b1cfde083297b375217539f1d3e
           test "$(git show "$prev:$workflow" | sha256sum | cut -d' ' -f1)" = 9cb91a84eacb3c084f0b81a112f50978057f27f9cf189f15292360efb3235436
@@ -5995,7 +6000,7 @@ jobs:
               "FN_OWNER":"2a27b0bb3d71d0e90f71cda28cda6c293c0510a8dca89d94bb7fd51f280f98d1",
               "FN_BUILD":"852e6880568d8bc69755b5be76846f99e0760307b1bd9dc435c5685158cb78cf",
               "FN_REGRESS":"60ffa551150bba61808f9e65f1662cdc7661c36fe3d757c3ae7449d61695e521",
-              "FN_MEASURE":"a635365c65ffdd756651233e41dd78301912d241f671f2c4aa80346e31c94da5",
+              "FN_MEASURE":"3b09e748aba66a748752ab87ddaeeaa89b8f02fb9a235215fe234d5e25ec9441",
           }
           stage = "preflight"
           driver = owner = None
