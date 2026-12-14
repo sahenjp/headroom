@@ -958,3 +958,138 @@ async fn format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless() {
     }
     server.abort();
 }
+
+fn clear_batch_switches() {
+    for name in [
+        "HEADROOM_GEMINI_BATCH_CONTINUATION",
+        "HEADROOM_GEMINI_BATCH_USER_ARRAYS",
+        "HEADROOM_GEMINI_BATCH_MAX_ROUNDS",
+        WIRE,
+    ] {
+        std::env::remove_var(name);
+    }
+}
+
+#[tokio::test]
+async fn default_role_matches_release_create_bytes_with_only_caller_poll() {
+    let _settings = SETTINGS.lock().await;
+    let (mut row, text, compact) = fixture();
+    let wire = status(&ccr_hash12(&compact)).to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "3");
+    clear_batch_switches();
+    let app = Proxy::start(false, false, None).await;
+
+    // af9f752c batch.py rebuilds each row request-first. Preserve the
+    // original pretty-printed 200-record string, not the compact array.
+    let target = json!({"request":row["request"],"metadata":row["metadata"]});
+    row["request"]["contents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("role");
+    let input = create(json!([row]));
+    let expected = create(json!([target]));
+    assert_ne!(input, expected);
+    format_pair(&app, &provider, &wire, &input, &expected).await;
+    let short = create(json!([{"metadata":{"key":"fixture"},"request":{
+        "contents":[{"parts":[{"text":"棚卸\nB."}]}]
+    }}]));
+    let golden = r#"{"batch":{"input_config":{"requests":{"requests":[{"request":{"contents":[{"role":"user","parts":[{"text":"棚卸\nB."}]}]},"metadata":{"key":"fixture"}}]}}}}"#;
+    format_pair(&app, &provider, &wire, &short, golden).await;
+    // Partial/pending replies must remain opaque even on another poll.
+    for pending in [
+        r#"{ "name": "batches/run-1", "done":false }"#,
+        r#"{ "name":"batches/run-1","done":true,"response":{} }"#,
+    ] {
+        provider.lock().unwrap().result = pending.into();
+        verify_passthrough(app.poll(), pending, &provider).await;
+    }
+    assert_eq!(
+        app.state
+            .requests_compressed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let store = app.state.store.as_ref().unwrap();
+    assert!(store.retrieve(&ccr_hash(&text)).is_none());
+    assert!(store.retrieve(&ccr_hash12(&compact)).is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn default_role_preserves_other_shapes_and_configured_listeners() {
+    let _settings = SETTINGS.lock().await;
+    let wire = status("0123456789ab").to_string();
+    let (base, provider, server) = start_mock(&wire).await;
+    configure(&base, "1");
+    clear_batch_switches();
+    let app = Proxy::start(false, false, None).await;
+    let row = json!({"metadata":{"key":"fixture"},"request":{
+        "contents":[{"parts":[{"text":"Hello."}]}],"tools":[]
+    }});
+    let original = create(json!([row]));
+    let lossless = Proxy::start(false, true, None).await;
+    format_pair(&lossless, &provider, &wire, &original, &original).await;
+    for (name, setting) in [
+        ("HEADROOM_GEMINI_BATCH_CONTINUATION", "0"),
+        ("HEADROOM_GEMINI_BATCH_CONTINUATION", "1"),
+        ("HEADROOM_GEMINI_BATCH_USER_ARRAYS", "1"),
+        ("HEADROOM_GEMINI_BATCH_MAX_ROUNDS", "2"),
+        (WIRE, "0"),
+        (WIRE, "extended"),
+    ] {
+        std::env::set_var(name, setting);
+        let configured = Proxy::start(false, false, None).await;
+        clear_batch_switches();
+        format_pair(&configured, &provider, &wire, &original, &original).await;
+    }
+    let mut other = row.clone();
+    other["metadata"]["key"] = json!("second");
+    let mut system = row.clone();
+    system["request"]["systemInstruction"] = json!({"parts":[{"text":"rule"}]});
+    let mut tools = row.clone();
+    tools["request"]["tools"] = json!([{"googleSearch":{}}]);
+    let mut multipart = row.clone();
+    multipart["request"]["contents"][0]["parts"] = json!([{"text":"A."},{"text":"B."}]);
+    let mut opaque = row.clone();
+    opaque["request"]["contents"][0]["parts"][0]["thoughtSignature"] = json!("opaque");
+    for input in [
+        create(json!([row, other])),
+        create(json!([system])),
+        create(json!([tools])),
+        create(json!([multipart])),
+        create(json!([opaque])),
+        original.replace("input_config", "inputConfig"),
+        original.replace("Hello.", "Retrieve original: hash=0123456789ab"),
+        original.replace("Hello.", "Retrieve more: hash=0123456789ab"),
+        original.replace("Hello.", "<<ccr:0123456789ab>>"),
+        original.replace("Hello.", "_ccr_dropped"),
+        original.replace("Hello.", "  "),
+        original.replace(r#""parts":"#, r#""role":"user","parts":"#),
+        original.replace(r#""parts":"#, r#""role":null,"parts":"#),
+        r#"{ "batch" : { "input_config" : {"file_name":"files/no-fetch"} } }"#.to_owned(),
+    ] {
+        let exact = format!("  {input}\n");
+        format_pair(&app, &provider, &wire, &exact, &exact).await;
+    }
+    for (header, value) in [
+        ("x-headroom-bypass", "1"),
+        ("x-headroom-mode", "passthrough"),
+        ("content-encoding", "identity"),
+        ("content-digest", "fixture"),
+    ] {
+        let response = app
+            .request(Method::POST, CREATE)
+            .header("x-goog-api-key", KEY)
+            .header(header, value)
+            .body(original.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), ACCEPTED);
+        let calls = take(&provider);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].data, original.as_bytes());
+    }
+    server.abort();
+}

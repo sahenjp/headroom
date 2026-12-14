@@ -609,9 +609,27 @@ async fn prepare(
             return Ok(prepared);
         }
         let daily = cloud && daily_client(&HeaderMap::new(), Some(&value));
+        // Decide on the untouched parse. optimize() can change its input
+        // before declining; never serialize that intermediate value.
+        if !skip && inline_batch && fallback == batch_runtime::Fallback::DefaultInline {
+            if let Some(bytes) = batch_runtime::default_role(&value, body.len()) {
+                return Ok(Preparation {
+                    model: Some(model),
+                    daily,
+                    formatted: Some(bytes),
+                    inline_batch,
+                    ..Preparation::default()
+                });
+            }
+        }
         // Rejected opt-in wire fixtures must remain byte-identical, even
         // when they would otherwise qualify for ordinary lossless rewriting.
-        let replacement = if !skip && fallback == batch_runtime::Fallback::Optimize {
+        let replacement = if !skip
+            && matches!(
+                fallback,
+                batch_runtime::Fallback::Optimize | batch_runtime::Fallback::DefaultInline
+            )
+        {
             optimize(&state, &mut value, &model, op, cloud, body.len())
         } else {
             None

@@ -45,6 +45,7 @@ pub(in crate::server) struct BatchRuntime {
 pub(super) enum Fallback {
     #[default]
     Optimize,
+    DefaultInline,
     Preserve,
     Format,
 }
@@ -209,6 +210,20 @@ impl BatchRuntime {
                 }
             }
         };
+        // The release supplies the implicit user role even without a
+        // compressor. Never broaden eligibility on configured listeners.
+        if wire == WireProfile::EnrolledArrays
+            && !state.config.lossless
+            && state.config.frozen_message_count == 0
+            && std::env::var_os("HEADROOM_GEMINI_BATCH_CONTINUATION").is_none()
+            && std::env::var_os("HEADROOM_GEMINI_BATCH_USER_ARRAYS").is_none()
+            && std::env::var_os("HEADROOM_GEMINI_BATCH_MAX_ROUNDS").is_none()
+        {
+            return Self {
+                pool: None,
+                fallback: Fallback::DefaultInline,
+            };
+        }
         Self {
             pool: Self::enable(state, wire),
             fallback: if wire.explicit() {
@@ -231,6 +246,14 @@ impl BatchRuntime {
         let path = path_query.strip_suffix("?alt=json").unwrap_or(path_query);
         if mode == Fallback::Format && !Self::plain(path, req.headers()) {
             return Fallback::Preserve;
+        }
+        if mode == Fallback::DefaultInline
+            && (!Self::plain(path, req.headers())
+                || req.headers().keys().any(|key| {
+                    key.as_str().contains("signature") || key.as_str().starts_with("x-amz-")
+                }))
+        {
+            return Fallback::Optimize;
         }
         mode
     }
@@ -346,6 +369,41 @@ impl BatchRuntime {
             action,
         })
     }
+}
+
+// af9f752c _gemini_contents_to_messages defaults a missing role to
+// "user". Only admit an otherwise complete single text turn. Reuse
+// format_inline's envelope, key, text, marker and byte limits; do not
+// merge text parts, rewrite policy, add tools or enroll a continuation.
+pub(super) fn default_role(body: &Value, len: usize) -> Option<Bytes> {
+    if len > CREATE_LIMIT {
+        return None;
+    }
+    let [row] = body["batch"]["input_config"]["requests"]["requests"]
+        .as_array()?
+        .as_slice()
+    else {
+        return None;
+    };
+    let request = row.get("request")?;
+    let [turn] = request["contents"].as_array()?.as_slice() else {
+        return None;
+    };
+    if row["metadata"].as_object()?.len() != 1
+        || request.get("systemInstruction").is_some()
+        || request
+            .get("tools")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || turn.get("role").is_some()
+        || turn["parts"].as_array()?.len() != 1
+    {
+        return None;
+    }
+    let text = turn["parts"][0]["text"].as_str()?;
+    if text.contains("<<ccr:") || text.contains("__dropped:") || text.contains("_ccr_dropped") {
+        return None;
+    }
+    format_inline(body.clone(), len)
 }
 
 // Mirrors the af9f752 text-only message round trip, independently of

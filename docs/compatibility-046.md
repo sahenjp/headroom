@@ -389,8 +389,15 @@ python3 -I -B scripts/compat_046.py \
 
 ### Gemini batch scope
 
-With no batch switches the ordinary proxy does not start an additional
-generation request. A separate, **non-default** array profile requires
+With all four batch switches unset, the ordinary proxy supplies the
+implicit `user` role on a single keyed inline row containing just one
+plain text part, no system instruction and no tools (or an empty tools
+list). The request is serialized as compact JSON; the text is not
+changed. This does not enable compression, storage or generation. File
+inputs, explicit roles, multipart text, lossless mode and frozen prefixes
+are excluded from the role fix.
+
+A separate, **non-default** array profile requires
 `HEADROOM_GEMINI_BATCH_CONTINUATION=1` **and**
 `HEADROOM_GEMINI_BATCH_USER_ARRAYS=1`. Each additional request may be
 billable. The limit is one per eligible row unless the operator sets
@@ -466,9 +473,11 @@ The optional Gemini probe separates four comparisons:
 
 - **Zero configuration.** The pinned Python handlers use their normal
   pipeline; only the Gemini origin points to a local peer. Parsed JSON
-  matches on 10/13 creates and 12/13 final polls. Rust preserves omitted
-  roles, separate user text parts and system role/parts instead of
-  rewriting them. For a retrieval never issued by the proxy, the release
+  matched on 10/13 creates and 12/13 final polls before the omitted-role
+  correction. The historical probe asserts the previous omitted-role
+  difference and is not an acceptance check for this change. Separate
+  user text parts and system role/parts are still preserved. For a
+  retrieval never issued by the proxy, the release
   sends one additional request with a missing-entry error; Rust sends
   none and preserves the poll.
 - **Opt-in arrays.** For the configured Python array pipeline, the two
