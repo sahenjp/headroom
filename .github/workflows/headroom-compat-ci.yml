@@ -1,4 +1,4 @@
-name: Headroom stats, profiles, tabular and SDK regressions
+name: Headroom direct Tabular body regression
 
 on:
   push:
@@ -12,28 +12,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  r4:
-    name: R4 / ${{ matrix.label }}
+  tb1:
+    name: TB1 / ${{ matrix.label }}
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         include:
-          - label: Python 3.12 / standalone registry / 6 + 14 + 36
-            target: sdk
-            job_minutes: 7
-            step_minutes: 6
-          - label: Rust 1.89.0 / 845 tests and profile exports
+          - label: Rust 1.89.0 / 848 tests including 17 direct Tabular cases
             target: "1.89.0"
             job_minutes: 35
             step_minutes: 34
-          - label: Rust 1.100.1 / 845 tests and profile exports
+          - label: Rust 1.100.1 / 848 tests including 17 direct Tabular cases
             target: "1.100.1"
             job_minutes: 35
             step_minutes: 34
     if: >-
-      github.event.before == 'dd8c4d151774d63ad429e2084457d0b4250db38b' &&
-      github.event.head_commit.message == 'ci: verify stats profiles tabular SDK ee8d362d 53779495 dd8c4d15 ff36305b split'
+      github.event.before == 'c1c94b99a6abbc682fac782e07922019b409cd62' &&
+      github.event.head_commit.message == 'ci: verify tabular body 28974170 on 991d12be from c1c94b99 30c9b5ca'
     env:
       APPROVED_SHAPE: >-
         ${{ github.event.after == github.sha && github.event.head_commit.id == github.sha &&
@@ -79,854 +75,243 @@ jobs:
           test "$(realpath -e "$RUNNER_TEMP")" = "$RUNNER_TEMP"
           test ! -e "$RUNNER_TEMP/dense-work" && test ! -L "$RUNNER_TEMP/dense-work" || exit 2
           test ! -e "$RUNNER_TEMP/phase-a" && test ! -L "$RUNNER_TEMP/phase-a" || exit 2
-          parent=dd8c4d151774d63ad429e2084457d0b4250db38b
+          parent=c1c94b99a6abbc682fac782e07922019b409cd62
           workflow=.github/workflows/headroom-compat-ci.yml
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse "$parent:$workflow")" = abe495eef95f86a297c95503b016bd3f9c2b15ef
+          test "$(git rev-parse "$parent:$workflow")" = dccdf2232949f308b15e00892e757a6da8569f06
           test "$(git ls-tree HEAD -- "$workflow" | cut -d' ' -f1)" = 100644
           test "$(git rev-parse HEAD:.github/ci)" = 136892bb43676729db2792d4c386b307fcfaeab4
-          test "$(git show -s --format=%B HEAD)" = 'ci: verify stats profiles tabular SDK ee8d362d 53779495 dd8c4d15 ff36305b split'
+          test "$(git show -s --format=%B HEAD)" = 'ci: verify tabular body 28974170 on 991d12be from c1c94b99 30c9b5ca'
           test "$(git show -s --format=%P HEAD)" = "$parent"
-          test "$(git rev-parse "$parent^{tree}")" = 87b02fcd541467d9fdbd051e32fb7c34c39f8596
+          test "$(git rev-parse "$parent^{tree}")" = 23f5acb3baf02cceaa477f991b73ef04086b2f18
           test "$(git diff --name-status --no-renames "$parent" HEAD)" = "$(printf 'M\t%s' "$workflow")"
-          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = bd91ab338c1d472099b40df55aba1d5dc412eef67a33f1fbc47d4d8816054f97
+          test "$(git show "$parent:$workflow" | sha256sum | cut -d' ' -f1)" = 2182a63ab6d772929724212be921cc876b81665dccc841b681927b4000b819f3
           test "$(git ls-tree HEAD | awk -F '\t' '$2 != ".github"' | git mktree)" = 7c4cc47968be0899e09c9b29914c6e859592b80b
           test "$(git hash-object "$workflow")" = "$(git rev-parse HEAD:"$workflow")"
           test -z "$(git status --porcelain --untracked-files=all)"
           sha256sum "$workflow"
-      - name: Stats and named savings profiles diff (ctx marks one blank context space)
+      - name: Tabular body only (ctx marks one blank context space)
         run: |
           set -euo pipefail
-          : <<'FN_PATCH1'
-          diff --git a/crates/headroom-proxy/src/fixed_observability.rs b/crates/headroom-proxy/src/fixed_observability.rs
-          index 915a7b1d7e730de186bb77d8cd693667bbd05bb2..3352771116327312b663d5b2d9c3580c6e7cdb49 100644
-          --- a/crates/headroom-proxy/src/fixed_observability.rs
-          +++ b/crates/headroom-proxy/src/fixed_observability.rs
-          @@ -722,7 +722,8 @@
-                       if b == 0 {
-                           0.
-                       } else {
-          -                100. * a as f64 / b as f64
-          +                // Divide before scaling, as in v0.46.0's ledger JSON view.
-          +                (a as f64 / b as f64) * 100.0
-                       }
-                   };
-                   v["savings_usd"] = json!(self.compression_savings_usd + self.cache_savings_usd);
-          @@ -1190,6 +1191,7 @@
-               let mut totals = TotalsMap::new();
-               for (key, total) in source {
-                   let k = match bucket.as_str() {
-          +            "hour" => format!("{key}:00:00Z"),
-                       "month" => key[..7].to_string(),
-                       "week" => {
-                           let Some(day) = parse_day(&key) else { continue };
-          @@ -1387,6 +1389,94 @@
-                   assert!(!s.to_string().contains("openai/gpt-4o"));
-               }
-          =ctx=
-          +    #[tokio::test]
-          +    async fn cache_hit_percent_uses_the_native_json_number_in_every_scope() {
-          +        // af9f752c observability/ledger.rs:359. No tolerance: changing the
-          +        // operation order changes the actual JSON number, not just a KPI.
-          +        for (input, read, write, expected) in [
-          +            (0, 0, 0, "0.0"),
-          +            (13, 0, 0, "0.0"),
-          +            (1, 1, 1, "33.33333333333333"),
-          +            (1, 2, 0, "66.66666666666666"),
-          +            (6, 1, 0, "14.285714285714285"),
-          +            (18, 17, 2, "45.94594594594595"),
-          +            (0, 37, 0, "100.0"),
-          +        ] {
-          +            let ledger = Ledger::open(None);
-          +            let body = json!({"model":"claude-haiku-4-5","usage":{
-          +                "input_tokens":input, "cache_read_input_tokens":read,
-          +                "cache_creation_input_tokens":write
-          +            }});
-          +            row(&ledger, "anthropic", body.to_string().as_bytes());
-          +            let response = snapshot(Extension(ledger)).await;
-          +            assert_eq!(response.status(), StatusCode::OK);
-          +            let raw = to_bytes(response.into_body(), MAX_CAPTURE).await.unwrap();
-          +            let stats: Value = serde_json::from_slice(&raw).unwrap();
-          +            for scope in [
-          +                &stats["session"],
-          +                &stats["session_by_provider"]["anthropic"],
-          +                &stats["lifetime"],
-          +                &stats["lifetime_by_provider"]["anthropic"],
-          +                &stats["lifetime_by_model"]["claude-haiku-4-5"],
-          +            ] {
-          +                assert_eq!(scope["cache_hit_percent"].to_string(), expected);
-          +            }
-          +        }
-          +        let totals = Totals {
-          +            input_tokens: 2,
-          +            tokens_saved: 1,
-          +            tokens_before: 3,
-          +            tokens_after: 2,
-          +            ..Default::default()
-          +        };
-          +        for field in ["savings_percent", "compression_percent"] {
-          +            assert_eq!(totals.view()[field].to_string(), "33.33333333333333");
-          +        }
-          +    }
-          +
-          +    #[tokio::test]
-          +    async fn hourly_points_expand_utc_labels_only_on_the_wire() {
-          +        let ledger = Ledger::open(None);
-          +        let keys = ["2023-12-31T23", "2024-01-01T00", "2024-02-29T05"];
-          +        {
-          +            let mut counters = lock(&ledger.counters);
-          +            for hour in keys {
-          +                let totals = Totals {
-          +                    requests: 1,
-          +                    input_tokens: 2,
-          +                    cache_read_tokens: 1,
-          +                    ..Default::default()
-          +                };
-          +                counters.saved.hours.insert(hour.into(), totals.clone());
-          +                counters.saved.days.insert(hour[..10].into(), totals);
-          +            }
-          +            assert!(counters.saved.valid());
-          +        }
-          +        for (bucket, labels) in [
-          +            ("hour", ["2023-12-31T23:00:00Z", "2024-01-01T00:00:00Z", "2024-02-29T05:00:00Z"]),
-          +            ("day", ["2023-12-31", "2024-01-01", "2024-02-29"]),
-          +            ("week", ["2023-12-25", "2024-01-01", "2024-02-26"]),
-          +            ("month", ["2023-12", "2024-01", "2024-02"]),
-          +        ] {
-          +            let query = RawQuery(Some(format!("bucket={bucket}")));
-          +            let response = timeseries(Extension(ledger.clone()), query).await.unwrap();
-          +            assert_eq!(response.status(), StatusCode::OK);
-          +            assert_eq!(response.headers()["cache-control"], "private, no-store");
-          +            let raw = to_bytes(response.into_body(), MAX_CAPTURE).await.unwrap();
-          +            let series: Value = serde_json::from_slice(&raw).unwrap();
-          +            let points = series["points"].as_array().unwrap();
-          +            assert_eq!(points.len(), labels.len());
-          +            for (point, label) in points.iter().zip(labels) {
-          +                assert_eq!(point["timestamp"], label);
-          +                assert_eq!(point["requests"], 1);
-          +                assert_eq!(point["cache_hit_percent"].to_string(), "33.33333333333333");
-          +            }
-          +        }
-          +        let counters = lock(&ledger.counters);
-          +        assert!(counters.saved.valid());
-          +        assert!(counters.saved.hours.keys().map(String::as_str).eq(keys));
-          +    }
-          +
-               #[test]
-               fn haiku_context_includes_reads_and_writes_before_pricing_all_buckets() {
-                   for (input, read, write, expected) in [
-          diff --git a/crates/headroom-cli/src/main.rs b/crates/headroom-cli/src/main.rs
-          index c91f09cdfc1f134cb258c774d2d319be435b1616..e0072a2ce93b03f4d2786622dff4c14ba92f0503 100644
-          --- a/crates/headroom-cli/src/main.rs
-          +++ b/crates/headroom-cli/src/main.rs
-          @@ -247,13 +247,19 @@
-                   #[arg(long)]
-                   lesson: Option<String>,
-               },
-          -    /// Render a token-savings profile env.
-          +    /// Print a savings profile. Nothing is applied to the current process or proxy.
-               AgentSavings {
-          -        /// Profile name (agent-90, balanced, coding).
-          -        #[arg(default_value = "agent-90")]
-          -        profile: String,
-          -        /// Output format (shell, json).
-          -        #[arg(long, default_value = "shell")]
-          +        /// Legacy positional summary (defaults to agent-90): agent-90, balanced or coding.
-          +        #[arg(value_name = "PROFILE")]
-          +        legacy_profile: Option<String>,
-          +        /// Render the complete v0.46.0 environment instead of the legacy summary.
-          +        /// Review before applying: some settings compress user or system text
-          +        /// or allow lossy compression, so the original text may not be recoverable.
-          +        /// This command only prints the settings.
-          +        #[arg(long, value_enum, conflicts_with = "legacy_profile", value_name = "NAME")]
-          +        profile: Option<headroom_cli::misc::SavingsProfile>,
-          +        /// Output format.
-          +        #[arg(long, default_value = "shell", value_parser = ["shell", "json"])]
-                   format: String,
-               },
-               /// Show output-token reduction report.
-          @@ -575,9 +581,16 @@
-                           Ok(())
-                       }
-                   },
-          -        Commands::AgentSavings { profile, format } => {
-          -            headroom_cli::misc::agent_savings(&profile, &format)
-          -        }
-          +        Commands::AgentSavings { legacy_profile, profile, format } => match profile {
-          +            Some(name) => {
-          +                println!("{}", name.render(format == "json")?);
-          +                Ok(())
-          +            }
-          +            None => headroom_cli::misc::agent_savings(
-          +                legacy_profile.as_deref().unwrap_or("agent-90"),
-          +                &format,
-          +            ),
-          +        },
-                   Commands::OutputSavings => headroom_cli::misc::output_savings(),
-                   Commands::Dashboard { port } => headroom_cli::misc::dashboard(port),
-                   Commands::Deploy { port } => headroom_cli::misc::deploy(port),
-          @@ -1029,6 +1042,56 @@
-               use super::*;
-          =ctx=
-               const DEFAULT_ANTHROPIC: &str = "https://api.anthropic.com";
-          +
-          +    #[test]
-          +    fn agent_savings_named_profiles_do_not_replace_positional_summaries() {
-          +        let parse = |args: &[&str]| {
-          +            Cli::try_parse_from(
-          +                ["headroom", "agent-savings"]
-          +                    .into_iter()
-          +                    .chain(args.iter().copied()),
-          +            )
-          +        };
-          +        for name in ["agent-90", "balanced", "coding", "general"] {
-          +            let command = parse(&["--format=json", "--profile", name]).unwrap().command;
-          +            let Commands::AgentSavings { legacy_profile: None, profile: Some(profile), format } =
-          +                command
-          +            else {
-          +                panic!("named profile expected");
-          +            };
-          +            assert_eq!(format, "json");
-          +            let output: serde_json::Value =
-          +                serde_json::from_str(&profile.render(true).unwrap()).unwrap();
-          +            assert_eq!(output["HEADROOM_SAVINGS_PROFILE"], name);
-          +        }
-          +        assert!(matches!(
-          +            parse(&["--profile=coding"]).unwrap().command,
-          +            Commands::AgentSavings { profile: Some(_), format, .. } if format == "shell"
-          +        ));
-          +        assert!(matches!(
-          +            parse(&[]).unwrap().command,
-          +            Commands::AgentSavings { legacy_profile: None, profile: None, .. }
-          +        ));
-          +        for name in ["agent-90", "balanced", "coding"] {
-          +            assert!(matches!(
-          +                parse(&[name, "--format", "json"]).unwrap().command,
-          +                Commands::AgentSavings { legacy_profile: Some(p), profile: None, format }
-          +                    if p == name && format == "json"
-          +            ));
-          +        }
-          +        for args in [
-          +            &["--profile"][..],
-          +            &["--profile="],
-          +            &["--profile", "unknown"],
-          +            &["--profile", "Coding"],
-          +            &["--profile", "coding", "--format", "bad"],
-          +            &["coding", "--profile", "general"],
-          +            &["--profile", "general", "coding"],
-          +            &["--profile", "general", "--profile", "general"],
-          +        ] {
-          +            assert!(parse(args).is_err());
-          +        }
-          +    }
-          =ctx=
-               #[test]
-               fn savings_days_is_bounded_and_never_combines_with_reset() {
-          diff --git a/crates/headroom-cli/src/misc.rs b/crates/headroom-cli/src/misc.rs
-          index 750c8ecf7d65b3a34bcfbdde191d35168a98d4bb..b2af3d53a2f4faf9841be3fdea56a7a733fd4d79 100644
-          --- a/crates/headroom-cli/src/misc.rs
-          +++ b/crates/headroom-cli/src/misc.rs
-          @@ -106,6 +106,66 @@
-               Ok(())
-           }
-          =ctx=
-          +/// Explicit v0.46.0 profile exports (headroom/agent_savings.py at af9f752).
-          +/// These are data, not a request to load a profile, start a proxy or run a shell.
-          +#[derive(Clone, Copy, clap::ValueEnum)]
-          +pub enum SavingsProfile {
-          +    #[value(name = "agent-90")]
-          +    Agent90,
-          +    Balanced,
-          +    Coding,
-          +    General,
-          +}
-          +
-          +impl SavingsProfile {
-          +    pub fn render(self, json: bool) -> Result<String> {
-          +        use std::collections::BTreeMap;
-          +
-          +        // Keep the release's shell order. Empty cells mean "leave unset",
-          +        // never a zero ratio or an assignment that clears a caller's setting.
-          +        let column = match self {
-          +            Self::Agent90 => 0,
-          +            Self::Balanced => 1,
-          +            Self::Coding => 2,
-          +            Self::General => 3,
-          +        };
-          +        let fields = [
-          +            ("HEADROOM_MODE", ["token", "token", "cache", "token"]),
-          +            ("HEADROOM_SAVINGS_PROFILE", ["agent-90", "balanced", "coding", "general"]),
-          +            ("HEADROOM_SAVINGS_TARGET", ["0.90", "0.70", "0.50", "0.60"]),
-          +            ("HEADROOM_COMPRESS_USER_MESSAGES", ["1", "0", "1", "0"]),
-          +            ("HEADROOM_COMPRESS_SYSTEM_MESSAGES", ["1", "0", "0", "0"]),
-          +            ("HEADROOM_PROTECT_RECENT", ["2", "4", "0", "0"]),
-          +            ("HEADROOM_PROTECT_ANALYSIS_CONTEXT", ["1"; 4]),
-          +            ("HEADROOM_MIN_TOKENS", ["120", "250", "10", "25"]),
-          +            ("HEADROOM_MAX_ITEMS", ["8", "15", "15", "15"]),
-          +            ("HEADROOM_SMART_CRUSHER_COMPACTION", ["0", "1", "1", "1"]),
-          +            ("HEADROOM_FORCE_KOMPRESS", ["1", "0", "0", "0"]),
-          +            ("HEADROOM_ACCURACY_GUARD", ["strict"; 4]),
-          +            ("HEADROOM_TOOL_SEARCH", ["0", "0", "1", "0"]),
-          +            ("HEADROOM_DEDUPE", ["0", "0", "1", "0"]),
-          +            ("HEADROOM_LOSSLESS_THEN_LOSSY", ["0", "0", "1", "0"]),
-          +            ("HEADROOM_PROTECT_READS", ["0", "0", "1", "0"]),
-          +            ("HEADROOM_CODE_AWARE_ENABLED", ["1"; 4]),
-          +            ("HEADROOM_LOSSLESS", ["0"; 4]),
-          +            ("HEADROOM_TARGET_RATIO", ["0.10", "0.30", "", ""]),
-          +            ("HEADROOM_MIN_CHARS_FOR_BLOCK", ["", "", "25", ""]),
-          +        ];
-          +        let pairs = fields.into_iter().filter_map(|(key, values)| {
-          +            let value = values[column];
-          +            (!value.is_empty()).then_some((key, value))
-          +        });
-          +        if json {
-          +            return Ok(serde_json::to_string_pretty(&pairs.collect::<BTreeMap<_, _>>())?);
-          +        }
-          +        // Only reviewed literal keys and values, never text from argv or the environment.
-          +        Ok(pairs
-          +            .map(|(key, value)| format!("export {key}=\"{value}\""))
-          +            .collect::<Vec<_>>()
-          +            .join("\n"))
-          +    }
-          +}
-          +
-           /// Agent savings profile: render the env seeds for a profile.
-           pub fn agent_savings(profile: &str, format: &str) -> Result<()> {
-               let (target, ratio, min_tokens) = match profile {
-          @@ -147,6 +207,41 @@
-           #[cfg(test)]
-           mod tests {
-               #[test]
-          +    fn named_savings_exports_are_literal_and_omit_unpinned_ratios() {
-          +        use super::SavingsProfile::*;
-          +        use std::collections::BTreeMap;
-          +
-          +        for (profile, name, target, ratio, floor, mode) in [
-          +            (Agent90, "agent-90", "0.90", Some("0.10"), None, "token"),
-          +            (Balanced, "balanced", "0.70", Some("0.30"), None, "token"),
-          +            (Coding, "coding", "0.50", None, Some("25"), "cache"),
-          +            (General, "general", "0.60", None, None, "token"),
-          +        ] {
-          +            let json = profile.render(true).unwrap();
-          +            let env: BTreeMap<String, String> = serde_json::from_str(&json).unwrap();
-          +            assert_eq!(json, serde_json::to_string_pretty(&env).unwrap());
-          +            assert_eq!(env.len(), if name == "general" { 18 } else { 19 });
-          +            assert_eq!(env["HEADROOM_SAVINGS_PROFILE"], name);
-          +            assert_eq!(env["HEADROOM_SAVINGS_TARGET"], target);
-          +            assert_eq!(env["HEADROOM_MODE"], mode);
-          +            assert_eq!(env.get("HEADROOM_TARGET_RATIO").map(String::as_str), ratio);
-          +            assert_eq!(env.get("HEADROOM_MIN_CHARS_FOR_BLOCK").map(String::as_str), floor);
-          +
-          +            let shell = profile.render(false).unwrap();
-          +            assert!(shell.starts_with(&format!("export HEADROOM_MODE=\"{mode}\"\n")));
-          +            assert_eq!(shell.lines().count(), env.len());
-          +            for (key, value) in env {
-          +                assert!(key.starts_with("HEADROOM_"));
-          +                assert!(key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
-          +                assert!(!value.is_empty());
-          +                assert!(value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)));
-          +                let expected = format!("export {key}=\"{value}\"");
-          +                assert!(shell.lines().any(|line| line == expected));
-          +            }
-          +        }
-          +    }
-          +
-          +    #[test]
-               fn evals_runs() {
-                   super::evals().unwrap();
-               }
-          FN_PATCH1
-      - name: Tabular quoted-header protection diff (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH2'
+          : <<'FN_PATCH'
           diff --git a/crates/headroom-core/src/transforms/tabular.rs b/crates/headroom-core/src/transforms/tabular.rs
-          index 7e2b8d8ba1f9b493b97a124fc9025fd73a2d212a..ac21db7402ff4baeccfccb5315d038b2c45bbaa8 100644
+          index ac21db7402ff4baeccfccb5315d038b2c45bbaa8..4fccf23c2188fec2f86946b268b5c2ee85166508 100644
           --- a/crates/headroom-core/src/transforms/tabular.rs
           +++ b/crates/headroom-core/src/transforms/tabular.rs
-          @@ -87,10 +87,18 @@
-                   let header_len = match lines.iter().position(|line| is_markdown_separator(line)) {
-                       Some(sep_idx) => sep_idx + 1, // header row(s) plus the separator
-                       None => 1,
-                   };
-          +        let delimiter = detect_delimiter(content);
+          @@ -77,8 +77,8 @@
+               /// `max_rows` total table lines and elides the middle.
+               ///
+               /// The markdown `|---|` separator row (when present) is always kept.
+          -    /// Returns `None` when the text is not tabular or when no data row
+          -    /// would be dropped (fail-open passthrough).
+          +    /// Returns `None` when the text is not tabular, no data row would be
+          +    /// dropped, or a quoted delimited record is ambiguous across lines.
+               pub fn compress(&self, content: &str, max_rows: usize) -> Option<TabularResult> {
+                   if !is_tabular(content) {
+                       return None;
+          @@ -92,11 +92,35 @@
                    if has_duplicate_header(content) {
                        return None;
-          +        }
-          +        // Markdown quotes are literal. Preserve the previous Markdown path.
-          +        if let Some(delim) = delimiter {
-          +            let header = lines.iter().copied().find(|line| !line.trim().is_empty())?;
-          +            if (delim != b'|' || header_len == 1) && ambiguous_quoted_header(header, delim) {
-          +                return None;
-          +            }
+                   }
+          -        // Markdown quotes are literal. Preserve the previous Markdown path.
+          -        if let Some(delim) = delimiter {
+          -            let header = lines.iter().copied().find(|line| !line.trim().is_empty())?;
+          -            if (delim != b'|' || header_len == 1) && ambiguous_quoted_header(header, delim) {
+          -                return None;
+          +        // Leave unquoted inputs alone. Only genuine Markdown treats quotes literally.
+          +        if let Some(delim) = delimiter.filter(|_| content.contains('"')) {
+          +            if delim == b'|' && header_len > 1 {
+          +                // A pipe CSV record such as |---| is not a Markdown header.
+          +                if !framed_quoted_markdown(content) {
+          +                    return None;
+          +                }
+          +            } else {
+          +                let mut records = lines
+          +                    .iter()
+          +                    .copied()
+          +                    .skip_while(|line| line.trim().is_empty());
+          +                let header = records.next()?;
+          +                if ambiguous_quoted_header(header, delim) {
+          +                    return None;
+          +                }
+          +                // Raw delimiter counts can agree across both halves of a
+          +                // multiline field, or hide a missing cell. Never select a
+          +                // physical line unless it represents one whole record.
+          +                let width = single_line_width(header, delim)?;
+          +                for row in records {
+          +                    // A tab-only TSV row contains real empty fields.
+          +                    if row.trim().is_empty() && !(delim == b'\t' && row.contains('\t')) {
+          +                        continue;
+          +                    }
+          +                    if single_line_width(row, delim)? != width {
+          +                        return None;
+          +                    }
+          +                }
+                       }
                    }
                    let data = &lines[header_len..];
-                   let budget = max_rows.saturating_sub(header_len);
-                   if data.len() <= budget {
-          @@ -107,9 +115,8 @@
-                       .skip(data.len().saturating_sub(keep_last))
-                   {
-                       *slot = true;
-                   }
-          -        let delimiter = detect_delimiter(content);
-                   let first_separator = lines.iter().position(|line| is_markdown_separator(line));
-                   for (i, line) in data.iter().enumerate() {
-                       if is_protected_data_row(line, delimiter, first_separator, header_len + i) {
-                           keep[i] = true;
-          @@ -228,8 +235,52 @@
-           fn has_duplicate_header(content: &str) -> bool {
-               let fields = header_fields(content);
-               let mut seen = std::collections::HashSet::new();
-               fields.iter().any(|field| !seen.insert(field.to_string()))
+          @@ -278,6 +302,64 @@
+                       None => return false,
+                       Some(ch) if ch == delimiter => {}
+                       _ => return true,
+          +        }
+          +    }
           +}
           +
-          +// The raw-name guard above is deliberately retained. CSV readers also decode
-          +// quotes *before* trimming header names, so '"id",name,id' collides. Only
-          +// inspect one physical header; never guess across lines or alter row bytes.
-          +fn ambiguous_quoted_header(header: &str, delimiter: u8) -> bool {
-          +    if !header.contains('"') {
+          +// Exempt only a whole framed Markdown table. Quotes in Markdown are
+          +// literal; a lone separator-like CSV cell is not enough to switch grammars.
+          +fn framed_quoted_markdown(content: &str) -> bool {
+          +    if content.contains("\\|") {
           +        return false;
           +    }
-          +    // A BOM can be data or a transport signature. Leave that choice to the
-          +    // caller. A bare carriage return is not a trustworthy field boundary.
-          +    if header.starts_with('\u{feff}') || header.contains('\r') {
-          +        return true;
+          +    let mut lines = content.trim().lines().map(str::trim);
+          +    let (Some(header), Some(separator)) = (lines.next(), lines.next()) else {
+          +        return false;
+          +    };
+          +    let width = header.trim_matches('|').split('|').count();
+          +    let framed = |line: &str| {
+          +        line.starts_with('|')
+          +            && line.ends_with('|')
+          +            && line.trim_matches('|').split('|').count() == width
+          +    };
+          +    if width < 2 || !framed(header) || !framed(separator) || !is_markdown_separator(separator) {
+          +        return false;
           +    }
-          +    let delimiter = char::from(delimiter);
-          +    let mut seen = std::collections::HashSet::new();
-          +    let mut chars = header.chars().peekable();
+          +    let valid = separator.trim_matches('|').split('|').all(|cell| {
+          +        let cell = cell.trim();
+          +        let cell = cell.strip_prefix(':').unwrap_or(cell);
+          +        let rule = cell.strip_suffix(':').unwrap_or(cell);
+          +        rule.len() >= 2 && rule.bytes().all(|b| b == b'-')
+          +    });
+          +    valid && lines.all(|line| framed(line) && !is_markdown_separator(line))
+          +}
+          +
+          +// Validate the stricter single-line subset only. Scan each byte once without
+          +// decoding cells or allocating. An escaped quote consumes its second byte;
+          +// after a closing quote only the delimiter or end of line is unambiguous.
+          +fn single_line_width(line: &str, delimiter: u8) -> Option<usize> {
+          +    let mut bytes = line.bytes().peekable();
+          +    let mut width = 1;
           +    loop {
-          +        let mut field = String::new();
-          +        if chars.next_if_eq(&'"').is_some() {
+          +        if bytes.next_if_eq(&b'"').is_some() {
           +            loop {
-          +                match chars.next() {
-          +                    Some('"') if chars.next_if_eq(&'"').is_none() => break,
-          +                    Some(ch) => field.push(ch),
-          +                    None => return true,
+          +                match bytes.next()? {
+          +                    b'"' if bytes.next_if_eq(&b'"').is_none() => break,
+          +                    b'\r' => return None,
+          +                    _ => {}
           +                }
           +            }
           +        } else {
-          +            while let Some(ch) = chars.next_if(|&ch| ch != delimiter) {
-          +                if ch == '"' {
-          +                    return true;
+          +            while let Some(byte) = bytes.next_if(|&byte| byte != delimiter) {
+          +                if matches!(byte, b'"' | b'\r') {
+          +                    return None;
           +                }
-          +                field.push(ch);
           +            }
           +        }
-          +        if !seen.insert(field.trim().to_owned()) {
-          +            return true;
-          +        }
-          +        match chars.next() {
-          +            None => return false,
-          +            Some(ch) if ch == delimiter => {}
-          +            _ => return true,
-          +        }
-          +    }
-           }
-          =ctx=
-           fn is_protected_data_row(
-               line: &str,
-          @@ -369,8 +420,72 @@
-                   for i in 0..20 {
-                       content.push_str(&format!("{i},row{i},{i}\n"));
+          +        match bytes.next() {
+          +            None => return Some(width),
+          +            Some(byte) if byte == delimiter => width += 1,
+          +            _ => return None,
                    }
-                   assert!(TabularCompressor.compress(&content, 8).is_none());
+               }
+           }
+          @@ -485,6 +567,95 @@
+                       assert_eq!(detect_delimiter(&content), Some(b','));
+                       assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_none());
+                   }
           +    }
           +
           +    #[test]
-          +    fn decoded_duplicate_headers_keep_all_rows() {
-          +        for (header, delimiter) in [
-          +            ("\"id\",name,id", ','),
-          +            ("id,name,\" id \"", ','),
-          +            ("\"\",name,", ','),
-          +            ("\"a\"\"b\",name,\" a\"\"b \"", ','),
-          +            ("\"東京\"\tname\t東京", '\t'),
-          +            ("\"id\"|name|id", '|'),
-          +        ] {
-          +            let mut content = format!("{header}\r\n");
-          +            for i in 0..40 {
-          +                content.push_str(&format!("{i}{delimiter}row{i}{delimiter}v{i}\r\n"));
+          +    fn multiline_records_never_straddle_a_row_cut() {
+          +        for d in [',', '\t', '|'] {
+          +            for eol in ["\n", "\r\n"] {
+          +                // The two physical halves have the same raw delimiter count
+          +                // as every intact row. Exercise both cuts and the middle.
+          +                for split in [13, 25, 18] {
+          +                    let mut text = format!("id{d}name{d}value{eol}");
+          +                    for i in 0..40 {
+          +                        if i == split {
+          +                            text.push_str(&format!(
+          +                                "{i}{d}\"line{d}one{eol}line{d}two\"{d}{i}{eol}"
+          +                            ));
+          +                        } else {
+          +                            text.push_str(&format!("{i}{d}row{i}{d}{i}{eol}"));
+          +                        }
+          +                    }
+          +                    assert_eq!(detect_delimiter(&text), Some(d as u8));
+          +                    assert!(TabularCompressor.compress(&text, DEFAULT_MAX_ROWS).is_none());
+          +                }
           +            }
-          +            assert_eq!(detect_delimiter(&content), Some(delimiter as u8));
-          +            assert!(ambiguous_quoted_header(header, delimiter as u8));
-          +            assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_none());
           +        }
           +    }
           +
           +    #[test]
-          +    fn quoted_delimiters_and_escaped_quotes_are_data() {
-          +        for delimiter in [',', '\t', '|', ';'] {
-          +            let unique = format!("\"a{delimiter}b\"{delimiter}ab{delimiter}\"a\"\"b\"");
-          +            let repeated = format!("{unique}{delimiter}\" a{delimiter}b \"");
-          +            assert!(!ambiguous_quoted_header(&unique, delimiter as u8));
-          +            assert!(ambiguous_quoted_header(&repeated, delimiter as u8));
-          +        }
-          +        let content = csv_rows(40).replacen("id,name,value", "\"id\",name,\"ID\"", 1);
-          +        assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_some());
-          +    }
-          +
-          +    #[test]
-          +    fn quoted_header_controls_respect_the_detected_format() {
-          +        let table = |header: &str, row: &str| format!("{header}\r\n{}", row.repeat(40));
-          +        let repeated = table("\"a,b\",name,\" a,b \"", "\"a,b\",\"c,d\",v\r\n");
-          +        assert_eq!(detect_delimiter(&repeated), Some(b','));
-          +        assert!(TabularCompressor.compress(&repeated, DEFAULT_MAX_ROWS).is_none());
-          +        let distinct = table("\"a,b\",ab,\"a\"\"b\"", "\"a,b\",c,v\r\n");
-          +        assert!(TabularCompressor.compress(&distinct, DEFAULT_MAX_ROWS).is_some());
-          +        let markdown = table("| \"id\" | name | id |\n|---|---|---|", "| 1 | a | b |\r\n");
-          +        assert!(TabularCompressor.compress(&markdown, DEFAULT_MAX_ROWS).is_some());
-          +        // No new delimiter autodetection or compression routes.
-          +        let other = table("\"id\";name;id", "1;Alice;2\r\n");
-          +        assert_eq!(detect_delimiter(&other), None);
-          +        assert!(TabularCompressor.compress(&other, DEFAULT_MAX_ROWS).is_none());
-          +    }
-          +
-          +    #[test]
-          +    fn ambiguous_csv_headers_preserve_the_original() {
-          +        for header in [
-          +            "\"id,name,value",
-          +            "\"id\"extra,name,value",
-          +            "i\"d,name,value",
-          +            "\u{feff}\"id\",name,id",
-          +            "\u{feff}user,\"id\",id",
-          +            "\"id\rkey\",name,value",
+          +    fn quoted_ragged_or_ambiguous_records_keep_the_original() {
+          +        for row in [
+          +            "14,\"short,width\"",
+          +            "14,\"unclosed,14",
+          +            "14,\"after\"suffix,14",
+          +            "14,bare\"quote,14",
+          +            "14,\"bare\rcarriage\",14",
           +        ] {
-          +            let content = csv_rows(40).replacen("id,name,value", header, 1);
-          +            assert_eq!(detect_delimiter(&content), Some(b','));
-          +            assert!(TabularCompressor.compress(&content, DEFAULT_MAX_ROWS).is_none());
+          +            let text = csv_rows(40).replacen("14,row14,1400", row, 1);
+          +            assert_eq!(detect_delimiter(&text), Some(b','));
+          +            assert!(TabularCompressor.compress(&text, DEFAULT_MAX_ROWS).is_none());
           +        }
+          +        // Three columns in the header, four in the data, three raw commas each.
+          +        let wide = format!("\"id,key\",name,value\n{}", "1,2,3,4\n".repeat(40));
+          +        assert_eq!(detect_delimiter(&wide), Some(b','));
+          +        assert!(TabularCompressor.compress(&wide, DEFAULT_MAX_ROWS).is_none());
+          +        let pipe = format!(
+          +            "id|name|value\n|---|\n{}14|\"line|one\nline|two\"|14\n{}",
+          +            "1|row|2\n".repeat(13),
+          +            "2|row|3\n".repeat(25)
+          +        );
+          +        assert_eq!(detect_delimiter(&pipe), Some(b'|'));
+          +        assert!(TabularCompressor.compress(&pipe, DEFAULT_MAX_ROWS).is_none());
+          +        let rows = "1\t\"item\"\t2\n".repeat(20);
+          +        for gap in ["\t", " \t ", "", " ", "\t\t"] {
+          +            let tsv = format!("id\tname\tvalue\n{rows}{gap}\n{rows}");
+          +            assert_eq!(detect_delimiter(&tsv), Some(b'\t'));
+          +            let result = TabularCompressor.compress(&tsv, DEFAULT_MAX_ROWS);
+          +            assert_eq!(result.is_none(), matches!(gap, "\t" | " \t "));
+          +        }
+          +    }
+          +
+          +    #[test]
+          +    fn quoted_single_line_records_still_elide_by_budget() {
+          +        for d in [',', '\t', '|'] {
+          +            for (header, row) in [
+          +                (format!("id{d}name{d}value"), format!("1{d}Tokyo{d}4")),
+          +                (format!("id{d}name{d}value"), format!("1{d}\"Tokyo\"{d}4")),
+          +                (
+          +                    format!("\"id{d}key\"{d}name{d}value"),
+          +                    format!("1{d}\"東京{d}\"\"west\"\"\"{d}"),
+          +                ),
+          +            ] {
+          +                let data = format!("{row}\r\n").repeat(40);
+          +                let text = format!("{header}\r\n{data}");
+          +                assert_eq!(detect_delimiter(&text), Some(d as u8));
+          +                let result = TabularCompressor.compress(&text, DEFAULT_MAX_ROWS).unwrap();
+          +                assert_eq!((result.rows_total, result.rows_kept), (41, 30));
+          +                assert_eq!(result.compressed.matches(row.as_str()).count(), 29);
+          +                let hash = ccr::ccr_hash(&text);
+          +                assert!(result.compressed.ends_with(&format!(
+          +                    "\n[11 rows elided. Retrieve original: hash={hash}]"
+          +                )));
+          +            }
+          +        }
+          +        let md = format!(
+          +            "| id | name |\n| :--- | ---: |\n{}",
+          +            "| 1 | item \"A\" |\n".repeat(40)
+          +        );
+          +        assert!(TabularCompressor.compress(&md, DEFAULT_MAX_ROWS).is_some());
+          +        assert_eq!(single_line_width("1,\"\",", b','), Some(3));
+          +        assert_eq!(single_line_width("\"a,b\",c,\"d\"\"e\"", b','), Some(3));
                }
           =ctx=
                #[test]
-               fn interior_blank_and_empty_csv_rows_survive_elision() {
-          FN_PATCH2
-      - name: Standalone SDK registry diff (ctx marks one blank context space)
-        run: |
-          set -euo pipefail
-          : <<'FN_PATCH3'
-          diff --git a/adapters/python-compat/README.md b/adapters/python-compat/README.md
-          index 0c7d3cc05584d0aa873d89bb0b73391b66b507f4..ebacfe789cb7176363628159f053703010195b82 100644
-          --- a/adapters/python-compat/README.md
-          +++ b/adapters/python-compat/README.md
-          @@ -474,7 +474,35 @@ if plan is not None:
-             rather than copying them (both copy operations raise `TypeError`).
-             Do not share a returned stateful planner across clients or threads.
-          =ctx=
-          -Run `python -IB adapters/python-compat/verify_cache_dispatch.py` in the
-          +For private lookups, name a built-in planner for a provider or tier:
-          +
-          +```python
-          +from headroom_native import CacheOptimizerRegistry, OpenAICacheOptimizer
-          +
-          +registry = CacheOptimizerRegistry()
-          +registry.register("lab", OpenAICacheOptimizer)
-          +registry.register("lab-fast", OpenAICacheOptimizer)
-          +assert registry.get("lab", tier="fast") is registry.get("lab-fast")
-          +assert registry.get("lab", tier="other") is registry.get("lab")
-          +registry.unregister("lab-fast")
-          +registry.reset_to_defaults()
-          +```
-          +
-          +- Only registry **instances** support these operations. They never change
-          +  class lookups, other registries, automatic client selection or provider
-          +  routing. Only the exact three local built-in optimizer classes are allowed.
-          +  No custom factories, subclasses or plugin discovery.
-          +- Use up to 64 names including defaults, each 1–128 ASCII letters, digits,
-          +  hyphens, underscores or periods, starting with a letter or digit.
-          +  A non-`oss` tier tries `provider-tier` before `provider`. As in v0.46,
-          +  `list_providers()` returns text before the first hyphen, not full names.
-          +- `override=True` and `unregister` invalidate all cached configurations for
-          +  that exact name. `clear()` removes every registration and cached planner;
-          +  `reset_to_defaults()` replaces them with fresh built-ins. Previously
-          +  returned objects remain usable; this does not erase their contents.
-          +
-          +Run `python3 -IBS adapters/python-compat/verify_registry.py` for the local
-          +registration checks. Run `python -IB adapters/python-compat/verify_cache_dispatch.py` in the
-           pinned environment to compare configurations, lookup errors and client
-           selection without a provider transport. The full `--reference` suite
-           compares explicit plans after real Rust and SDK simulations. It does
-          diff --git a/adapters/python-compat/headroom_cache_dispatch.py b/adapters/python-compat/headroom_cache_dispatch.py
-          index c28fd7611a5953eee630ba470d4e29393200871c..34c34384dbaa2d82ac24e1bf8b118fbb4cd15edf 100644
-          --- a/adapters/python-compat/headroom_cache_dispatch.py
-          +++ b/adapters/python-compat/headroom_cache_dispatch.py
-          @@ -82,12 +82,86 @@ class _PrivateState:
-                   return self.__copy__()
-          =ctx=
-          =ctx=
-          +class _LocalAliases(_PrivateState):
-          +    """One registry's mutation API. Store built-in keys only, never caller code."""
-          +
-          +    def __init__(self, instances, lock):
-          +        self.names = {name: name for name in _BUILTINS}
-          +        self._instances = instances
-          +        self._lock = lock
-          +
-          +    @staticmethod
-          +    def _check(name):
-          +        if type(name) is not str:
-          +            raise TypeError("expected a built-in str")
-          +        if (not 1 <= len(name) <= 128 or not name.isascii() or not name[0].isalnum()
-          +                or any(not c.isalnum() and c not in "-_." for c in name)):
-          +            raise ValueError("expected a short ASCII optimizer name")
-          +
-          +    def list_all(self) -> list[str]:
-          +        with self._lock:
-          +            return sorted(self.names)
-          +
-          +    def list_providers(self) -> list[str]:
-          +        return sorted({name.partition("-")[0] for name in self.list_all()})
-          +
-          +    def is_registered(self, name: str) -> bool:
-          +        with self._lock:
-          +            return type(name) is str and name in self.names
-          +
-          +    def _evict(self, name):
-          +        for key in tuple(self._instances):
-          +            if key[0] == name:
-          +                del self._instances[key]
-          +
-          +    def register(
-          +        self, name: str, optimizer_class: type[BaseCacheOptimizer], *, override: bool = False,
-          +    ) -> None:
-          +        self._check(name)
-          +        if type(override) is not bool:
-          +            raise TypeError("expected a boolean override")
-          +        target = next((key for key, factory in _BUILTINS.items() if factory is optimizer_class), None)
-          +        if target is None:
-          +            raise TypeError("only built-in local cache optimizers can be registered")
-          +        with self._lock:
-          +            if name in self.names and not override:
-          +                raise ValueError(f"Optimizer '{name}' already registered. Use override=True to replace.")
-          +            if name not in self.names and len(self.names) >= 64:
-          +                raise ValueError("at most 64 optimizer registrations per registry")
-          +            self.names[name] = target
-          +            self._evict(name)
-          +
-          +    def unregister(self, name: str) -> None:
-          +        self._check(name)
-          +        with self._lock:
-          +            self.names.pop(name, None)
-          +            self._evict(name)
-          +
-          +    def clear(self) -> None:
-          +        with self._lock:
-          +            self.names.clear()
-          +            self._instances.clear()
-          +
-          +    def reset_to_defaults(self) -> None:
-          +        with self._lock:
-          +            self.names = {name: name for name in _BUILTINS}
-          +            self._instances.clear()
-          +
-          +
-           class CacheOptimizerRegistry(_PrivateState):
-          -    """Read-only built-ins. Instance-local lookup cache, no process-global state."""
-          +    """Class lookups stay read-only. Instances can name built-in local plans."""
-          =ctx=
-               def __init__(self):
-                   self._instances = OrderedDict()
-                   self._lock = Lock()
-          +        self._aliases = _LocalAliases(self._instances, self._lock)
-          +        self.register = self._aliases.register
-          +        self.unregister = self._aliases.unregister
-          +        self.clear = self._aliases.clear
-          +        self.reset_to_defaults = self._aliases.reset_to_defaults
-          +        self.list_all = self._aliases.list_all
-          +        self.list_providers = self._aliases.list_providers
-          +        self.is_registered = self._aliases.is_registered
-          =ctx=
-               @staticmethod
-               def list_all() -> list[str]:
-          @@ -107,15 +181,27 @@ class CacheOptimizerRegistry(_PrivateState):
-               ) -> BaseCacheOptimizer:
-                   if type(provider) is not str or type(tier) is not str or type(cached) is not bool:
-                       raise TypeError("expected built-in provider, tier and cache flag")
-          -        # No tier-specific registrations, so every tier falls back to OSS.
-          -        factory = _BUILTINS.get(provider)
-          -        if factory is None:
-          -            raise KeyError(f"No optimizer registered for '{provider}'. Available: {list(_BUILTINS)}")
-          -        settings = _snapshot(config)
-          -        if self is None or not cached:
-          -            return factory(settings)
-          -        key = (provider, id(config))
-          +        if self is None:
-          +            factory = _BUILTINS.get(provider)
-          +            if factory is None:
-          +                raise KeyError(f"No optimizer registered for '{provider}'. Available: {list(_BUILTINS)}")
-          +            return factory(_snapshot(config))
-          +
-                   with self._lock:
-          +            names = self._aliases.names
-          +            # A missing tier and the explicit OSS lookup share one registration.
-          +            name = provider
-          +            if tier != "oss" and len(provider) + len(tier) < 128:
-          +                candidate = f"{provider}-{tier}"
-          +                if candidate in names:
-          +                    name = candidate
-          +            if name not in names:
-          +                raise KeyError(f"No optimizer registered for '{name}'. Available: {list(names)}")
-          +            factory = _BUILTINS[names[name]]
-          +            settings = _snapshot(config)
-          +            if not cached:
-          +                return factory(settings)
-          +            key = (name, id(config))
-                       record = self._instances.get(key)
-                       if record and (record[0] is None or record[0]() is config) and record[1] == settings:
-                           self._instances.move_to_end(key)
-          diff --git a/adapters/python-compat/verify_registry.py b/adapters/python-compat/verify_registry.py
-          new file mode 100644
-          index 0000000000000000000000000000000000000000..e10bd57855194906701e6007b4f16f558f702c3d
-          --- /dev/null
-          +++ b/adapters/python-compat/verify_registry.py
-          @@ -0,0 +1,147 @@
-          +"""Offline registry lifecycle checks: python3 -IBS verify_registry.py."""
-          +
-          +from __future__ import annotations
-          +
-          +from concurrent.futures import ThreadPoolExecutor
-          +from pathlib import Path
-          +import sys
-          +import unittest
-          +
-          +
-          +class RegistryTests(unittest.TestCase):
-          +    def test_tiers_and_reports(self):
-          +        local = sdk.CacheOptimizerRegistry()
-          +        base = local.get("openai")
-          +        self.assertIs(local.get("openai", tier="enterprise"), base)
-          +        local.register("openai-enterprise", sdk.GoogleCacheOptimizer)
-          +        self.assertIs(local.get("openai", tier="oss"), base)
-          +        paid = local.get("openai", tier="enterprise")
-          +        self.assertIs(paid, local.get("openai-enterprise"))
-          +        self.assertIsNot(paid, local.get("google"))
-          +        self.assertIsNot(paid, local.get("openai", tier="enterprise", cached=False))
-          +        self.assertEqual(paid.provider, "google")
-          +        self.assertEqual(local.list_providers(), ["anthropic", "google", "openai"])
-          +        self.assertIn("openai-enterprise", local.list_all())
-          +        local.register("demo-fast-v2", sdk.AnthropicCacheOptimizer)
-          +        self.assertIn("demo", local.list_providers())
-          +        self.assertIs(local.get("demo", tier="fast-v2"), local.get("demo-fast-v2"))
-          +        self.assertRaises(KeyError, local.get, "demo")
-          +        local.unregister("openai-enterprise")
-          +        self.assertIs(local.get("openai", tier="enterprise"), base)
-          +
-          +    def test_exact_invalidation(self):
-          +        local = sdk.CacheOptimizerRegistry()
-          +        local.register("lab", sdk.GoogleCacheOptimizer)
-          +        local.register("lab-fast", sdk.GoogleCacheOptimizer)
-          +        a, b = sdk.CacheConfig(), sdk.CacheConfig()
-          +        configs = (None, a, b)
-          +        original = [local.get("lab", config=cfg) for cfg in configs]
-          +        tier = local.get("lab", tier="fast", config=a)
-          +        with self.assertRaisesRegex(ValueError, "already registered"):
-          +            local.register("lab", sdk.OpenAICacheOptimizer)
-          +        for cfg, prev in zip(configs, original, strict=True):
-          +            self.assertIs(local.get("lab", config=cfg), prev)
-          +        local.register("lab", sdk.GoogleCacheOptimizer, override=True)
-          +        for cfg, prev in zip(configs, original, strict=True):
-          +            self.assertIsNot(local.get("lab", config=cfg), prev)
-          +        local.register("lab", sdk.OpenAICacheOptimizer, override=True)
-          +        self.assertEqual(local.get("lab", config=a).provider, "openai")
-          +        self.assertIs(tier, local.get("lab-fast", config=a))
-          +        a.min_cacheable_tokens += 1
-          +        self.assertIsNot(tier, local.get("lab-fast", config=a))
-          +        local.unregister("lab")
-          +        local.unregister("lab")
-          +        self.assertRaises(KeyError, local.get, "lab")
-          +        self.assertEqual(local.get("lab", tier="fast").provider, "google")
-          +
-          +    def test_registry_lifetime(self):
-          +        kind = sdk.CacheOptimizerRegistry
-          +        local, separate = kind(), kind()
-          +        builtin = local.get("openai")
-          +        other = separate.get("openai")
-          +        local.register("openai", sdk.GoogleCacheOptimizer, override=True)
-          +        local.register("local", sdk.GoogleCacheOptimizer)
-          +        self.assertEqual(local.get("openai").provider, "google")
-          +        for owner in (kind, separate):
-          +            self.assertFalse(owner.is_registered("local"))
-          +            self.assertEqual(owner.get("openai").provider, "openai")
-          +        for name in ("register", "unregister", "clear", "reset_to_defaults"):
-          +            self.assertFalse(hasattr(kind, name))
-          +        self.assertIsNot(kind.get("openai"), kind.get("openai"))
-          +        local.clear()
-          +        self.assertEqual(local.list_all(), [])
-          +        self.assertRaises(KeyError, local.get, "openai")
-          +        local.register("openai", sdk.OpenAICacheOptimizer)
-          +        restored = local.get("openai")
-          +        self.assertIsNot(restored, builtin)
-          +        local.reset_to_defaults()
-          +        self.assertIsNot(restored, local.get("openai"))
-          +        self.assertIs(other, separate.get("openai"))
-          +        self.assertEqual(local.list_all(), kind.list_all())
-          +
-          +    def test_only_exact_local_builtins(self):
-          +        class Foreign:
-          +            def __eq__(self, other):
-          +                raise AssertionError("foreign comparison")
-          +
-          +            def __call__(self, *args):
-          +                raise AssertionError("foreign factory")
-          +
-          +        class Subclass(sdk.OpenAICacheOptimizer):
-          +            pass
-          +
-          +        local = sdk.CacheOptimizerRegistry()
-          +        original = local.get("openai")
-          +        for value in (Foreign(), Foreign, Subclass, original, "openai", None):
-          +            self.assertRaises(TypeError, local.register, "openai", value, override=True)
-          +        self.assertRaises(TypeError, local.register, "openai", sdk.GoogleCacheOptimizer, override=1)
-          +        self.assertRaises(TypeError, local.register, Foreign(), sdk.OpenAICacheOptimizer)
-          +        self.assertRaises(TypeError, local.unregister, Foreign())
-          +        self.assertRaises(KeyError, local.get, "missing", config=Foreign())
-          +        self.assertRaises(TypeError, local.get, "openai", config=Foreign())
-          +        self.assertIs(original, local.get("openai"))
-          +        for name in ("", "-", "a b", "日本", "A" * 129):
-          +            self.assertRaises(ValueError, local.register, name, sdk.GoogleCacheOptimizer)
-          +        local.register("A" * 128, sdk.GoogleCacheOptimizer)
-          +        self.assertIs(local.get("A" * 128), local.get("A" * 128))
-          +        local.register("B" * 126 + "-x", sdk.AnthropicCacheOptimizer)
-          +        self.assertIs(local.get("B" * 126, tier="x"), local.get("B" * 126 + "-x"))
-          +
-          +    def test_capacity_and_reuse(self):
-          +        local = sdk.CacheOptimizerRegistry()
-          +        for i in range(61):
-          +            local.register(f"test{i}", sdk.AnthropicCacheOptimizer)
-          +        self.assertEqual(len(local.list_all()), 64)
-          +        self.assertRaises(ValueError, local.register, "extra", sdk.OpenAICacheOptimizer)
-          +        local.register("test0", sdk.GoogleCacheOptimizer, override=True)
-          +        self.assertEqual(local.get("test0").provider, "google")
-          +        local.unregister("test0")
-          +        local.register("extra", sdk.OpenAICacheOptimizer)
-          +        self.assertEqual(len(local.list_all()), 64)
-          +
-          +    def test_duplicate_registration_is_atomic(self):
-          +        reg = sdk.CacheOptimizerRegistry()
-          +
-          +        def insert(_):
-          +            try:
-          +                reg.register("dup", sdk.OpenAICacheOptimizer)
-          +                return True
-          +            except ValueError:
-          +                return False
-          +
-          +        with ThreadPoolExecutor(max_workers=4) as pool:
-          +            self.assertEqual(sum(pool.map(insert, range(16))), 1)
-          +            resolved = list(pool.map(reg.get, ["dup"] * 16))
-          +        self.assertTrue(all(planner is resolved[0] for planner in resolved))
-          +
-          +
-          +if __name__ == "__main__":
-          +    if not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__):
-          +        raise SystemExit("run with python3 -IBS")
-          +    sys.path.insert(0, str(Path(__file__).resolve().parent))
-          +    from verify_native import NoBridge
-          +
-          +    sys.meta_path.insert(0, NoBridge())
-          +    import headroom_native as sdk
-          +
-          +    unittest.main()
-          FN_PATCH3
+          FN_PATCH
       - name: Isolated 249 node verifier and archive manifest
         run: |
           set -euo pipefail
@@ -1421,11 +806,11 @@ jobs:
               need(not interrupted)
               return result
           FN_OWNER
-      - name: Bound source, verified compiler, locked graph and fresh CLI
+      - name: Verify the published product, one-file delta, compiler and locked graph
         run: |
           set -euo pipefail
           : <<'FN_BUILD'
-          """Build only the sealed scratch product. Workspace regression is separate from the offline CLI proof."""
+          """Build only the sealed scratch product. Only the direct Tabular source can change."""
           import hashlib, os, re, shutil, stat, sys
           from pathlib import Path as P
 
@@ -1434,21 +819,15 @@ jobs:
           S,D = T/"phase-a",T/"dense-work"
           R = S/"product"
           PY = P("/usr/bin/python3.12")
-          WORKING = "53779495d554a1a3235c3c7577589d0e94661edf"
-          BASE = "c66d01db037f474e1f83a3151ea57008c6ba87e2"
-          TREE = "ee8d362d96a95669e8ab1fae1cc7e34450ab6dea"
-          PATCH = "ff36305b4b954ce37283b9f4f5be4ffac7d1646a32383e31aca6c4bb752ebf4d"
+          WORKING = "991d12bea67ed93601371515e86c402bca851c28"
+          BASE = "ee8d362d96a95669e8ab1fae1cc7e34450ab6dea"
+          TREE = "28974170e6fe2724d8da097d20f5fce66152f5b5"
+          PATCH = "30c9b5caabbca063a52bae382b59f41fcda61e68a48298f7bb3757e11b08a23c"
           BASE_LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
           LOCK = "01a23ac96e1bc9f15030e5ba485c5d961993bc9a0664024c41d48272a1a7da64"
-          CHANGES = {
-              "crates/headroom-proxy/src/fixed_observability.rs": "3352771116327312b663d5b2d9c3580c6e7cdb49",
-              "crates/headroom-cli/src/main.rs": "e0072a2ce93b03f4d2786622dff4c14ba92f0503",
-              "crates/headroom-cli/src/misc.rs": "b2af3d53a2f4faf9841be3fdea56a7a733fd4d79",
-              "crates/headroom-core/src/transforms/tabular.rs": "ac21db7402ff4baeccfccb5315d038b2c45bbaa8",
-              "adapters/python-compat/README.md": "ebacfe789cb7176363628159f053703010195b82",
-              "adapters/python-compat/headroom_cache_dispatch.py": "34c34384dbaa2d82ac24e1bf8b118fbb4cd15edf",
-              "adapters/python-compat/verify_registry.py": "e10bd57855194906701e6007b4f16f558f702c3d"
-          }
+          TABLE = "crates/headroom-core/src/transforms/tabular.rs"
+          ORIGINAL = "ac21db7402ff4baeccfccb5315d038b2c45bbaa8"
+          REVISED = "4fccf23c2188fec2f86946b268b5c2ee85166508"
           CI = {
               "verify_dense_cargo_046.py":"aa09e7294a2327150577cc3b8e8b9a112559de14f6a1ca1168c5311e2a16bf43",
               "verify_icu046.py":"5427c3d54e26c7dce8441bb7207a93c1ba408cf284b2f82da2704038e53a128b",
@@ -1508,8 +887,8 @@ jobs:
               git("fetch","--quiet","--no-tags","--no-recurse-submodules","--no-auto-maintenance","--depth=2",
                   "https://github.com/sahenjp/headroom.git",WORKING,timeout=120)
               need(git("show","-s","--format=%H %T %P","FETCH_HEAD").decode().split()==[WORKING,BASE,
-                   "b42fad5e1dec89893bc30220c2f5465caa983c73"])
-              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"a8f71785e25320c2bcc46bdd687ce13ae4886bd2\n")
+                   "53779495d554a1a3235c3c7577589d0e94661edf"])
+              need(git("rev-parse","FETCH_HEAD^1^{tree}")==b"c66d01db037f474e1f83a3151ea57008c6ba87e2\n")
               git("read-tree",WORKING)
               need(git("write-tree")==BASE.encode()+b"\n" and not list(R.iterdir()))
               git("checkout-index","--all")
@@ -1549,9 +928,9 @@ jobs:
               need(base in (R,S/"graph") and (base!=R or not os.path.lexists(base/".github")))
               need(scan(base).hex()==(TREE if patched else BASE) and digest(base/"Cargo.lock")==(LOCK if patched else BASE_LOCK))
               need(ci==(GRAPH_CI if base==S/"graph" else {}))
-              need(len(seen)==(308 if patched else 307) and len(proof)==(63 if patched else 62))
+              need(len(seen)==308 and len(proof)==63)
               need(digest(base/"scripts/compat_046.py")=="03ffd9791cab7cd6e359a6a1e19999be4156a9aff916b200b7ae6485909b8f3d")
-              expected = "bdf607619cee81a5a5a426a4db92adb0b1c189be0d5db3eb883273fdc8bb7f8c" if patched else "bcf7304be44206d1ed14ff06fc9b2964078155c8ff7d753d66b204757331f57f"
+              expected = "bdf607619cee81a5a5a426a4db92adb0b1c189be0d5db3eb883273fdc8bb7f8c"
               need(hashlib.sha256("".join(s for _,s in sorted(proof)).encode()).hexdigest()==expected)
               return seen
 
@@ -1569,7 +948,7 @@ jobs:
               roots.both()
               TOOL = S/"rustup/toolchains"/(rust+"-x86_64-unknown-linux-gnu")
               BIN = TOOL/"bin"
-              need((rust in REVS or rust=="sdk") and re.fullmatch("[a-f0-9]{40}",rev) and re.fullmatch("[0-9]{1,20}",run))
+              need(rust in REVS and re.fullmatch("[a-f0-9]{40}",rev) and re.fullmatch("[0-9]{1,20}",run))
               need(__debug__ and sys.flags.isolated and sys.flags.no_site and sys.version_info[:3]==(3,12,3))
               need(os.getuid()!=0 and P(sys.executable)==PY and P.cwd()==W and S.resolve(strict=True)==S)
               need(S.stat().st_mode&0o777==0o700 and shutil.disk_usage(T).free>=10*1024**3)
@@ -1580,24 +959,21 @@ jobs:
               published()
               stage = "patch"
               old = source(False)
+              need(digest(R/TABLE)=="9ef661d5fd4e7d83e10c49526d9aeb56b92341febb0bc2bfbf371be3d0095034")
               lines = encoded.split(b"\n")
-              need(len(encoded)==37205 and lines.count(b"=ctx=")==11 and not lines[-1])
+              need(len(encoded)==9596 and lines.count(b"=ctx=")==1 and not lines[-1])
               data = b"\n".join(b" " if x==b"=ctx=" else x for x in lines)
-              need(len(data)==37161 and hashlib.sha256(data).hexdigest()==PATCH)
-              patch = S/"integrated.patch"
+              need(len(data)==9592 and hashlib.sha256(data).hexdigest()==PATCH)
+              patch = S/"tabular.patch"
               with patch.open("xb") as f:
                   f.write(data)
               for flags in (["--check"],[]):
                   need(digest(patch)==PATCH)
                   invoke("git","apply","--no-index","--whitespace=error-all",*flags,patch)
               updated = source()
-              need(updated.keys()==old.keys()|{"adapters/python-compat/verify_registry.py"})
-              need({k:v for k,v in updated.items() if old.get(k)!=v}=={k:(b"100644",v) for k,v in CHANGES.items()})
-              if rust=="sdk":
-                  need(setup is None and graph is None)
-                  checked(rev)
-                  roots.both()
-                  return None
+              need(old[TABLE]==(b"100644",ORIGINAL) and old.keys()==updated.keys())
+              need({k:v for k,v in updated.items() if old[k]!=v}=={TABLE:(b"100644",REVISED)})
+              need(digest(R/TABLE)=="e625a464f307c0af489d4915496537a2e3a6869c7d291c4ce66a3e45c81bde57")
               stage = "rustup"
               need(setup.is_absolute() and setup.name=="rustup" and setup.is_file() and os.access(setup,os.X_OK))
               invoke(setup,"toolchain","install",rust,"--profile","minimal","--no-self-update",timeout=150,
@@ -1645,158 +1021,53 @@ jobs:
                   magic = f.read(20)
                   need(magic[:6]==b"\x7fELF\x02\x01" and magic[18:]==b">\x00")
               sha = digest(binary)
-              receipt = ":".join(("r4",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
+              receipt = ":".join(("tb1",rust,run,"1",rev,WORKING,BASE,TREE,PATCH,LOCK,GRAPH_CI["verify_dense_cargo_046.py"],*REVS[rust],str(st.st_size),sha))
               roots.both()
               return receipt
           FN_BUILD
-      - name: Local wrapper smoke with inert children and no external provider
-        run: |
-          set -euo pipefail
-          : <<'FN_SMOKE'
-          """Smoke the newly built binary with local-only discovery and inert stand-ins."""
-          import os, socket, stat, subprocess, sys, threading
-          from hashlib import sha256
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          _, binary, pin, work = sys.argv
-          binary,work = Path(binary),Path(work)
-          need(binary.resolve(strict=True)==binary and work.resolve(strict=True)==work and Path.cwd()==work)
-          need(binary.is_file() and not list(work.iterdir()) and stat.S_IMODE(work.stat().st_mode)==0o700)
-          need(sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode)
-          def identity():
-              with binary.open("rb") as f:
-                  import hashlib
-                  need(hashlib.file_digest(f,"sha256").hexdigest()==pin)
-          identity()
-          binpath = work/"stubs"
-          binpath.mkdir(mode=0o700)
-          marker=work/"called"
-          # Builtins only. No vendor binaries, configuration, login, or live API requests.
-          stub=b"""#!/bin/sh
-          set -eu
-          printf 'invoked' > called
-          test -z "${HEADROOM_PROXY_TOKEN+x}"
-          case "$0" in
-            */agy)
-              test "$AGY_LLM_GATEWAY_URL" = "$EXPECTED/agy/v1"
-              test "$AGY_LLM_GATEWAY_WIRE_PROTOCOL" = openai
-              test "$AGY_LLM_GATEWAY_API_KEY" = demo-key
-              test "$AGY_LLM_GATEWAY_MODELS" = demo-model
-              ;;
-            */grok)
-              test "$GROK_XAI_API_BASE_URL" = "$EXPECTED/xai/v1"
-              test "$GROK_CLI_CHAT_PROXY_BASE_URL" = "$EXPECTED/grok/v1"
-              ;;
-            */codex)
-              test "$1" = -c && test "$2" = 'model_provider="headroom"' && test "$3" = -c || exit 3
-              if test "$MODE" = chatgpt; then
-                test -z "${OPENAI_BASE_URL+x}"
-              else
-                test "$OPENAI_BASE_URL" = "$EXPECTED/v1"
-              fi
-              case "$4" in
-                *"base_url=\\\"$EXPECTED/$MODE\\\""*'supports_websockets=false'*) ;;
-                *) exit 4 ;;
-              esac
-              shift 4
-              ;;
-            *) exit 5 ;;
-          esac
-          test "$#" = 2 && test "$1" = exec && test "$2" = 'local only' || exit 6
-          printf 'stub-ok'
-          """
-          for tool in ("grok","codex","agy"):
-              p=binpath/tool
-              with p.open("xb") as file:
-                  file.write(stub)
-              p.chmod(0o700)
-
-          def run(tool,mode,status,routes,success):
-              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
-                  listener.bind(("127.0.0.1",0))
-                  listener.listen(1)
-                  listener.settimeout(6)
-                  port=str(listener.getsockname()[1])
-                  base="http://127.0.0.1:"+port
-                  env=dict(PATH=str(binpath), HOME=str(work), LANG="C.UTF-8", HEADROOM_PROJECT="fixture",
-                           MODE=mode, EXPECTED=base, HEADROOM_OFFLINE="1", AWS_EC2_METADATA_DISABLED="true")
-                  if tool=="agy":
-                      env.update(AGY_LLM_GATEWAY_URL="https://api.openai.com/v1",
-                                 AGY_LLM_GATEWAY_API_KEY="demo-key",AGY_LLM_GATEWAY_MODELS="demo-model")
-                  args=[binary,"wrap",tool,"--port",port]
-                  if mode=="chatgpt":
-                      env["OPENAI_BASE_URL"]="unused"
-                      args.append("--chatgpt")
-                  args.extend(("--","exec","local only"))
-                  seen=[]
-                  def serve():
-                      conn,addr=listener.accept()
-                      with conn:
-                          need(addr[0]=="127.0.0.1")
-                          conn.settimeout(4)
-                          data=b""
-                          while b"\r\n\r\n" not in data:
-                              chunk=conn.recv(1024)
-                              need(chunk and len(data)+len(chunk)<8192)
-                              data+=chunk
-                          need(data.startswith(b"HEAD /health HTTP/1.1\r\n") and data.endswith(b"\r\n\r\n"))
-                          need(all(k not in data.lower() for k in (b"authorization:",b"x-headroom-token:",
-                              b"x-headroom-proxy-token:",b"demo-key")))
-                          info="x-headroom-wrap: "+routes+"\r\n" if routes else ""
-                          conn.sendall(("HTTP/1.1 "+status+"\r\n"+info+"Content-Length: 0\r\nConnection: close\r\n\r\n").encode())
-                          seen.append(True)
-                  server=threading.Thread(target=serve,daemon=True)
-                  server.start()
-                  need(not os.path.lexists(marker))
-                  result=subprocess.run(args,cwd=work,env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=9)
-                  server.join(7)
-                  need(not server.is_alive() and seen==[True])
-                  need(b"demo-key" not in result.stdout+result.stderr)
-                  if success:
-                      need(result.returncode==0 and result.stdout==b"stub-ok" and marker.read_bytes()==b"invoked")
-                      marker.unlink()
-                  else:
-                      need(result.returncode!=0 and not result.stdout and not os.path.lexists(marker))
-                      need(b"requires an updated Headroom listener" in result.stderr)
-
-          for tool,mode in (("grok","grok"),("codex","v1"),("codex","chatgpt"),("agy","agy")):
-              run(tool,mode,"200 OK","agents-openai-v1",True)
-              run(tool,mode,"401 Unauthorized","",False)
-          run("agy","agy","200 OK","agents-v1",False)
-          identity()
-          print("WRAP13:4:5")
-          FN_SMOKE
-      - name: Named workspace suite, live CLI rendering, metric history and unchanged SDK import guards
+      - name: Retain 845 prior names and require all 17 direct Tabular tests
         run: |
           set -euo pipefail
           : <<'FN_REGRESS'
-          """Pin all 837 previous tests plus eight scoped R4 cases. Retain both import orders."""
-          import hashlib, os, re, shutil, stat, time
+          """TB1: direct Tabular 14 + 3 anchored in the workspace's 845 + 3 names.
+          Historical R4 pin observed on both toolchains in run 49404981440.
+          No alteration of any gate or use of a previous pass as a new result.
+          """
+          import hashlib, re, time
 
-          OLD = "f26aba6e85ad55eb2a152caef6da707a5e34b53198df44399d91fb23455bdfef"
-          CLI = "cf34ed90a353bc94b65d391ed69eb6130574b6ad789bfcad7ac564f7220ee2cd"
-          EXTRA = {"expand_046::tests::exact_wire_and_numeric_tokens","expand_046::tests::byte_limits_and_framing"}
-          ORIGINAL = "35937f595aebc51ac7b4279744a8853c73e01712182084a99e5f0da5657a3deb"
-          FACTOR = {"expand_046::tests::factor_preserves_rejected_tied_and_larger_inputs",
-                    "expand_046::tests::factor_keeps_order_and_number_tokens"}
+          PREFIX = "transforms::tabular::tests::"
+          R4 = "2cccad10eee6277e937c0df8776990fe7b7d0522fb4747b323fa5a1f25c58f81"
+          ORIGINAL = {PREFIX+n for n in """detects_csv_and_elides_middle_rows
+          compresses_tsv
+          compresses_markdown_tables_keeping_separator
+          duplicate_header_names_pass_through_verbatim
+          decoded_duplicate_headers_keep_all_rows
+          quoted_delimiters_and_escaped_quotes_are_data
+          quoted_header_controls_respect_the_detected_format
+          ambiguous_csv_headers_preserve_the_original
+          interior_blank_and_empty_csv_rows_survive_elision
+          separator_like_markdown_data_rows_are_preserved
+          fixed_width_tables_use_header_column_boundaries
+          small_table_passes_through
+          prose_is_not_tabular
+          detect_delimiter_prefers_commas_then_tabs_then_pipes
+          """.splitlines()}
+          ADDED = {PREFIX+n for n in """multiline_records_never_straddle_a_row_cut
+          quoted_ragged_or_ambiguous_records_keep_the_original
+          quoted_single_line_records_still_elide_by_budget
+          """.splitlines()}
+          DIRECT = ORIGINAL | ADDED
           stage = "preflight"
 
           def need(ok):
               if not ok:
                   raise ValueError()
 
-          def sha(raw):
-              return hashlib.sha256(raw).hexdigest()
-
           def names_pin(names):
-              return sha("".join(n+"\n" for n in sorted(names)).encode())
+              return hashlib.sha256("".join(n+"\n" for n in sorted(names)).encode()).hexdigest()
 
           def validate(log):
-              # Each original name exactly once; no invented summary or replacement.
+              # Same exact per-suite libtest checks as R4 plus all 17 direct test names.
               text = log.decode("utf-8")
               summary = r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
               tests = r"^test (.+) \.\.\. ok$"
@@ -1808,408 +1079,41 @@ jobs:
                   all_names.extend(names)
                   pos = m.end()
               need(len(groups)==text.count("test result:")==29 and not re.search(tests,text[pos:],re.M))
-              required = set("""misc::tests::named_savings_exports_are_literal_and_omit_unpinned_ratios
-          server::fixed_origin::fixed_observability::tests::cache_hit_percent_uses_the_native_json_number_in_every_scope
-          server::fixed_origin::fixed_observability::tests::hourly_points_expand_utc_labels_only_on_the_wire
-          tests::agent_savings_named_profiles_do_not_replace_positional_summaries
-          transforms::tabular::tests::ambiguous_csv_headers_preserve_the_original
-          transforms::tabular::tests::decoded_duplicate_headers_keep_all_rows
-          transforms::tabular::tests::quoted_delimiters_and_escaped_quotes_are_data
-          transforms::tabular::tests::quoted_header_controls_respect_the_detected_format
-          """.splitlines())
-              need(len(required)==8 and names_pin(required)=="16160af84b19f58cb7e0816fc31d368046ae012ed105c530c31ee3cfc4636b57")
-              need(len(all_names)==len(set(all_names))==845 and required<=set(all_names))
-              for anchor,prefix in (
-                  ("tests::savings_days_is_bounded_and_never_combines_with_reset","tests::"),
-                  ("misc::tests::evals_runs","misc::"),
-                  ("server::tests::model_ids_are_sanitized","server::"),
-                  ("transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors","transforms::"),
-              ):
-                  group, = [g for g in groups if anchor in g]
-                  need(group & required == {n for n in required if n.startswith(prefix)})
-              complete=names_pin(all_names)
-              groups=[g-required for g in groups]
-              all_names=[n for n in all_names if n not in required]
-              need(names_pin(all_names)=="c92895bab90b31e0683f38e91466dcb0ab3cba9dad27af00dfed64f666d4d373")
-              need(len(all_names)==len(set(all_names))==837)
-              delta = set("""rounds::wire_046::default_role_matches_release_create_bytes_with_only_caller_poll
-          rounds::wire_046::default_role_preserves_other_shapes_and_configured_listeners
-          """.splitlines())
-              need(len(delta)==2 and names_pin(delta)=="13e160add8218f5fc06003bc29aca5f84f676c7ace60f319360e754dead447b4")
-              gemini, = [g for g in groups if "rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings" in g]
-              need(delta <= gemini)
-              retained835 = set(all_names)-delta
-              need(len(retained835)==835 and names_pin(retained835)=="180251151945fe7b7705401c53d699164c06311b080270f6854a5aa12c4598ca")
-              wave = set("""native_proxy::tests::bedrock_crc_is_explicit_and_cannot_disable_verification
-          native_proxy::tests::vertex_region_is_scoped_to_an_explicit_project_and_cli_wins
-          rounds::wire_046::format_only_is_explicit_atomic_and_skips_files_bypass_and_lossless
-          rounds::wire_046::format_only_matches_pinned_inline_bytes_without_retrieval_or_savings
-          server::fixed_origin::fixed_compression::tests::local_tables_change_only_the_unmarked_paired_result_string
-          server::fixed_origin::fixed_compression::tests::paired_tables_decline_protected_ambiguous_and_unmatched_turns
-          server::fixed_origin::fixed_eventstream::tests::complete_binary_frames_survive_fragmentation_and_coalescing
-          server::fixed_origin::fixed_eventstream::tests::incomplete_or_corrupt_binary_frames_are_never_emitted
-          server::fixed_origin::fixed_eventstream::tests::only_binary_bedrock_streaming_posts_are_selected
-          server::fixed_origin::fixed_rollout::tests::library_default_keeps_the_stream_on_without_inventing_a_request
-          """.splitlines())
-              need(len(wave)==10 and names_pin(wave)=="9b4583cc55adb523a6548e672636208fafe03b5aedd22df9f364c46a174adfb2")
-              need(wave <= retained835)
-              for representative,prefix in (
-                  ("native_proxy::tests::sizes_and_deadlines_are_bounded_and_explicit","native_proxy::tests::"),
-                  ("server::tests::model_ids_are_sanitized","server::fixed_origin::"),
-                  ("rounds::wire_046::release_threshold_updates_only_the_sample_and_reuses_one_replay","rounds::wire_046::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & wave == {n for n in wave if n.startswith(prefix)})
-              retained825 = retained835-wave
-              need(len(retained825)==825 and names_pin(retained825)=="314dff5bd66cfc28321fb2b6be59b7c7a5bd433da68410942c711631a050938e")
-              search = set("""transforms::search_compressor::tests::retained_rows_preserve_individual_line_endings
-          transforms::search_compressor::tests::crlf_does_not_change_keyword_selection_or_grouped_output
-          compress_request::tests::search_preview_without_a_marker_preserves_every_match
-          compress_request::tests::search_marker_requires_a_stored_original
-          compress_request::tests::search_mixed_endings_round_trip_on_both_wire_formats
-          """.splitlines())
-              need(len(search)==5 and names_pin(search)=="4d81a41bf95a0a92a507a1a0e32a2f682c77ce562803c2ac9648be07e189a2c6")
-              need(search <= retained825)
-              for representative,prefix in (
-                  ("transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors","transforms::search_compressor::tests::"),
-                  ("compress_request::tests::small_tool_result_untouched","compress_request::tests::"),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & search == {n for n in search if n.startswith(prefix)})
-              retained820 = retained825-search
-              need(len(retained820)==820 and names_pin(retained820)=="84377dd387156e63b1e58174b5e3cd8389c0fb701447597aa6675ab786b56d31")
-              additions = set("""responses_reject_oversized_or_corrupt_zstd_before_forwarding
-          responses_zstd_preserves_project_queries_and_integrity_bound_bytes
-          server::tests::agy_rejects_route_overrides
-          server::tests::agy_requires_an_intentional_openai_upstream
-          upstream::tests::agent_routes_keep_responses_and_auxiliary_requests_on_their_provider
-          wrap::tests::agy_selects_openai_without_exporting_credentials
-          wrap::tests::chatgpt_uses_http_provider_and_preserves_user_arguments
-          wrap::tests::grok_routes_api_keys_and_login_separately
-          wrap::tests::wrap_listener_probe_checks_the_selected_route_without_credentials
-          wrap_agy_refuses_a_different_listener_upstream
-          wrap_local_auth_is_separate_from_provider_authorization
-          zstd_responses_are_decoded_before_transformation_and_forwarding
-          """.splitlines())
-              need(len(additions)==12 and names_pin(additions)=="9a287b2c7905aa1e4747df429bbd1e89cdc3b0b3a1b5cacd746b9004e954bbaa")
-              need(additions<=set(all_names))
-              for representative,subset in (
-                  ("wrap::tests::unwrap_prints_unset",{n for n in additions if n.startswith("wrap::")}),
-                  ("server::tests::model_ids_are_sanitized",{n for n in additions if n.startswith(("server::","upstream::"))}),
-                  ("upstream_retries_429_strips_dynamic_headers_and_avoids_duplicate_v1",{n for n in additions if "::" not in n}),
-              ):
-                  group, = [g for g in groups if representative in g]
-                  need(group & additions == subset)
-              retained=retained820-additions
-              need(len(retained)==808)
-              cli_added = {"tests::savings_days_is_bounded_and_never_combines_with_reset",
-                           "tests::savings_days_bounds_all_sections_at_one_instant"}
-              store_added = {"ledger::tests::explicit_report_dates_respect_offsets_and_reject_malformed_values"}
-              extras = cli_added|store_added
-              need(extras<=set(all_names))
-              previous = retained-extras
-              need(len(previous)==805 and names_pin(previous)=="cdf99a9e719c73b4794019eabf15b4dda2a2d13456e612aaeb16763534fcdc29")
-              store, = [g for g in groups if "ledger::tests::iso8601_roundtrip" in g]
-              need(store_added<=store)
-              four = EXTRA|FACTOR
-              cli, = [g for g in groups if g & four]
-              need(len(cli)==23 and (four|cli_added)<=cli and names_pin(cli-four-cli_added)==CLI and not cli&store)
-              need(len(FACTOR)==2 and names_pin(FACTOR)=="77b7b24436e9c3035139dfd7328a0f60e569d32567000895ce0cba7f3f18e00c")
-              need(len(four)==4 and names_pin(four)=="76dbc1123c4e734164d2a65b39fadf29e85565ef768ae11ce9a5d88059887f46")
-              original = previous-FACTOR
-              need(len(original)==803 and names_pin(original)==ORIGINAL)
-              kept = original-EXTRA
-              need(len(kept)==801 and names_pin(kept)==OLD)
-              # Re-run the original locked graph helper's two historical subset seals too.
-              prefix = "transforms::text_crusher::"
-              added = {"tests::"+n for n in (
-                  "short_segments_are_penalized_but_never_merged",
-                  "cjk_release_capture_preserves_selection_and_all_counts",
-                  "dense_dispatch_is_based_on_content_not_the_query",
-                  "dense_limits_and_retrieval_markers_precede_segmentation",
-                  "dense_config_keeps_its_own_weights_and_coverage_threshold",
-                  "dense_sparse_lines_and_exact_byte_limits",
-                  "dense_segment_limit_includes_sparse_fallback_pieces",
-              )}|{"dense::reference_unicode::tests::"+n for n in (
-                  "native_profile_is_transparent","reference_casing_and_word_properties")}
-              kept = kept-{prefix+n for n in added}
-              need(len(kept)==792 and names_pin(kept)==
-                    "5506a2be984843ab2ce13658f59848a6df22aa257b9a39bf35a39e4b62a43e10")
-              # The former private helper merged short segments. Its replacement must not.
-              prior = kept|{prefix+"tests::short_segments_are_separate_in_the_release_and_merged_in_the_dense_fallback"}
-              need(names_pin(prior)==
-                    "357c1c7e43b4d3935f48ea314a6bae5532a7b3f0e14602f144d24cf4c00aab67")
-              return len(groups),len(all_names)+len(required),complete,names_pin(all_names),names_pin(required)
+              need(len(all_names)==len(set(all_names))==848)
+              need(len(ORIGINAL)==14 and len(ADDED)==3 and len(DIRECT)==17)
+              actual = {n for n in all_names if n.startswith(PREFIX)}
+              need(actual==DIRECT)
+              core, = [g for g in groups if "transforms::search_compressor::tests::per_file_caps_keep_first_last_and_errors" in g]
+              need(actual<=core)
+              previous = set(all_names)-ADDED
+              need(len(previous)==845 and names_pin(previous)==R4)
+              return len(groups),len(all_names),names_pin(all_names),names_pin(previous),actual
 
-          IMPORTS = r'''"""Two fresh no-wheel processes. No mock SDK, no codec binding or child launch."""
-          import importlib, os, sys
-          from pathlib import Path
-
-          def need(ok):
-              if not ok:
-                  raise ValueError()
-
-          def guard(event, args):
-              if event.startswith(("socket.", "subprocess.", "os.spawn", "os.exec")) or event in {
-                      "os.system", "os.fork", "os.posix_spawn", "os.forkpty", "os.startfile"}:
-                  denied.append(event)
-                  raise PermissionError()
-
-          def module(name):
-              m = importlib.import_module(name)
-              need(Path(m.__file__).resolve(strict=True) == root / (name + ".py"))
-              return m
-
-          def optional():
-              c = module("headroom_codec")
-              need(callable(c.bind_cli) and not hasattr(c, "expand_compacted"))
-              need(not hasattr(c, "factor_if_smaller"))
-              need(c.__all__ == ["bind_cli", "CodecError", "CodecUnavailable", "CodecLimit", "CodecTransport"])
-              return c
-
-          def defaults():
-              old = module("headroom_rust_compat")
-              local = module("headroom_local")
-              names = ("RustCompressor", "CompressionMiddleware", "HeadroomCallback", "optimize_messages")
-              exports = tuple(getattr(old, k) for k in names) + (local.Tokenizer, local.WasteSignals)
-              need(all(map(callable, exports)))
-              for target in (old, local):
-                  need(not hasattr(target, "bind_cli") and not hasattr(target, "expand_compacted"))
-                  need(not hasattr(target, "factor_if_smaller"))
-              need(local.WasteSignals(1,2,3,4,5,6,7,8).total() == 28)
-              try:
-                  importlib.import_module("headroom_rust_sdk")
-              except RuntimeError as error:
-                  need(str(error) == "use an offline environment with headroom-ai==0.46.0 and HEADROOM_OFFLINE=1")
-              else:
-                  raise ValueError()
-              return (old, local, *exports)
-
-          _, path, order = sys.argv
-          root = Path(path)
-          need(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and __debug__)
-          need(sys.version_info[:3] == (3,12,3) and not os.environ.get("HEADROOM_OFFLINE"))
-          need(root.resolve(strict=True) == root and root.is_dir() and order in ("default","optional"))
-          need(not any(k.startswith("headroom") for k in sys.modules))
-          denied = []
-          sys.addaudithook(guard)
-          sys.path.insert(0, str(root))
-          start = (sys.path[:], dict(os.environ), os.getcwd())
-          if order == "default":
-              first = defaults()
-              need("headroom_codec" not in sys.modules)
-              codec = optional()
-          else:
-              codec = optional()
-              need(not any(k.startswith("headroom") and k != "headroom_codec" for k in sys.modules))
-              first = defaults()
-          need(optional() is codec)
-          need(all(x is y for x,y in zip(first,defaults(),strict=True)))
-          need(not any(k == "headroom" or k.startswith("headroom.") for k in sys.modules))
-          need("headroom_rust_sdk" not in sys.modules and not denied)
-          need(start == (sys.path, dict(os.environ), os.getcwd()))
-          print("import046:" + order)
-          '''
-
-          def regress(b,roots,commit,run,receipt,end,rust,smoke):
+          def regress(b,roots,commit,run,receipt,end,rust):
               global stage
               roots.both()
-              stage = "snapshot"
-              need(receipt and rust in b.REVS)
-              binary,saved = b.R/"target/debug/headroom",b.S/"pretest.bin"
-              size,pin = receipt.split(":")[-2:]
-              need(b.digest(binary)==pin and str(binary.stat().st_size)==size)
-              with binary.open("rb") as src, saved.open("xb") as dst:
-                  shutil.copyfileobj(src,dst)
-              saved.chmod(0o400)
-              saved_id = saved.lstat()
-              def unchanged():
-                  st = saved.lstat()
-                  need(os.path.samestat(st,saved_id) and stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid())
-                  need(stat.S_IMODE(st.st_mode)==0o400 and st.st_nlink==1 and str(st.st_size)==size and b.digest(saved)==pin)
-              unchanged()
-              (b.S/"tmp").mkdir(mode=0o700)
-              stage = "profiles"
-              # Direct, inert exports. Never evaluate shell text or apply the output as settings.
-              work=b.S/"profiles"
-              work.mkdir(mode=0o700)
-              env=dict(HOME=str(work),PATH="/usr/bin:/bin",LANG="C.UTF-8",HEADROOM_OFFLINE="1",
-                       HF_HUB_OFFLINE="1",AWS_EC2_METADATA_DISABLED="true")
-              def profile(*args):
-                  need(b.digest(binary)==pin)
-                  out=b.invoke(binary,"agent-savings",*args,cwd=work,env=env,timeout=4,collect=True)
-                  need(b.digest(binary)==pin and 0<len(out)<=16384)
-                  return out
-              expected = (
-                  ("agent-90","shell","3dc973c8c1534128540bd4936c2ecd3d9e9d72799e4de118540bb68bed5f8969"),
-                  ("agent-90","json","1b0ef559ec02f93a9c563d5a55c646d3906835d8312bfb461f5c8885cf1932e5"),
-                  ("balanced","shell","b8579481c07ae4b3078c8f6e187148d3a943684da52f02a27d64c73fbac4e9ce"),
-                  ("balanced","json","2ca399b7a31f13683d7ce06b1ce0c586429821a8046dd390a00103f9bc71073c"),
-                  ("coding","shell","5e51340685212fccb38e5cea554ed8eb321f04e770a796599ebdb6c72a582034"),
-                  ("coding","json","f768247e8daadc3b3e30225600ef8f981fcbeb2d627fc63dd8a54a4be94fe7d9"),
-                  ("general","shell","b722fd25becda2146e9ba6418b69e3f56ff6f6221bbd6e0f0d553bf5bb297652"),
-                  ("general","json","e4c0a8f7189fbbefcb9e8e2a8149411d69a0574cdef46cac6015152ed3a18308"),
-              )
-              need(len(expected)==len(set((name,mode) for name,mode,_ in expected))==8)
-              for name,mode,ref in expected:
-                  need(sha(profile("--profile",name,"--format",mode))==ref)
-              need(profile()==b"export HEADROOM_SAVINGS_PROFILE=agent-90\nexport HEADROOM_SAVINGS_TARGET=0.9\n"
-                              b"export HEADROOM_TARGET_RATIO=0.1\nexport HEADROOM_MIN_TOKENS=120\n")
-              need(profile("coding","--format","json")==
-                   b'{"profile":"coding","target_savings":0.5,"target_ratio":0,"min_tokens":10}\n')
-              help_text=profile("--help")
-              need(b"--profile" in help_text and b"lossy" in help_text)
-              unchanged()
-              b.source(built=True)
-              stage = "imports"
-              need(sha(IMPORTS.encode())=="515328d1b814ba5ad81d2b9d7f9ffa2e0fa73ba90830ccad83c6be65df7cc7c9")
-              orders = ("default","optional")
-              for order in orders:
-                  out = b.invoke(b.PY,"-IBS","-c",IMPORTS,b.R/"adapters/python-compat",order,
-                                 cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8"},timeout=15,collect=True)
-                  need(out==("import046:"+order+"\n").encode())
-              b.source(built=True)
-              stage = "wrap"
-              work=b.S/"wrap"
-              work.mkdir(mode=0o700)
-              need(sha(smoke)=="6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832")
-              need(b.digest(binary)==pin)
-              out=b.invoke(b.PY,"-IBS","-c",smoke.decode(),binary,pin,work,
-                           cwd=work,env={"HOME":str(work),"LANG":"C.UTF-8"},timeout=100,collect=True)
-              need(out==b"WRAP13:4:5\n" and b.digest(binary)==pin)
-              unchanged()
-              b.source(built=True)
-
-              stage = "history"
-              history = b.R/"adapters/python-compat/verify_metric_history.py"
-              need(b.digest(history)=="0fffa3320e28ba5c6fbfe56ff95a4a851e8b73417ae36f56a5dfc6e3f7cf6f60")
-              out = b.invoke("/bin/sh","-c",'exec "$@" 2>&1',"history",b.PY,"-IBS",history,
-                             cwd=b.S,env={"HOME":str(b.S/"home"),"LANG":"C.UTF-8","TMPDIR":str(b.S/"tmp")},
-                             timeout=30,collect=True)
-              checks = ("test_isolation_and_fail_closed","test_report_preview","test_summary_is_not_page_limited_or_clamped")
-              header = "".join(f"{name} (__main__.HistoryTests.{name}) ... ok\n" for name in checks)
-              need(re.fullmatch(re.escape(header)+r"\n-+\nRan 3 tests in [0-9.]+s\n\nOK\n",out.decode()))
-              b.source(built=True)
               stage = "workspace"
-              need(end-time.monotonic()>490)
+              need(rust in b.REVS and receipt and end-time.monotonic()>490)
+              (b.S/"tmp").mkdir(mode=0o700)
               log = b.invoke(b.BIN/"cargo","test","--locked","--offline","--workspace","--no-fail-fast",
                              env=b.clean()|{"TMPDIR":str(b.S/"tmp")},timeout=480,collect=True)
               stage = "names"
-              suites,count,digest,retained,added = validate(log)
+              suites,count,full,previous,actual = validate(log)
               stage = "post"
               b.source(built=True)
               b.checked(commit)
               roots.both()
-              unchanged()
-              return ":".join(("r4reg",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
-                               "4","5",sha(smoke),
-                               str(suites),str(count),digest,ORIGINAL,OLD,CLI,str(len(orders)),sha(IMPORTS.encode()),
-                               retained,added,str(len(checks)),b.digest(history),str(len(expected))))
+              reg = ":".join(("tb1reg",rust,run,"1",commit,b.WORKING,b.BASE,b.TREE,b.PATCH,b.LOCK,*b.REVS[rust],
+                              str(suites),str(count),full,"845",previous,"3",names_pin(ADDED),
+                              str(len(actual)),names_pin(actual),hashlib.sha256(receipt.encode()).hexdigest()))
+              return reg,sorted(actual)
           FN_REGRESS
-      - name: Standalone Python registry and named offline module suites
-        run: |
-          set -euo pipefail
-          : <<'FN_SDK'
-          """Offline standalone SDK checks. Pin every loaded adapter; no reference packages."""
-          import hashlib,importlib,json,os,sys,unittest,runpy,contextlib
-          from pathlib import Path
-          assert __debug__ and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
-          d=Path(sys.argv[1],"adapters/python-compat").resolve()
-          assert len(sys.argv)==3 and sys.argv[2] in ("registry","native","prior")
-          mode=sys.argv[2]
-          pins={
-            "verify_registry.py": "e10bd57855194906701e6007b4f16f558f702c3d",
-            "headroom_analysis.py": "2abdf1cb756361c1519fe6b1b5beffdb4a8d9142",
-            "headroom_cache_dispatch.py": "34c34384dbaa2d82ac24e1bf8b118fbb4cd15edf",
-            "headroom_cache_policy.py": "05439bbd6c6501281d875e3b8d29b5837d2f730d",
-            "headroom_codec.py": "be74190f4d3880adf355836d5a5d4ca287af16f3",
-            "headroom_context.py": "ec9fe9000fc010ce6dede3bc3ea7c5ab2aaa2a90",
-            "headroom_decoder.py": "48cb469affbd2eb667dc0309b214f2ea6674c249",
-            "headroom_google_cache.py": "2c98b509c1d9a43b9b7e86ec0516321e5cdcb106",
-            "headroom_hooks.py": "6c6b923a2fc30de9cc56bab9e20cb7e0288a76e8",
-            "headroom_local.py": "53abf63aea661918fbe13e30f11647dc752d221e",
-            "headroom_metric_history.py": "724709ed06242f223b867bf63c49291a69102204",
-            "headroom_native.py": "35524b100501136f391e44bb33aa2f09a9fe6305",
-            "headroom_parser.py": "fd4e02ffe7fef5886b7996d017cdd0347ec9dd10",
-            "headroom_pipeline.py": "f29ff773ee361d020e7adfebe678ff9fc09b8608",
-            "headroom_reference.py": "cec86ed69d46ecfc424a6a9523626b59e401cc34",
-            "headroom_relevance.py": "56f9b90e4f517ae2f77d587c5c47a1fee190eaec",
-            "headroom_rust_compat.py": "17e49b0d853a4d5432047910f31c63ac218bac29",
-            "headroom_rust_folds.py": "c9d9fc426f60d5865fbebc99e0cc3fa28d49160c",
-            "headroom_rust_hooks.py": "c2d935f25f9fa7cadbae4ad76c53f19f8f98e5eb",
-            "headroom_rust_sdk.py": "6599867ac8e0c1d86fda966021b4c185466e92ab",
-            "headroom_semantic_cache.py": "5d1c8da86016c224ebb552f17a79f7e1bbefe32e",
-            "sdk_surface.py": "8ecf57baa270782f805654ee2c75943ab8e3cc6a",
-            "verify.py": "859bbc119dbdc6f98443c82e8f6dcdd0f750cc61",
-            "verify_analysis.py": "a3cbebc3bd4f378bf3a079ce9e2b3d3d197b5ed7",
-            "verify_cache_dispatch.py": "3d266b0fb33c954257c444bff85e341dfa5a1a06",
-            "verify_cache_policy.py": "b4118e24b66264765a15089f42c6281c3911b855",
-            "verify_codec.py": "c81a5520dc3be2c0b846da984afe9b0b0b926f5f",
-            "verify_context.py": "8ffb8a3f21f4af60e348a5ff787cfaef76222163",
-            "verify_hooks.py": "566b4b0b49825d5e920b1edfc11038c659cb2a88",
-            "verify_local.py": "18b4fc7fa89053d4b88735df23959e698b1bdb67",
-            "verify_metric_history.py": "844ca5ff457d4989ccc0c7360d094aad57082cd6",
-            "verify_native.py": "8d99a35760bc8f5b3cdd7b4825e9456d05956a5c",
-            "verify_pipeline.py": "9a6e077cf62ad4328923f7c4e6cf99e1f2e4e4e2",
-            "verify_relevance.py": "b5f3168b9bf253b37ed694101b0231f2963eda63",
-            "verify_semantic_cache.py": "a9b45ff9f8469b3c68bf8e78a2c926f8a152f9ec"
-          }
-          for name,pin in pins.items():
-              path=d/name
-              assert path.is_file() and not path.is_symlink()
-              raw=path.read_bytes()
-              assert hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()==pin,name
-          sys.path.insert(0,str(d))
-          from verify_native import NoBridge
-          sys.meta_path.insert(0,NoBridge())
-          os.environ.clear()
-          blocked=[]
-          def audit(event,args):
-              if (event.startswith(("socket.","subprocess.","os.spawn","os.exec","ctypes.")) or event in ["os.system","os.exec","os.fork","os.posix_spawn"]
-                  or event=="open" and (args[2] & (os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC))):
-                  blocked.append(event)
-                  raise PermissionError(event)
-          sys.addaudithook(audit)
-          if mode!="prior":
-              path=d/("verify_"+mode+".py")
-              sys.argv=[str(path)]
-              try:
-                  with contextlib.redirect_stderr(sys.stdout):
-                      runpy.run_path(str(path),run_name="__main__")
-              except SystemExit as e:
-                  assert mode=="registry" and e.code==0
-              assert not blocked
-              for name in sys.modules:
-                  if name.startswith(("headroom_", "verify_")):
-                      assert name+".py" in pins
-              raise SystemExit(0)
-          suites = dict(analysis="AnalysisTests",pipeline="PipelineTests",hooks="HookTests",
-                        cache_dispatch="CacheDispatchTests",cache_policy="CachePolicyTests",
-                        context="ContextTests",relevance="RelevanceTests",local="LocalTests",
-                        semantic_cache="SemanticTests",metric_history="HistoryTests")
-          results={}
-          for mod,name in suites.items():
-              group=unittest.defaultTestLoader.loadTestsFromTestCase(getattr(importlib.import_module("verify_"+mod),name))
-              tests=[test.id() for test in group]
-              outcome=unittest.TestResult()
-              group.run(outcome)
-              assert outcome.wasSuccessful() and not outcome.skipped and outcome.testsRun==len(tests),(mod,outcome.failures,outcome.errors,outcome.skipped)
-              results[name]=tests
-          assert not blocked,blocked
-          for name in sys.modules:
-              if name.startswith(("headroom_", "verify_")):
-                  assert name+".py" in pins, name
-          names=sorted(n for values in results.values() for n in values)
-          assert len(names)==len(set(names))==36 and len(results)==10 and all(results.values())
-          print(hashlib.sha256("".join(n+"\n" for n in names).encode()).hexdigest())
-          FN_SDK
-      - name: Require fresh target-specific receipts after verified teardown
+      - name: Emit proof and actual direct names only after verified teardown
         timeout-minutes: ${{ matrix.step_minutes }}
         run: |
           set -euo pipefail
           umask 022
           case "$TEST_RUST" in
-            sdk) setup=sdk; deadline=240s ;;
             1.89.0|1.100.1)
               setup=$(command -v rustup)
               test -f "$setup" && test -x "$setup" || exit 2
@@ -2229,15 +1133,11 @@ jobs:
 
           WF = Path("/home/runner/work/headroom/headroom/.github/workflows/headroom-compat-ci.yml")
           PINS = {
-              "FN_PATCH1": "91c44caaa04ffaacd7dc4c6c0c354b60096a27defe5ea4a91c9c906a00eb5765",
-              "FN_PATCH2": "acaae177a3736aa689962d16b3dbdb881e7706a30e6708b6cd0a670f922af27c",
-              "FN_PATCH3": "428fe566dc4d028ad377bc18a38fa9e74e01bc22e17447e39a6e59a41601d473",
+              "FN_PATCH": "25f617b15b6c89ecab6717ac002ef9a140c6734285f10bf4adebcdd33f1e9cd6",
               "FN_GRAPH": "bc9476bd90ef08f66bc653d92af076768fc5f797b4efd2c00db4c5204fb76dc3",
               "FN_OWNER": "eacb97ad63399e9a40b25ea514e36c9af469b786dbd97d7aa68bb9955d0c27c8",
-              "FN_BUILD": "85834618007412b6d9de14e897b924f9704a2473d4d770e34b7681fca18148d8",
-              "FN_SMOKE": "6ed0d10fd3d6a9e638aee466f19e222d57a7b90d17a63cf8568bca383c62f832",
-              "FN_REGRESS": "b29a3bd20b9716839c89397cf972b5431d3734add115eb44e7a5b65d7d71ed8a",
-              "FN_SDK": "ee37c8de2fdbe5b117534cc32e2b2bd0fa479807a73f4bbfdcbe47298d6814ad"
+              "FN_BUILD": "3c61045e044b1240e3c0098cf2da0700207db4334417e3ba48476a7fee9273ae",
+              "FN_REGRESS": "73385103ee589467016a7b45bd8968053e9334f4b9c54baea6087474c8df681d"
           }
           stage = "preflight"
           driver = owner = None
@@ -2275,42 +1175,18 @@ jobs:
               build = driver = module("FN_BUILD",data["FN_BUILD"])
               need(build.W==Path.cwd() and build.S==owner.S and build.D==owner.D)
               need(re.fullmatch("[0-9a-f]{40}",commit) and re.fullmatch("[0-9]{1,20}",runid))
-              need(transport is None and (rust in build.REVS or rust=="sdk"))
+              need(transport is None and rust in build.REVS)
               (build.S/"home").mkdir(mode=0o700)
               (build.S/"bootstrap").mkdir(mode=0o700)
               roots.both()
-              joined = data["FN_PATCH1"]+data["FN_PATCH2"]+data["FN_PATCH3"]
-              need(hashlib.sha256(joined).hexdigest()=="c78f19d1ea041741598851dd7edc0822f2c693ae8cd71710a387a1f3a2441b9c")
-              if rust=="sdk":
-                  need(setup=="sdk")
-                  need(build.build(roots,joined,None,commit,runid,rust,None) is None)
-                  need(not (build.R/"target").exists())
-                  build.stage="sdk"
-                  tests=data["FN_SDK"]
-                  prior="a9d1917eb06b064d64337d96bedeb1a2508ce32591a2ba573e7c15942cfd61ca"
-                  for mode,n in (("registry",6),("native",14),("prior",36)):
-                      out=build.invoke(build.PY,"-IBS","-c",tests.decode(),build.R,mode,cwd=build.S,
-                          env={"HOME":str(build.S/"home"),"LANG":"C.UTF-8"},timeout=20,collect=True)
-                      if mode=="prior":
-                          need(out==(prior+"\n").encode())
-                      else:
-                          header="."*n+"\n"+"-"*70+"\nRan "+str(n)+" tests in "
-                          need(re.fullmatch(re.escape(header)+r"[0-9.]+s\n\nOK\n",out.decode()))
-                      build.source()
-                  build.stage="post"
-                  build.checked(commit)
-                  roots.both()
-                  report=":".join(("r4sdk",runid,"1",commit,build.WORKING,build.BASE,build.TREE,build.PATCH,
-                                   build.LOCK,"3.12.3","6","14","36",prior,PINS["FN_SDK"]))
-                  need(350<len(report)<1024 and re.fullmatch(r"r4sdk:[a-f0-9:.]+",report))
-                  return report
-              receipt = build.build(roots,joined,data["FN_GRAPH"],commit,runid,rust,Path(setup))
+              receipt = build.build(roots,data["FN_PATCH"],data["FN_GRAPH"],commit,runid,rust,Path(setup))
               roots.both()
-              need(350<len(receipt)<1024 and re.fullmatch(r"r4:[a-f0-9:.]+",receipt))
+              need(350<len(receipt)<1024 and re.fullmatch(r"tb1:[a-f0-9:.]+",receipt))
               driver = module("FN_REGRESS",data["FN_REGRESS"])
-              suite = driver.regress(build,roots,commit,runid,receipt,end,rust,data["FN_SMOKE"])
-              need(350<len(suite)<1024 and re.fullmatch(r"r4reg:[0-9a-f:.]+",suite))
-              return receipt+" "+suite
+              suite,names = driver.regress(build,roots,commit,runid,receipt,end,rust)
+              need(350<len(suite)<1024 and re.fullmatch(r"tb1reg:[0-9a-f:.]+",suite))
+              need(len(names)==17 and all(re.fullmatch(r"transforms::tabular::tests::[a-z0-9_]+",n) for n in names))
+              return receipt+" "+suite+" "+",".join(names)
 
           try:
               _,commit,runid,setup,rust = sys.argv
@@ -2323,21 +1199,19 @@ jobs:
           except BaseException as error:
               label = getattr(owner,"cleanup_error",None) or getattr(driver,"stage",stage)
               if label not in ("preflight","sources","setup","published","patch","rustup","compiler","locked-graph",
-                               "normal-build","receipt","identity","fixture","baseline","runtime","archive","import",
-                               "create","transport","post","transport-cleanup","local-cleanup",
-                               "snapshot","profiles","sdk","wrap","imports","history","workspace","names"):
+                               "normal-build","receipt","create","post","transport-cleanup","local-cleanup","workspace","names"):
                   label = "invalid"
               kind = "timeout" if isinstance(error,(getattr(owner,"Deadline",TimeoutError),sp.TimeoutExpired)) else "invalid"
-              print("R4 stop:"+label+":"+kind)
+              print("TB1 stop:"+label+":"+kind)
               sys.exit(2)
           print(report)
           FN_CONTROLLER
           ) || rc=$?
           if [[ "$rc" != 0 ]]; then
-            if [[ "$report" =~ ^R4\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
+            if [[ "$report" =~ ^TB1\ stop:[a-z-]+:(invalid|timeout)$ ]]; then
               printf '%s\n' "$report"
             else
-              echo 'R4 guard failed'
+              echo 'TB1 guard failed'
             fi
             exit 2
           fi
@@ -2345,9 +1219,9 @@ jobs:
           for dir in "$RUNNER_TEMP/phase-a" "$RUNNER_TEMP/dense-work"; do
             test ! -e "$dir" && test ! -L "$dir" || exit 2
           done
-          if [[ "$TEST_RUST" == sdk ]]; then
-            [[ "$report" =~ ^r4sdk:[a-f0-9:.]+$ ]] || exit 2
-          else
-            [[ "$report" =~ ^r4:[a-f0-9:.]+\ r4reg:[a-f0-9:.]+$ ]] || exit 2
-          fi
-          printf '%s\n' "$report"
+          [[ "$report" =~ ^tb1:[a-f0-9:.]+\ tb1reg:[a-f0-9:.]+\ [a-z0-9_:,]+$ ]] || exit 2
+          read -r proof suite names <<<"$report"
+          IFS=, read -ra direct <<<"$names"
+          test "${#direct[@]}" = 17
+          printf '%s %s\n' "$proof" "$suite"
+          printf 'TB1 verified: %s\n' "${direct[@]}"
