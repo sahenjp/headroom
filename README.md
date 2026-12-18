@@ -135,6 +135,66 @@ Client wiring (same as Python headroom):
     export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
     export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 
+### Run an agent through the proxy
+
+Start `headroom proxy` in one terminal. In another, choose a command for
+your login method. The overrides apply to the child process only.
+
+    headroom wrap grok                  # xAI API key or Grok login
+    headroom wrap codex                 # OpenAI API key or ChatGPT login
+    headroom wrap agy                   # OpenAI-compatible gateway
+
+Use `--port 9000` to select another local listener and `--` to separate
+agent arguments, for example `headroom wrap codex --port 9000 -- exec "hello"`.
+
+Codex uses a temporary HTTP provider. Run it through the wrapper directly.
+The wrapper picks the route from the credential codex will send. A
+non-empty `CODEX_API_KEY` wins, as it does in codex, and uses `/v1`.
+Otherwise the wrapper reads `$CODEX_HOME/auth.json` (default `~/.codex`):
+a ChatGPT login (`auth_mode` `chatgpt` or `chatgptAuthTokens`, or a
+file with tokens and no `auth_mode`) uses the ChatGPT Codex backend
+(`/chatgpt`), and an API-key login uses `/v1`. Other `auth_mode` values
+stop the wrapper unless `--chatgpt` is given. With no stored credential, a key set only in
+`OPENAI_API_KEY` uses `/v1`, and with no credential at all codex logs in
+itself over `/v1`. `--chatgpt` forces the ChatGPT route, for example when
+credentials live in the keyring, and fails when codex would send an API
+key. For Codex, `--print-env` only exports the legacy API base URL and
+cannot supply provider options. It is incompatible with `--chatgpt`.
+
+The proxy tells a ChatGPT credential apart by its `chatgpt-account-id`
+header; a bearer token alone does not say who issued it. A request with
+that header and no `x-api-key` goes to the ChatGPT backend from OpenAI API
+paths. It is refused with HTTP 400 on Anthropic, `/xai` and `/grok` routes,
+and anywhere it comes with `x-api-key`. `/chatgpt` refuses `x-api-key` and
+an `Authorization` header that comes without the account id, and
+`x-xai-token-auth` is accepted only on `/grok`.
+
+Grok uses separate routes for xAI API keys (`/xai/v1`) and Grok login
+(`/grok/v1`). The wrapper sets the xAI route only when `XAI_API_KEY` is
+set, because that override also redirects image, video and voice requests;
+otherwise it removes an inherited `GROK_XAI_API_BASE_URL`.
+Grok ignores an override when `$GROK_HOME/config.toml` (default `~/.grok`)
+sets the same endpoint under `[endpoints]`. The wrapper therefore refuses to
+run when that file sets `cli_chat_proxy_base_url`, or `xai_api_base_url`
+while `XAI_API_KEY` is set, and names the key to remove.
+
+The `/xai`, `/grok` and `/chatgpt` routes have fixed destinations, including
+for model lookups and other auxiliary requests. They ignore `--openai-api-url` and
+`X-Headroom-Base-URL`. The proxy decompresses zstd Responses requests before
+processing tool outputs and applies the body limit to both representations.
+Other content encodings except identity return HTTP 415 on Responses routes.
+Grok's Chat Completions fallback passes through without compression.
+
+For Antigravity CLI, set `AGY_LLM_GATEWAY_API_KEY` and
+`AGY_LLM_GATEWAY_MODELS` (comma-separated model IDs) for the proxy's
+OpenAI upstream. The default upstream is `https://api.openai.com`.
+To use a different gateway, start a dedicated listener with
+`headroom proxy --port 9000 --openai-api-url https://gateway.example/v1`
+and run `headroom wrap agy --port 9000`. Verify the upstream before supplying
+a key. If the shell already points `AGY_LLM_GATEWAY_URL` at another gateway,
+the wrapper refuses to redirect the key. The wrapper uses the [OpenAI Chat Completions gateway protocol](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
+It does not use Google OAuth or the native Gemini protocol.
+
 ## Tests
 
     cargo test --workspace          # full unit + integration suite
